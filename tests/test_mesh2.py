@@ -509,7 +509,7 @@ def test_window_box(plot=False):
     edgesin = theory.get(ells=0).edges('k')
     ellsin = (0, 2, 4)
     # bin is still the binning operator
-    for flags in [(), ('infinite',)][1:]:
+    for flags in [(), ('infinite',)]:
         wmat = compute_mesh2_spectrum_window(mattrs, edgesin=edgesin, ellsin=ellsin, bin=bin, los=los, flags=flags, pbar=True)
         test = wmat.dot(theory, return_type=None)
         #wmat_rebin = wmat.at.theory.select(k=slice(0, None, 2)).at.theory.select(k=slice(0, -1))
@@ -559,11 +559,11 @@ def test_window(plot=False):
     selection = gaussian_survey(mattrs, paint=True)
     norm = [compute_normalization(selection, selection)] * len(bin.ells)
 
-    for flag in ['smooth', 'infinite']:
+    for flags in [(), ('infinite',)]:
         for los, thlos in [('x', None), ('firstpoint', 'firstpoint'), ('firstpoint', 'local')]:
-            print(flag, los, thlos)
+            print(flags, los, thlos)
             mean = compute_mesh2_spectrum_mean(selection, theory=(theory, thlos) if thlos is not None else theory, bin=bin, los=los).clone(norm=norm)
-            wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, norm=norm, flags=(flag,))
+            wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, norm=norm, flags=flags)
             if plot:
                 from matplotlib import pyplot as plt
                 ax = plt.gca()
@@ -604,11 +604,11 @@ def test_window_timing():
     selection = gaussian_survey(mattrs, paint=True)
     norm = compute_normalization(selection, selection)
 
-    for flag in ['smooth', 'infinite'][-1:]:
+    for flags in [('infinite',)]:
         for los, thlos in [('x', None), ('firstpoint', 'firstpoint'), ('firstpoint', 'local')][-1:]:
-            print(flag, los, thlos)
+            print(flags, los, thlos)
             t0 = time.time()
-            wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, norm=norm, flags=(flag,))
+            wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, norm=norm, flags=flags)
             print(f'{time.time() - t0:.2f}')
 
 
@@ -672,7 +672,7 @@ def test_smooth_window(plot=False):
         mean = compute_mesh2_spectrum_mean(selection, theory=(edgesin, list(poles)) if thlos is None else (edgesin, list(poles), thlos),
                                            bin=bin, los=los).clone(norm=[norm] * len(bin.ells))
         wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=ellsin if thlos is None else (ellsin, thlos),
-                                                bin=bin, los=los, norm=norm, flags=['smooth'])
+                                                bin=bin, los=los, norm=norm, flags=('infinite',))
         xi = compute_mesh2_correlation(selection, bin=sbin, los=los).clone(norm=[norm] * len(sbin.ells))
         #plot_xi(xi, show=True)
 
@@ -783,7 +783,7 @@ def test_smooth_window(plot=False):
         if plot:
             plot_xi(xi, show=True)
 
-    wmatrix = compute_smooth2_spectrum_window(xi, edgesin=edgesin, ellsin=ellsin, bin=bin)
+    wmatrix = compute_smooth2_spectrum_window(xi, edgesin=edgesin, ellsin=ellsin, bin=bin, flags=('rect',))
     wmatrix2 = compute_smooth2_spectrum_window(xi2, edgesin=edgesin, ellsin=ellsin, bin=bin, flags=('fftlog',))
     #wmatrix2.plot(show=True)
     wpoles = wmatrix.dot(poles.ravel(), return_type=None)

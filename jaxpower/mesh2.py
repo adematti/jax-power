@@ -13,14 +13,104 @@ import numpy as np
 import jax
 from jax import random
 from jax import numpy as jnp
+from jax import shard_map
+from jax.sharding import PartitionSpec as P
 
 from .types import WindowMatrix, Mesh2SpectrumPole, Mesh2SpectrumPoles, Mesh2CorrelationPole, Mesh2CorrelationPoles, ObservableLeaf, ObservableTree
 from .utils import get_legendre, get_spherical_jn, get_Ylm, real_gaunt, legendre_product, register_pytree_dataclass
 from .mesh import (BaseMeshField, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, MeshAttrs, _get_hermitian_weights, _find_unique_edges,
-                    _get_bin_attrs, _bincount, __format_meshes, get_mesh_attrs, create_sharded_random, split_particles, compute_normalization, compute_box_normalization)
+                    _get_bin_attrs, _bincount, default_sharding_mesh, __format_meshes, get_mesh_attrs, create_sharded_random, split_particles, compute_normalization, compute_box_normalization)
 
 
 prod = functools.partial(functools.reduce, operator.mul)
+
+
+def _get_squared_index(mattrs, kind):
+    """Integer i^2 + j^2 + k^2 of each wavevector ('complex') or separation ('real') of the mesh: with the same spacing along all axes, the norm depends only on it."""
+    if kind == 'complex': vec, spacing = mattrs.kcoords(kind='separation', sparse=True), mattrs.kfun
+    else: vec, spacing = mattrs.xcoords(kind='separation', sparse=True), mattrs.cellsize
+    return sum(jnp.rint(xx / step).astype('i4')**2 for xx, step in zip(vec, spacing))
+
+
+def _get_hermitian_weight(mattrs):
+    """Weight of each stored mode of the rfft layout in a sum over the full grid: 2 for 0 < kz < Nyquist, else 1 (broadcastable)."""
+    kz = jnp.rint(mattrs.kcoords(kind='separation', sparse=True)[-1] / mattrs.kfun[-1]).astype('i4')
+    n = int(mattrs.meshsize[-1])
+    return jnp.where((kz > 0) & ((kz < n // 2) if n % 2 == 0 else True), 2, 1)
+
+
+@default_sharding_mesh
+@partial(jax.jit, static_argnames=('size', 'sharding_mesh'))
+def _sum_per_index(index, value, size=None, sharding_mesh=None):
+    """
+    Sum of ``value`` for each integer ``index`` in [0, size), over all devices (each sums its own block first).
+    Floats are accumulated in the widest float available (as :func:`_slab_bincount`), and returned in that precision.
+    """
+    axes = tuple(sharding_mesh.axis_names)
+    index = jnp.broadcast_to(index, value.shape)
+    if axes:
+        sharding = jax.sharding.NamedSharding(sharding_mesh, P(*axes))
+        index, value = jax.lax.with_sharding_constraint(index, sharding), jax.lax.with_sharding_constraint(value, sharding)
+
+    def per_block(index, value):
+        def add(values):
+            dtype = values.dtype
+            if jnp.issubdtype(dtype, jnp.floating): dtype = jnp.promote_types(dtype, jax.dtypes.canonicalize_dtype(np.float64))
+            return jnp.zeros(size, dtype=dtype).at[index.ravel()].add(values.ravel())
+        toret = add(value.real) + 1j * add(value.imag) if jnp.iscomplexobj(value) else add(value)  # complex scatters are slow
+        return jax.lax.psum(toret, axes) if axes else toret
+
+    if axes: per_block = shard_map(per_block, mesh=sharding_mesh, in_specs=(P(*axes), P(*axes)), out_specs=P())
+    return per_block(index, value)
+
+
+def _is_same_spacing(mattrs, kind):
+    """
+    Whether the spacing of the wavevectors ('complex': the box size) or separations ('real': the cell size) is the same
+    along all axes, so that their norm depends only on the integer i^2 + j^2 + k^2.
+    """
+    spacing = np.asarray(mattrs.kfun if kind == 'complex' else mattrs.cellsize)
+    return np.allclose(spacing, spacing[0], rtol=1e-12, atol=0.)
+
+
+def _get_squared_index_modes(mattrs, kind):
+    """Norm and number of modes of each i^2 + j^2 + k^2 of a grid with the same spacing along all axes, counting the conjugate modes the rfft does not store."""
+    spacing = float(np.asarray(mattrs.kfun if kind == 'complex' else mattrs.cellsize)[0])
+    nsquared = int(np.sum((np.asarray(mattrs.meshsize) // 2)**2)) + 1
+    norms = np.sqrt(np.arange(nsquared, dtype='f8')) * spacing
+    index = _get_squared_index(mattrs, kind)
+    weight = _get_hermitian_weight(mattrs) if kind == 'complex' and mattrs.is_hermitian else 1
+    counts = np.asarray(_sum_per_index(index, jnp.broadcast_to(jnp.asarray(weight, dtype='i8'), index.shape), size=nsquared))
+    return norms, counts
+
+
+def _find_unique_edges_from_modes(norms, counts, xmin=0., xmax=np.inf):
+    """Edges around each norm that has modes, as :func:`_find_unique_edges` (but without going through the mesh)."""
+    x = norms[(counts > 0) & (norms**2 >= xmin**2) & (norms**2 <= xmax**2)]
+    mid = (x[:-1] + x[1:]) / 2.
+    return np.concatenate([[mid[0] - (x[1] - x[0])], mid, [mid[-1] + (x[-1] - x[-2])]])
+
+
+def _get_bin_attrs_from_modes(norms, counts, edges):
+    """Bin of each i^2 + j^2 + k^2 (as ``np.digitize``: 0 below the first edge), number of modes and sum of the norms in each bin."""
+    squared_index_bins = np.digitize(norms, edges, right=False)
+    nmodes = np.bincount(squared_index_bins, weights=counts, minlength=len(edges) + 1)[1:len(edges)].round().astype('i8')
+    xsum = np.bincount(squared_index_bins, weights=counts * norms, minlength=len(edges) + 1)[1:len(edges)]
+    return jnp.asarray(squared_index_bins, dtype='i4'), jnp.asarray(nmodes), jnp.asarray(xsum)
+
+
+def _sum_per_bin(mattrs, kind, squared_index_bins, value, nbins):
+    """Sum of ``value`` over the modes of each bin, counting the conjugate modes the rfft does not store."""
+    if kind == 'complex' and mattrs.is_hermitian: value = value * _get_hermitian_weight(mattrs)
+    per_index = _sum_per_index(_get_squared_index(mattrs, kind), value, size=squared_index_bins.size)
+    return jnp.zeros(nbins + 2, dtype=per_index.dtype).at[squared_index_bins].add(per_index)[1:-1].astype(value.dtype)
+
+
+def _get_shell_mask(mattrs, kind, squared_index_bins, ibin):
+    """Mask of the modes of bin ``ibin`` (from 0): as the table is sorted, a range [start, stop) of i^2 + j^2 + k^2."""
+    start, stop = jnp.searchsorted(squared_index_bins, jnp.stack([ibin + 1, ibin + 2]), side='left')
+    index = _get_squared_index(mattrs, kind)
+    return (index >= start) & (index < stop)
 
 
 def _make_edges2(kind, mattrs, edges, ells, mode_oversampling=0):
@@ -28,11 +118,14 @@ def _make_edges2(kind, mattrs, edges, ells, mode_oversampling=0):
     if kind == 'complex':
         vec = mattrs.kcoords(kind='separation', sparse=True)
         vec0 = mattrs.kfun.min()
-        if mattrs.is_hermitian:
-            wmodes = _get_hermitian_weights(vec, mattrs.meshsize, sharding_mesh=None)
     else:
         vec = mattrs.xcoords(kind='separation', sparse=True)
         vec0 = mattrs.cellsize.min()
+
+    # Same spacing along all axes: the norm depends only on the integer i^2 + j^2 + k^2, so bin through a table of the bin of each
+    # i^2 + j^2 + k^2, instead of storing the bin index (and hermitian weight) of every mode
+    same_spacing = mode_oversampling == 0 and _is_same_spacing(mattrs, kind)
+    if same_spacing: norms, counts = _get_squared_index_modes(mattrs, kind)
 
     if edges is None:
         edges = {}
@@ -40,27 +133,37 @@ def _make_edges2(kind, mattrs, edges, ells, mode_oversampling=0):
         step = edges.get('step', None)
         vecmax = vec0 * np.min(mattrs.meshsize) / 2.
         if step is None:
-            edges = _find_unique_edges(vec, vec0, xmin=edges.get('min', 0.), xmax=edges.get('max', np.inf))
+            xmin, xmax = edges.get('min', 0.), edges.get('max', np.inf)
+            if same_spacing: edges = _find_unique_edges_from_modes(norms, counts, xmin=xmin, xmax=xmax)
+            else:
+                edges = _find_unique_edges(vec, vec0, xmin=xmin, xmax=xmax)
         else:
             edges = np.arange(edges.get('min', 0.), edges.get('max', vecmax), step)
     if edges.ndim == 2:  # coming from ObservableTree
         assert np.allclose(edges[1:, 0], edges[:-1, 1])
         edges = np.append(edges[:, 0], edges[-1, 1])
-    shifts = [jnp.arange(-mode_oversampling, mode_oversampling + 1)] * len(mattrs.meshsize)
-    shifts = list(itertools.product(*shifts))
-    ibin, nmodes, xsum = [], 0, 0
-    for shift in shifts:
-        coords = jnp.sqrt(sum((xx + ss)**2 for (xx, ss) in zip(vec, shift)))
-        bin = _get_bin_attrs(coords, edges, weights=wmodes)
-        del coords
-        ibin.append(bin[0])
-        nmodes += bin[1]
-        xsum += bin[2]
+    squared_index_bins = None
+    if same_spacing:
+        squared_index_bins, nmodes, xsum = _get_bin_attrs_from_modes(norms, counts, edges)
+        ibin, wmodes = None, None
+    else:
+        if kind == 'complex' and mattrs.is_hermitian:  # weight of each stored mode, mesh-sized
+            wmodes = _get_hermitian_weights(vec, mattrs.meshsize, sharding_mesh=None)
+        shifts = [jnp.arange(-mode_oversampling, mode_oversampling + 1)] * len(mattrs.meshsize)
+        shifts = list(itertools.product(*shifts))
+        ibin, nmodes, xsum = [], 0, 0
+        for shift in shifts:
+            coords = jnp.sqrt(sum((xx + ss)**2 for (xx, ss) in zip(vec, shift)))
+            bin = _get_bin_attrs(coords, edges, weights=wmodes)
+            del coords
+            ibin.append(bin[0])
+            nmodes += bin[1]
+            xsum += bin[2]
+        if len(shifts) > 1:  # else keep as an integer
+            nmodes = nmodes / len(shifts)
     edges = np.column_stack([edges[:-1], edges[1:]])
     ells = _format_ells(ells)
-    if len(shifts) > 1:  # else keep as an integer
-        nmodes = nmodes / len(shifts)
-    return dict(edges=edges, nmodes=nmodes, xavg=xsum / nmodes, ibin=ibin, wmodes=wmodes, ells=ells, mattrs=mattrs)
+    return dict(edges=edges, nmodes=nmodes, xavg=xsum / nmodes, ibin=ibin, wmodes=wmodes, squared_index_bins=squared_index_bins, ells=ells, mattrs=mattrs)
 
 
 @partial(register_pytree_dataclass, meta_fields=['ells'])
@@ -89,6 +192,7 @@ class BinMesh2SpectrumPoles(object):
     xavg: jax.Array = None
     ibin: jax.Array = None
     wmodes: jax.Array = None
+    squared_index_bins: jax.Array = None
     ells: tuple = None
     mattrs: MeshAttrs = None
 
@@ -98,9 +202,32 @@ class BinMesh2SpectrumPoles(object):
         kw = _make_edges2('complex', mattrs, edges=edges, ells=ells, mode_oversampling=mode_oversampling)
         self.__dict__.update(kw)
 
+    def sum(self, mesh, remove_zero=False):
+        """
+        Sum the mesh over the modes of each bin, counting the conjugate modes the rfft does not store; not divided
+        by the number of modes.
+
+        Parameters
+        ----------
+        mesh : array-like or BaseMeshField
+            Input mesh.
+        remove_zero : bool, optional
+            Whether to remove the zero mode.
+
+        Returns
+        -------
+        summed : array-like
+        """
+        value = mesh.value if isinstance(mesh, BaseMeshField) else mesh
+        if remove_zero:
+            value = value.at[(0,) * value.ndim].set(0.)
+        if self.squared_index_bins is None:
+            return _bincount(self.ibin, value, weights=self.wmodes, length=len(self.xavg))
+        return _sum_per_bin(self.mattrs, 'complex', self.squared_index_bins, value, len(self.xavg))  # same spacing along all axes: through the table
+
     def __call__(self, mesh, remove_zero=False):
         """
-        Bin the mesh to compute the power spectrum.
+        Bin the mesh to compute the power spectrum: the average over the modes of each bin.
 
         Parameters
         ----------
@@ -113,11 +240,7 @@ class BinMesh2SpectrumPoles(object):
         -------
         binned : array-like
         """
-        weights = self.wmodes
-        value = mesh.value if isinstance(mesh, BaseMeshField) else mesh
-        if remove_zero:
-            value = value.at[(0,) * value.ndim].set(0.)
-        return _bincount(self.ibin, value, weights=weights, length=len(self.xavg)) / self.nmodes
+        return self.sum(mesh, remove_zero=remove_zero) / self.nmodes
 
 
 @partial(register_pytree_dataclass, meta_fields=['ells', 'basis', 'batch_size'])
@@ -145,6 +268,7 @@ class BinMesh2CorrelationPoles(object):
     nmodes: jax.Array = None
     xavg: jax.Array = None
     ibin: jax.Array = None
+    squared_index_bins: jax.Array = None
     ells: tuple = None
     basis: str = None
     batch_size: int = None
@@ -194,6 +318,8 @@ class BinMesh2CorrelationPoles(object):
         else:
             if remove_zero:
                 value = value.at[(0,) * value.ndim].set(0.)
+            if self.squared_index_bins is not None:  # same spacing along all axes: through the table
+                return _sum_per_bin(self.mattrs, 'real', self.squared_index_bins, value, len(self.xavg)) / self.nmodes
             return _bincount(self.ibin, value, weights=None, length=len(self.xavg)) / self.nmodes
 
 
@@ -1118,9 +1244,470 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
 
 
 
+@functools.lru_cache(maxsize=None)
+def get_real_Ylm_poly(ell, m):
+    r"""Real :math:`Y_{\ell m}` as a polynomial of the unit vector, ``{(a, b, c): coefficient}`` for :math:`\hat{x}^a \hat{y}^b \hat{z}^c`."""
+    import sympy as sp
+    expr = get_Ylm(ell, m, reduced=False, real=True).expr
+    gens = sp.symbols('xhat yhat zhat', real=True, positive=True)  # the symbols (and assumptions) of get_Ylm
+    return {tuple(int(i) for i in key): float(value) for key, value in sp.Poly(expr, *gens).as_dict().items()}
+
+
+def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, theory_ells, theory_edges, rnorm, los_vector=None, infinite=False, pbar=False):
+    r"""
+    Window matrix of :func:`compute_mesh2_spectrum_window`, of shape (output multipoles x output bins, theory columns x input bins).
+
+    For each theory column (an input multipole) and input bin, each output harmonic :math:`K(\hat{k})` reads
+    :math:`\mathrm{bin}_k\left[K(\hat{k})\, \mathrm{FFT}\left(\sum_b B_b(\mathbf{s}) Q_b(\mathbf{s})\right)\right]`.
+
+    - The accumulators :math:`Q_b(\mathbf{s})` are built once per output harmonic from the two selections (the "Q stage"),
+      with the angular dependences of the theory and of the line of sight folded in.
+    - The bases :math:`B_b(\mathbf{s})` represent the input bin. With ``infinite``, the top hat :math:`T_p(s)` (exact
+      Bessel integral over the bin); otherwise the inverse FFT of the mesh modes in the bin times a harmonic of
+      :math:`\hat{k}`, computed once per input bin and shared by all output harmonics.
+
+    Harmonics are polynomials of the unit vector, passed to the kernels as coefficients so that each kernel compiles once.
+    Meshes keep their layout and sharding. With the same spacing along all axes, everything radial is tabulated on the integer
+    :math:`i^2 + j^2 + k^2`, so that no mesh-sized index is stored.
+
+    Parameters
+    ----------
+    theory_los : str
+        'global', 'firstpoint' or 'local'.
+    selections : list
+        ``[W1, W2]``, the real mesh values of the two selections (possibly the same array), the line-of-sight one first;
+        ``None`` for a periodic box with a global line of sight.
+    theory_ells : list
+        Theory multipoles: integers, or ``(ell, wide-angle order)`` for 'firstpoint'.
+    theory_edges : array
+        Input bin edges, shape (nbins, 2).
+    rnorm : array
+        Normalization of each output multipole.
+    los_vector : array, optional
+        Line of sight, for 'global'.
+    """
+    import logging
+    from math import factorial
+    from .utils import BesselIntegral
+
+    output_ells, rdtype = bin.ells, mattrs.rdtype
+    shard_axes = tuple(mattrs.sharding_mesh.axis_names)
+    periodic = selections is None
+    ncells = float(np.prod(mattrs.meshsize))
+    real_shape = tuple(int(n) for n in mattrs.meshsize)
+    complex_shape = tuple(int(n) for n in np.broadcast_shapes(*[kk.shape for kk in mattrs.kcoords(sparse=True)]))
+    nbins_out = len(bin.xavg)
+    cellsize, kfun = np.asarray(mattrs.cellsize), np.asarray(mattrs.kfun)
+    same_spacing = _is_same_spacing(mattrs, 'real') and _is_same_spacing(mattrs, 'complex')
+    four_pi, cell_volume = 4. * np.pi, float(np.prod(cellsize))
+
+    # --- Execution helpers ---
+
+    def sync(value):
+        # wait for each kernel: queued launches would each hold their buffers, and the device fills up
+        return jax.block_until_ready(value)
+
+    def constrain(value):
+        # lay out a mesh like the input meshes
+        if shard_axes:
+            value = jax.lax.with_sharding_constraint(value, jax.sharding.NamedSharding(mattrs.sharding_mesh, P(*shard_axes)))
+        return value
+
+    def per_shard(f, in_specs, out_specs):
+        # run f on each device's block (table lookups and scatters need the local indices)
+        if shard_axes:
+            return shard_map(f, mesh=mattrs.sharding_mesh, in_specs=in_specs, out_specs=out_specs)
+        return f
+
+    # a cached kernel: mattrs.create builds a new shard_map at each call, which misses the compilation cache
+    zero_mesh = jax.jit(lambda: constrain(jnp.zeros(real_shape, dtype=rdtype)))
+
+    # --- Polynomials of the unit vector: {(a, b, c): coefficient} for x^a y^b z^c ---
+
+    def poly_mul(*polys):
+        result = {(0, 0, 0): 1.}
+        for poly in polys:
+            product = {}
+            for powers1, value1 in result.items():
+                for powers2, value2 in poly.items():
+                    powers = tuple(a + b for a, b in zip(powers1, powers2))
+                    product[powers] = product.get(powers, 0.) + value1 * value2
+            result = product
+        return result
+
+    def poly_add(*polys):
+        result = {}
+        for poly in polys:
+            for powers, value in poly.items():
+                result[powers] = result.get(powers, 0.) + value
+        return result
+
+    def poly_scale(poly, factor):
+        return {powers: factor * value for powers, value in poly.items()}
+
+    def poly_const(value):
+        return {(0, 0, 0): value}
+
+    def poly_legendre(ell, n):
+        # L_ell(unit . n): expand each power (n . unit)^j with the multinomial theorem
+        result = {}
+        for j, cj in enumerate(np.polynomial.legendre.leg2poly(np.eye(ell + 1)[ell])):
+            for a in range(j + 1):
+                for b in range(j + 1 - a):
+                    c = j - a - b
+                    multinomial = factorial(j) / (factorial(a) * factorial(b) * factorial(c))
+                    result = poly_add(result, {(a, b, c): cj * multinomial * n[0]**a * n[1]**b * n[2]**c})
+        return result
+
+    def poly_key(poly):
+        # hashable form, to group identical selection weightings
+        return tuple(sorted((powers, value) for powers, value in poly.items() if value))
+
+    # Each kernel takes its polynomials as coefficients over a fixed list of monomials, one list per variable:
+    # 'x' the position (selection weightings), 's' the separation (accumulators), 'k' the wavevector (shells, outputs)
+    lmax_out = max(output_ells)
+    lmax_theory = max(ell if np.ndim(ell) == 0 else ell[0] for ell in theory_ells)
+    degrees = {'global': (0, lmax_theory, max(lmax_out, lmax_theory)),
+               'firstpoint': (lmax_out + lmax_theory, lmax_theory, max(lmax_out, lmax_theory)),
+               'local': (lmax_out + 2, 4, max(lmax_out, 4))}[theory_los]
+    monomials = {variable: [(a, b, c) for a in range(degree + 1) for b in range(degree + 1 - a) for c in range(degree + 1 - a - b)]
+                 for variable, degree in zip('xsk', degrees)}
+
+    def poly_coefficients(poly, variable):
+        return jnp.asarray([dict(poly).get(powers, 0.) for powers in monomials[variable]], dtype=rdtype)
+
+    def poly_evaluate(coefficients, variable, vec):
+        # value at each point of the polynomial of the unit vector along vec (0 at the origin)
+        norm = jnp.sqrt(sum(xx**2 for xx in vec))
+        unit = [jnp.where(norm == 0., 0., xx / jnp.where(norm == 0., 1., norm)) for xx in vec]
+        maxdegree = max(map(sum, monomials[variable]))
+        powers = []
+        for xx in unit:
+            powers.append([jnp.ones_like(xx)])
+            for _ in range(maxdegree):
+                powers[-1].append(powers[-1][-1] * xx)
+        return sum(coefficients[i] * powers[0][a] * powers[1][b] * powers[2][c] for i, (a, b, c) in enumerate(monomials[variable]))
+
+    # --- Radial tables: with the same spacing along all axes, |s| and |k| depend only on the integer i^2 + j^2 + k^2 ---
+    # (the output binning goes through such a table too, inside ``bin``)
+
+    if same_spacing:
+        nsquared = int(sum((np.asarray(mattrs.meshsize) // 2)**2)) + 1
+        s_table = np.sqrt(np.arange(nsquared, dtype='f8')).astype(rdtype) * cellsize[0]  # |s| of each i^2 + j^2 + k^2
+        k_table = np.sqrt(np.arange(nsquared, dtype='f8')).astype(rdtype) * kfun[0]  # |k| of each i^2 + j^2 + k^2
+
+        def squared_index(variable, shape):
+            # i^2 + j^2 + k^2 on the separation ('s') or wavevector ('k') mesh
+            return constrain(jnp.broadcast_to(_get_squared_index(mattrs, 'real' if variable == 's' else 'complex'), shape))
+
+        # table[index] on each block
+        table_lookup = per_shard(lambda index, table: table[index], (P(*shard_axes), P()), P(*shard_axes))
+
+        def tables_dot_meshes(index, tables, *meshes):
+            # sum_i tables[i][index] * meshes[i], in one pass over each block (no table mesh is materialized)
+            f = lambda index, tables, *meshes: sum(table[index] * mesh for table, mesh in zip(tables, meshes))
+            return per_shard(f, (P(*shard_axes), P()) + (P(*shard_axes),) * len(meshes), P(*shard_axes))(index, tables, *meshes)
+
+
+    # --- Outputs: groups of output multipoles read from one FFT ---
+    # each entry: index of the output multipole, its k-hat polynomial, parity (imaginary part for odd ell),
+    # and whether to drop k = 0
+
+    if theory_los == 'global':
+        n = np.asarray(los_vector, dtype='f8')
+
+        def output_poly(ell):
+            # (2 ell + 1) L_ell(mu), symmetrized as the estimator does for odd ell: [L(mu) + L(-mu)] / 2
+            legendre = poly_add(poly_legendre(ell, n), poly_legendre(ell, -n)) if ell % 2 else poly_legendre(ell, n)
+            return poly_scale(legendre, (2 * ell + 1) / (1 + ell % 2))
+
+        output_groups = [[dict(ill=ill, kpoly=output_poly(ell), odd=ell % 2, remove_zero=True) for ill, ell in enumerate(output_ells)]]
+    else:
+        # local line of sight: one group per output harmonic Y_lm, 4 pi Y_lm(k-hat) Y_lm(x-hat) summing to (2 ell + 1) L_ell
+        output_groups = [[dict(ill=ill, kpoly=poly_scale(get_real_Ylm_poly(ell, m), four_pi), odd=ell % 2, remove_zero=ell == 0)]
+                         for ill, ell in enumerate(output_ells) for m in range(-ell, ell + 1)]
+
+    # --- Local theory line of sight: the theory P(k, mu1, mu2) = sum_{ell1, ell2} coeff L_ell1(mu1) L_ell2(mu2) ---
+    # (the Cholesky decomposition of the Gaussian mock, see the notes); the two legs' harmonics multiply into L_p, p = 0, 2, 4
+
+    if theory_los == 'local':
+        cholesky_coefficients = {(0, 0): [(0, 1.), (4, -7. / 18.)], (0, 2): [(2, 1. / 2.), (4, -5. / 18.)],
+                                 (2, 0): [(2, 1. / 2.), (4, -5. / 18.)], (2, 2): [(4, 35. / 18.)]}  # (ell1, ell2): [(theory ell, coeff)]
+        leg_pairs = []  # per theory column, {p: [(ell1, ell2, coeff)]}
+        for theory_ell in theory_ells:
+            leg_pairs.append({})
+            for (ell1, ell2), coefficients in cholesky_coefficients.items():
+                coeff = sum(c for ell, c in coefficients if ell == theory_ell)
+                for p in (0, 2, 4):
+                    if coeff and real_gaunt((p, 0), (ell1, 0), (ell2, 0)):
+                        leg_pairs[-1].setdefault(p, []).append((ell1, ell2, coeff))
+
+    # --- Bases, per theory column ---
+    # order: top-hat order p ('infinite'); s_power: power of s in the accumulator (wide angle);
+    # mesh theory only: the shell's k-hat polynomial (harmonic (p, mp) for the local line of sight), scale, and edges
+    # among 'open' [k0, k1), 'closed' [k0, k1], 'nonzero' (closed, without k = 0), 'zero' (k = 0 only)
+
+    bases = []
+    for icol, theory_ell in enumerate(theory_ells):
+        if theory_los == 'global':
+            bases.append([dict(order=theory_ell, s_power=0, kpoly=poly_legendre(theory_ell, n), kscale=ncells, edges='open')])
+        elif theory_los == 'firstpoint':
+            theory_ell, wide_angle = theory_ell
+            if infinite:
+                bases.append([dict(order=theory_ell, s_power=wide_angle)])
+            else:  # one per harmonic of the theory multipole
+                bases.append([dict(order=theory_ell, s_power=wide_angle, kpoly=get_real_Ylm_poly(theory_ell, m), kscale=1., edges='closed')
+                              for m in range(-theory_ell, theory_ell + 1)])
+        elif infinite:  # one per p
+            bases.append([dict(order=p, s_power=0) for p in sorted(leg_pairs[icol])])
+        else:
+            # one per harmonic Y_pmp; plus the k = 0 mode, where k-hat is undefined: the harmonics reduce to constants,
+            # whose product is not the Gaunt sum
+            bases.append([dict(order=p, s_power=0, harmonic=(p, mp), kpoly=get_real_Ylm_poly(p, mp), kscale=1., edges='nonzero')
+                          for p in sorted(leg_pairs[icol]) for mp in range(-p, p + 1)]
+                         + [dict(order=0, s_power=0, kpoly=poly_const(1.), kscale=1., edges='zero')])
+
+    # --- Q stage: the accumulators of one output group, theory column and subset of bases ---
+
+    def get_q_terms(group, icol, basis_indices):
+        # Q_b(s) = sum over terms of P_b(s-hat) IFFT[conj(FFT(W1 w1)) FFT(W2 w2)](s), as
+        # {weighting w1: {weighting w2: {position of b in basis_indices: P_b}}}. A weighting is
+        # (x-hat polynomial key, power of 1/|x|); None for the bare second selection (its FFT is cached)
+        terms = {}
+
+        def add_term(weight1, weight2, position, spoly):
+            spolys = terms.setdefault(weight1, {}).setdefault(weight2, {})
+            spolys[position] = poly_add(spolys.get(position, {}), spoly)
+
+        unit_weight = (poly_key(poly_const(1.)), 0)
+        if theory_los == 'global':
+            # one term: the cross-correlation of the selections, times V L_ell'(s-hat . n) with 'infinite'
+            spoly = poly_scale(poly_legendre(theory_ells[icol], n), float(np.prod(np.asarray(mattrs.boxsize)))) if infinite else poly_const(1.)
+            add_term(unit_weight, unit_weight, 0, spoly)
+            return terms
+
+        output_ylm = poly_scale(group[0]['kpoly'], 1. / four_pi)  # Y_lm of the output harmonic, weighting the first selection
+        if theory_los == 'firstpoint':
+            # the theory's L_ell'(k-hat . x1-hat) = 4 pi / (2 ell' + 1) sum_m1 Y_ell'm1(k-hat) Y_ell'm1(x1-hat)
+            theory_ell, wide_angle = theory_ells[icol]
+            norm = four_pi / (2 * theory_ell + 1)
+            for m1 in range(-theory_ell, theory_ell + 1):
+                weight1 = (poly_key(poly_mul(output_ylm, get_real_Ylm_poly(theory_ell, m1))), wide_angle)
+                if infinite:  # one accumulator, with Y_ell'm1(s-hat) folded in
+                    add_term(weight1, None, 0, poly_scale(get_real_Ylm_poly(theory_ell, m1), norm * cell_volume))
+                elif m1 + theory_ell in basis_indices:  # one accumulator per harmonic, Y_ell'm1(k-hat) in its basis
+                    add_term(weight1, None, basis_indices.index(m1 + theory_ell), poly_const(norm))
+            return terms
+
+        # local: L_ell1(k-hat . x1-hat) L_ell2(k-hat . x2-hat) with both expanded in harmonics, each with its selection
+        for position, basis_index in enumerate(basis_indices):
+            basis = bases[icol][basis_index]
+            if infinite or basis['edges'] != 'zero':
+                pairs = leg_pairs[icol][basis['order']]
+            else:  # the k = 0 mode takes every pair of the theory column
+                pairs = sorted({pair for p in leg_pairs[icol] for pair in leg_pairs[icol][p]})
+            for ell1, ell2, coeff in pairs:
+                norm = coeff * four_pi**2 / ((2 * ell1 + 1) * (2 * ell2 + 1)) * (cell_volume if infinite else 1.)
+                for m1, m2 in itertools.product(range(-ell1, ell1 + 1), range(-ell2, ell2 + 1)):
+                    if infinite:
+                        # Y_ell1m1(k-hat) Y_ell2m2(k-hat) = sum_mp gaunt Y_pmp(k-hat), carried by Y_pmp(s-hat) in the accumulator
+                        p = basis['order']
+                        spoly = poly_add(*[poly_scale(get_real_Ylm_poly(p, mp), norm * real_gaunt((p, mp), (ell1, m1), (ell2, m2))) for mp in range(-p, p + 1)])
+                    elif basis['edges'] == 'zero':
+                        # at k = 0: the product of the two harmonics' constant terms
+                        spoly = poly_const(norm * get_real_Ylm_poly(ell1, m1).get((0, 0, 0), 0.) * get_real_Ylm_poly(ell2, m2).get((0, 0, 0), 0.))
+                    else:
+                        # the Gaunt coefficient of this basis harmonic Y_pmp(k-hat)
+                        spoly = poly_const(norm * real_gaunt(basis['harmonic'], (ell1, m1), (ell2, m2)))
+                    if any(spoly.values()):
+                        weight1 = (poly_key(poly_mul(output_ylm, get_real_Ylm_poly(ell1, m1))), 0)
+                        weight2 = (poly_key(get_real_Ylm_poly(ell2, m2)), 0)
+                        add_term(weight1, weight2, position, spoly)
+        return terms
+
+    @partial(jax.jit, static_argnames=('xpower',))
+    def fft_weighted_selection(selection, xcoefficients, xpower=0):
+        # FFT[W(x) w(x-hat) / |x|^xpower]
+        xvec = mattrs.xcoords(sparse=True)
+        weighted = selection * poly_evaluate(xcoefficients, 'x', xvec)
+        if xpower:
+            weighted = weighted * jnp.sqrt(sum(xx**2 for xx in xvec))**(-xpower)
+        return mattrs.r2c(weighted)
+
+    @partial(jax.jit, static_argnames=('s_powers',), donate_argnums=(0,))
+    def accumulate(accumulators, fft1, fft2, scoefficients, s_powers=()):
+        # Q_b += P_b(s-hat) s^power IFFT[conj(fft1) fft2] (global: the estimator's convention, fft1 conj(fft2) / N)
+        if theory_los == 'global':
+            correlation = mattrs.c2r(fft1 * fft2.conj()) / ncells
+        else:
+            correlation = mattrs.c2r(fft1.conj() * fft2)
+        svec = mattrs.xcoords(kind='separation', sparse=True)
+        snorm = jnp.sqrt(sum(xx**2 for xx in svec))
+        return tuple(accumulator + poly_evaluate(scoefficients[i], 's', svec) * snorm**s_power * correlation
+                     for i, (accumulator, s_power) in enumerate(zip(accumulators, s_powers)))
+
+    @partial(jax.jit, static_argnames=('s_powers',))
+    def periodic_accumulators(scoefficients, s_powers=()):
+        # periodic box: no selection, the accumulators are the s-hat polynomials themselves
+        svec = mattrs.xcoords(kind='separation', sparse=True)
+        snorm = jnp.sqrt(sum(xx**2 for xx in svec))
+        return tuple(constrain(jnp.broadcast_to(poly_evaluate(scoefficients[i], 's', svec) * snorm**s_power, real_shape).astype(rdtype))
+                     for i, s_power in enumerate(s_powers))
+
+    def selection_fft(iselection, weight):
+        if weight is None: return selection2_fft  # cached
+        xpoly_key, xpower = weight
+        return sync(fft_weighted_selection(selections[iselection], poly_coefficients(xpoly_key, 'x'), xpower=xpower))
+
+    def get_accumulators(group, icol, basis_indices):
+        s_powers = tuple(bases[icol][basis_index]['s_power'] for basis_index in basis_indices)
+        terms = get_q_terms(group, icol, basis_indices)
+        if periodic:  # a single term, with no selection
+            spolys = next(iter(next(iter(terms.values())).values()))
+            scoefficients = jnp.stack([poly_coefficients(spolys.get(position, {}), 's') for position in range(len(basis_indices))])
+            return periodic_accumulators(scoefficients, s_powers=s_powers)
+        accumulators = tuple(zero_mesh() for _ in basis_indices)
+        for weight1, terms1 in terms.items():
+            fft1 = selection_fft(0, weight1)
+            for weight2, spolys in terms1.items():
+                # update only the accumulators this term feeds: the Gaunt coefficients leave most of them untouched
+                fed = sorted(spolys)
+                updated = sync(accumulate(tuple(accumulators[position] for position in fed), fft1, selection_fft(1, weight2),
+                                          jnp.stack([poly_coefficients(spolys[position], 's') for position in fed]),
+                                          s_powers=tuple(s_powers[position] for position in fed)))
+                accumulators = tuple(updated[fed.index(position)] if position in fed else accumulator for position, accumulator in enumerate(accumulators))
+        return accumulators
+
+    # --- Per input bin: one jitted call each (inside a scan, XLA hoists the loop-invariant gathers and materializes them) ---
+
+    def tophat(order, edge, s):
+        # top hat of the input bin in configuration space, the exact Bessel integral over the bin
+        return BesselIntegral(edge, s, ell=order, edges=True, method='exact', mode='backward').w[..., 0]
+
+    @partial(jax.jit, static_argnames=('orders',))
+    def apply_tophats(accumulators, edge, orders=()):
+        # 'infinite': sum_b T_p(s) Q_b(s)
+        if same_spacing:
+            tables = jnp.stack([tophat(order, edge, s_table).astype(rdtype) for order in orders])
+            return tables_dot_meshes(squared_index('s', real_shape), tables, *accumulators)
+        # not the same spacing along all axes: slab by slab, as the exact top hat is not fused and takes ~50 meshes of temporaries at once
+        snorm = jnp.broadcast_to(jnp.sqrt(sum(xx**2 for xx in mattrs.xcoords(kind='separation', sparse=True))), real_shape)
+        return jax.lax.map(lambda args: sum(tophat(order, edge, args[0]) * accumulator for order, accumulator in zip(orders, args[1:])),
+                           (snorm,) + tuple(accumulators))
+
+    def in_shell(knorm, edge, edges):
+        # whether |k| is in the input bin, with the given edge convention
+        inside = (knorm >= edge[0]) & ((knorm < edge[1]) if edges == 'open' else (knorm <= edge[1]))
+        if edges == 'nonzero': inside &= knorm > 0.
+        if edges == 'zero': inside &= knorm == 0.
+        return inside
+
+    @partial(jax.jit, static_argnames=('edges',))
+    def shell_mesh(kcoefficients, kscale, edge, edges='closed'):
+        # mesh theory: the Fourier modes in the input bin, times a k-hat polynomial
+        if same_spacing:
+            inside = table_lookup(squared_index('k', complex_shape), in_shell(k_table, edge, edges).astype(rdtype))
+        else:
+            inside = in_shell(jnp.sqrt(sum(kk**2 for kk in mattrs.kcoords(sparse=True))), edge, edges).astype(rdtype)
+        return (inside * poly_evaluate(kcoefficients, 'k', mattrs.kcoords(sparse=True)) * kscale).astype(mattrs.cdtype)
+
+    inverse_fft = jax.jit(mattrs.c2r)
+    apply_bases = jax.jit(lambda basis_meshes, accumulators: sum(basis * accumulator for basis, accumulator in zip(basis_meshes, accumulators)))  # sum_b B_b(s) Q_b(s)
+
+    @partial(jax.jit, static_argnames=('odds', 'remove_zeros', 'transform'))
+    def bin_outputs(field, kcoefficients, scales, bin, odds=(), remove_zeros=(), transform=True):
+        # for each output multipole of the group: bin_k[K(k-hat) FFT(field)] (field already in Fourier space if not transform);
+        # bin is an argument, not a closure, so that its arrays are not baked into the compiled kernel
+        fourier = mattrs.r2c(field) if transform else field
+        results = []
+        for kc, scale, odd, remove_zero in zip(kcoefficients, scales, odds, remove_zeros):
+            value = poly_evaluate(kc, 'k', mattrs.kcoords(sparse=True)) * fourier
+            results.append(scale * bin(value.imag if odd else value.real, remove_zero=remove_zero))
+        return jnp.stack(results)
+
+    # --- Memory plan: how many output groups share a pass (and its bases), and how many bases per pass ---
+    # In real meshes per device: the accumulators of the groups in a pass, the bases kept for one input bin (mesh theory),
+    # and the peak of one FFT stage (input, output, workspace; c2r also copies its input), with one mesh of margin.
+    # Sharing bases between groups only pays for the mesh theory ('infinite' bases cost nothing).
+
+    complex_cost = 1 if mattrs.is_hermitian else 2  # a complex mesh on jaxdecomp's full layout is two real ones
+    fixed_cost = (complex_cost if theory_los == 'firstpoint' else 0)  # the cached FFT of the second selection
+    fixed_cost += max(3 * complex_cost + 1, 1 + 2 * complex_cost if infinite else 2 + 3 * complex_cost)
+    groups_per_pass = 1 if infinite else len(output_groups)
+    bases_per_pass = max(len(column_bases) for column_bases in bases)
+    device = jax.local_devices()[0]
+    stats = device.memory_stats() if device.platform != 'cpu' else None
+    if stats and stats.get('bytes_limit', 0):
+        mesh_bytes = ncells * jnp.dtype(rdtype).itemsize / max(mattrs.sharding_mesh.devices.size, 1)
+        free_meshes = (stats['bytes_limit'] - stats['bytes_in_use']) / mesh_bytes - 1.
+
+        def fits(groups_per_pass, bases_per_pass):
+            return groups_per_pass * bases_per_pass + (0 if infinite else bases_per_pass) + fixed_cost <= free_meshes
+
+        while groups_per_pass > 1 and not fits(groups_per_pass, bases_per_pass): groups_per_pass -= 1
+        while bases_per_pass > 1 and not fits(groups_per_pass, bases_per_pass): bases_per_pass -= 1
+        if jax.process_count() > 1:  # all processes must take the same plan, or the collectives deadlock
+            from jax.experimental import multihost_utils
+            plan = multihost_utils.broadcast_one_to_all(np.array([groups_per_pass, bases_per_pass], dtype='i4'))
+            groups_per_pass, bases_per_pass = (int(x) for x in plan)
+    logging.getLogger('compute_mesh2_spectrum_window').info(
+        f'{theory_los} theory line of sight, {"infinite" if infinite else "mesh"} theory: '
+        f'{groups_per_pass} output group(s) x {bases_per_pass} basis(es) per pass, same spacing: {same_spacing}.')
+
+    # --- Run: theory column by theory column, pass by pass, input bin by input bin ---
+
+    selection2_fft = sync(fft_weighted_selection(selections[1], poly_coefficients(poly_const(1.), 'x'))) if theory_los == 'firstpoint' else None
+    input_edges = [jnp.asarray(edge, dtype=rdtype) for edge in np.asarray(theory_edges)]
+    wmat = np.zeros((len(theory_ells), len(input_edges), len(output_ells) * nbins_out), dtype=np.complex128)
+    direct = periodic and not infinite  # periodic box with the mesh theory: the shell is the Fourier field itself, no FFT
+
+    def split(n, size):  # 0, ..., n - 1 in ceil(n / size) chunks
+        return [list(chunk) for chunk in np.array_split(np.arange(n), -(-n // size))]
+
+    passes = [(icol, basis_indices, group_indices) for icol in range(len(theory_ells))
+              for basis_indices in split(len(bases[icol]), bases_per_pass) for group_indices in split(len(output_groups), groups_per_pass)]
+    if pbar:
+        from tqdm import tqdm
+        passes = tqdm(passes)
+
+    for icol, basis_indices, group_indices in passes:
+        pass_bases = [bases[icol][basis_index] for basis_index in basis_indices]
+        accumulators = {} if direct else {igroup: get_accumulators(output_groups[igroup], icol, basis_indices) for igroup in group_indices}
+        output_args = {}
+        for igroup in group_indices:
+            group = output_groups[igroup]
+            kcoefficients = jnp.stack([poly_coefficients(entry['kpoly'], 'k') for entry in group])
+            scales = jnp.asarray([rnorm[entry['ill']] for entry in group], dtype=rdtype)
+            options = dict(odds=tuple(int(entry['odd']) for entry in group), remove_zeros=tuple(bool(entry['remove_zero']) for entry in group))
+            output_args[igroup] = (kcoefficients, scales, options)
+
+        for iedge, edge in enumerate(input_edges):
+            if direct:
+                basis = pass_bases[0]
+                fourier = sync(shell_mesh(poly_coefficients(basis['kpoly'], 'k'), basis['kscale'], edge, edges=basis['edges']))
+            elif not infinite:  # the bases of this input bin, shared by the output groups of the pass
+                basis_meshes = [sync(inverse_fft(shell_mesh(poly_coefficients(basis['kpoly'], 'k'), basis['kscale'], edge, edges=basis['edges'])))
+                                for basis in pass_bases]
+            for igroup in group_indices:
+                kcoefficients, scales, options = output_args[igroup]
+                if direct:
+                    result = bin_outputs(fourier, kcoefficients, scales, bin, transform=False, **options)
+                elif infinite:
+                    field = sync(apply_tophats(accumulators[igroup], edge, orders=tuple(basis['order'] for basis in pass_bases)))
+                    result = bin_outputs(field, kcoefficients, scales, bin, **options)
+                else:
+                    field = sync(apply_bases(basis_meshes, accumulators[igroup]))
+                    result = bin_outputs(field, kcoefficients, scales, bin, **options)
+                result = np.asarray(sync(result))
+                # bases and passes add up: odd multipoles are kept as imaginary parts (selected by the caller)
+                for entry, value in zip(output_groups[igroup], result):
+                    columns = slice(entry['ill'] * nbins_out, (entry['ill'] + 1) * nbins_out)
+                    wmat[icol, iedge, columns] += 1j * value if entry['odd'] else value
+    return wmat.reshape(-1, wmat.shape[-1]).T
+
+
 def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | MeshAttrs, edgesin: np.ndarray, ellsin: tuple=None,
-                                  bin: BinMesh2SpectrumPoles=None, los: str | np.ndarray='z',
-                                  buffer=None, batch_size=None, pbar=False, norm=None, flags=tuple()) -> WindowMatrix:
+                                  bin: BinMesh2SpectrumPoles=None, los: str | np.ndarray='z', pbar=False, norm=None, flags=tuple()) -> WindowMatrix:
     r"""
     Compute the power spectrum window matrix from mesh.
 
@@ -1132,43 +1719,38 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
     edgesin : np.ndarray
         Input bin edges.
     ellsin : tuple, list
-        Input multipole orders.
+        Input multipole orders. For a local line of sight (``los`` 'firstpoint', 'local' or 'endpoint'), the theory
+        line of sight defaults to the first point, with optional wide-angle orders ``(ell, n)``;
+        pass ``(ellsin, 'local')`` for the local (end point) theory line of sight.
     bin : BinMesh2SpectrumPoles
         Output binning.
     los : str, array, default=None
         If ``los`` is 'firstpoint' or 'local' (resp. 'endpoint'), use local (varying) first point (resp. end point) line-of-sight.
         Else, may be 'x', 'y' or 'z', for one of the Cartesian axes.
         Else, a 3-vector.
-    buffer : str or device, optional
-        Buffer for intermediate results (meshes).
-        If string, save intermerdiate meshes to this path.
-    batch_size : int, optional
-        Batch size for computation: how many meshes hold in memory.
     pbar : bool, optional
         Whether to show a progress bar.
     norm : float, optional
         Normalization factor.
     flags : tuple, optional
-        Additional computation flags.
-        - "smooth": smooth approximation to the window matrix (no binning effect)
-        - "infinite": input power spectrum is turned into theory correlation function with "infinite" resolution.
-        - else: input power spectrum is defined on the mesh. Useful for control variate estimates.
+        - "infinite": each input bin is the exact top hat of the theory, transformed analytically to configuration
+          space ("infinite" resolution); the output binning stays exact over the mesh modes.
+        - else (default): each input bin is the shell of mesh modes in the bin, i.e. the theory is defined on the mesh.
+          Useful for control variate estimates.
 
     Returns
     -------
     wmat : WindowMatrix
     """
-    tophat_method = 'exact'
-
-    from .utils import BesselIntegral
+    unknown = set(flags) - {'infinite'}
+    if unknown:
+        raise ValueError(f'unknown flags {unknown}; the only one is "infinite"')
+    infinite = 'infinite' in flags
 
     meshes, fields = _format_meshes(*meshes)
     periodic = isinstance(meshes[0], MeshAttrs)
-    if periodic:
-        assert fields[1] == fields[0]
-        mattrs = meshes[0]
-    else:
-        mattrs = meshes[0].attrs
+    if periodic: assert fields[1] == fields[0]
+    mattrs = meshes[0] if periodic else meshes[0].attrs
     rdtype = mattrs.rdtype
 
     _norm = mattrs.meshsize.prod(dtype=rdtype) / mattrs.cellsize.prod()
@@ -1181,483 +1763,65 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
     los, vlos, swap = _format_los(los, ndim=mattrs.ndim)
     ells = bin.ells
 
-    def _2r(mesh):
-        if not isinstance(mesh, RealMeshField):
-            mesh = mesh.c2r()
-        return mesh
-
-    def _2c(mesh):
-        if not isinstance(mesh, ComplexMeshField):
-            mesh = mesh.r2c()
-        return mesh
-
     if isinstance(edgesin, ObservableTree):
         ellsin = edgesin.ells
         edgesin = next(iter(edgesin)).edges('k')
     else:
+        edgesin = np.asarray(edgesin)
         if edgesin.ndim != 2:
-            edgesin = jnp.column_stack([edgesin[:-1], edgesin[1:]])
+            edgesin = np.column_stack([edgesin[:-1], edgesin[1:]])
 
-    def np_map(f, xs):
-        return jnp.array(list(map(f, xs)))
+    # Theory line of sight: global, or for a local measured line of sight the first point (with wide-angle orders) or local
+    theory_los = 'global'
+    if vlos is None:
+        theory_los = 'firstpoint'
+        if len(ellsin) == 2 and isinstance(ellsin[1], str):
+            ellsin, theory_los = ellsin
+        if theory_los not in ['firstpoint', 'local']:
+            raise NotImplementedError(f'theory los {theory_los} not implemented')
+    if np.ndim(ellsin) == 0: ellsin = (ellsin,)
+    ellsin = list(ellsin)
+    if theory_los == 'firstpoint':
+        ellsin = [ellin if isinstance(ellin, tuple) else (ellin, 0) for ellin in ellsin]
 
-    svec = mattrs.xcoords(kind='separation', sparse=True)
+    # Selections as real meshes, line-of-sight leg first; a periodic box has none (constant for a local line of sight)
+    if periodic:
+        selections = None if theory_los == 'global' else [mattrs.create(kind='real', fill=1.).value] * 2
+    else:
+        if swap: meshes = meshes[::-1]
+        selections = [mesh.value if isinstance(mesh, RealMeshField) else mesh.c2r().value for mesh in meshes[:1 if fields[1] == fields[0] else 2]]
+        selections = selections * (2 // len(selections))  # the same array twice for an auto-correlation
+    del meshes
 
-    if pbar:
-        from tqdm import tqdm
-        t = tqdm(total=len(edgesin), bar_format='{l_bar}{bar}| {n:.0f}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]')
-
-        def round(n):
-            return int(n * 1e6) / 1e6
-
-    if vlos is not None:
-
-        if np.ndim(ellsin) == 0: ellsin = (ellsin,)
-        ellsin = list(ellsin)
-        common = False
-
-        if not periodic:
-
-            for imesh, mesh in enumerate(meshes[:1 if fields[1] == fields[0] else 2]):
-                meshes[imesh] = _2c(mesh)
-            if fields[1] == fields[0]:
-                meshes[1] = meshes[0]
-
-            Q = _2r(meshes[0] * meshes[1].conj()) / mattrs.meshsize.prod(dtype=rdtype)
-        else:
-            Q = None
-            mask_in = jnp.all(edgesin >= bin.edges[0], axis=-1) & jnp.all(edgesin <= bin.edges[-1], axis=-1)
-            mask_edges = jnp.all(bin.edges >= edgesin[0], axis=-1) & jnp.all(bin.edges <= edgesin[-1], axis=-1)
-            common = mask_edges.sum() == mask_in.sum() and jnp.allclose(edgesin[mask_in], bin.edges[mask_edges])
-
+    # Periodic box, theory on the output bins: the window is diagonal
+    common = False
+    if periodic and theory_los == 'global' and not infinite:
+        mask_in = np.all(edgesin >= bin.edges[0], axis=-1) & np.all(edgesin <= bin.edges[-1], axis=-1)
+        mask_edges = np.all(bin.edges >= edgesin[0], axis=-1) & np.all(bin.edges <= edgesin[-1], axis=-1)
+        common = mask_edges.sum() == mask_in.sum() and np.allclose(edgesin[mask_in], bin.edges[mask_edges])
+    if common:
         kvec = mattrs.kcoords(sparse=True)
         knorm = jnp.sqrt(sum(kk**2 for kk in kvec))
         mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.where(knorm == 0., 1., knorm)
-
-        def _bin(Aell):
+        wmat = []
+        for ellin in ellsin:
+            Aell = mattrs.create(kind='complex', fill=get_legendre(ellin)(mu) * mattrs.meshsize.prod(dtype=rdtype))
             spectrum = []
             for ill, ell in enumerate(ells):
                 leg = get_legendre(ell)(mu)
                 odd = ell % 2
                 if odd: leg += get_legendre(ell)(-mu)
                 spectrum.append((2 * ell + 1) / (1 + odd) * bin(Aell * leg, remove_zero=True) * rnorm[ill])
-            return jnp.concatenate(spectrum)
-
-        def my_map(f, xs):
-            if pbar:
-                return np_map(f, xs)
-            return jax.lax.map(f, xs=xs, batch_size=batch_size)
-
-        wmat = []
-
-        if 'smooth' in flags:
-
-            spherical_jn = {ell: get_spherical_jn(ell) for ell in set(ells)}
-            sedges = None
-            #sedges = np.arange(0., rmesh1.boxsize.max() / 2., rmesh1.cellsize.min() / 4.)
-            sbin = BinMesh2CorrelationPoles(mattrs, edges=sedges)
-            kout = jnp.where(bin.nmodes == 0, 0., bin.xavg)
-
-            for ellin in ellsin:
-
-                wmat_tmp = []
-                for ill, ell in enumerate(ells):
-                    snorm = jnp.sqrt(sum(xx**2 for xx in svec))
-                    smu = sum(xx * ll for xx, ll in zip(svec, vlos)) / jnp.where(snorm == 0., 1., snorm)
-                    Qs = sbin((Q if Q is not None else 1.) * get_legendre(ell)(smu) * get_legendre(ellin)(smu))
-                    if ell != 0: Qs = Qs.at[0].set(0.)
-                    Qs = jnp.where(sbin.nmodes == 0, 0., Qs)
-                    savg = jnp.where(sbin.nmodes == 0, 0., sbin.xavg)
-                    snmodes = sbin.nmodes
-
-                    del snorm
-
-                    def f(edgein):
-                        tophat_Qs = BesselIntegral(edgein, savg, ell=ellin, edges=True, method=tophat_method, mode='backward').w[..., 0] * mattrs.boxsize.prod() * Qs
-
-                        def f2(kout):
-                            return (-1)**(ell // 2) * jnp.sum(snmodes * spherical_jn[ell](kout * savg) * tophat_Qs)
-
-                        batch_size = int(min(max(mattrs.meshsize.prod(dtype=float) / savg.size, 1), kout.size))
-                        spectrum = jax.lax.map(f2, kout, batch_size=batch_size)
-
-                        if pbar:
-                            t.update(n=round(1 / len(ells) / len(ellsin)))
-                        return (2 * ell + 1) * spectrum* rnorm[ill]
-
-                    wmat_tmp.append(my_map(f, edgesin))
-                wmat.append(jnp.concatenate(wmat_tmp, axis=-1))
-
-        elif 'infinite' in flags:
-            snorm = jnp.sqrt(sum(xx**2 for xx in svec))
-            smu = sum(xx * ll for xx, ll in zip(svec, vlos)) / jnp.where(snorm == 0., 1., snorm)
-
-            for ellin in ellsin:
-                legin = get_legendre(ellin)(smu)
-
-                def f(edgein):
-                    Aell = BesselIntegral(edgein, snorm, ell=ellin, edges=True, method=tophat_method, mode='backward').w[..., 0] * legin * mattrs.boxsize.prod(dtype=rdtype)
-                    Aell = mattrs.create(kind='real', fill=Aell)
-                    if Q is not None: Aell *= Q
-                    spectrum = _bin(_2c(Aell))
-                    if pbar:
-                        t.update(n=round(1 / len(ellsin)))
-                    return spectrum
-
-                wmat.append(my_map(f, edgesin))
-
-        else:
-
-            for ellin in ellsin:
-                legin = get_legendre(ellin)(mu)
-
-                if common:
-                    Aell = mattrs.create(kind='complex', fill=legin * mattrs.meshsize.prod(dtype=rdtype))
-                    spectrum = _bin(Aell)
-                    wmat_ellin = jnp.zeros_like(spectrum, shape=(edgesin.shape[0], spectrum.size))
-                    wmat_ellin = wmat_ellin.at[jnp.tile(jnp.flatnonzero(mask_in), len(bin.ells)), jnp.tile(mask_edges, len(bin.ells))].set(spectrum)
-
-                else:
-
-                    def f(edgein):
-                        Aell = mattrs.create(kind='complex', fill=((knorm >= edgein[0]) & (knorm < edgein[-1])) * legin * mattrs.meshsize.prod(dtype=rdtype))
-                        if Q is not None: Aell = _2c(Q * _2r(Aell))
-                        spectrum = _bin(Aell)
-                        if pbar:
-                            t.update(n=round(1 / len(ellsin)))
-                        return spectrum
-                    wmat_ellin = my_map(f, edgesin)
-
-                wmat.append(wmat_ellin)
-
-        wmat = jnp.concatenate(wmat, axis=0).T
-
+            spectrum = np.asarray(jnp.concatenate(spectrum))
+            # the i-th selected input bin is the i-th selected output bin, in each output multipole
+            rows = np.tile(np.flatnonzero(mask_in), len(bin.ells))
+            cols = np.flatnonzero(np.tile(mask_edges, len(bin.ells)))
+            wmat_ellin = np.zeros((edgesin.shape[0], spectrum.size), dtype=spectrum.dtype)
+            wmat_ellin[rows, cols] = spectrum[cols]
+            wmat.append(wmat_ellin)
+        wmat = np.concatenate(wmat, axis=0).T
     else:
-        theory_los = 'firstpoint'
-        if len(ellsin) == 2 and isinstance(ellsin[1], str):
-            ellsin, theory_los = ellsin
-        if np.ndim(ellsin) == 0: ellsin = (ellsin,)
-        ellsin = list(ellsin)
-
-        # In this case, theory must be a dictionary of (multipole, wide_angle_order)
-        if swap: meshes = meshes[::-1]
-
-        if periodic:
-            meshes = [mattrs.create(kind='real', fill=1.)]
-
-        rmesh1 = _2r(meshes[0])
-        rmesh2 = rmesh1 if fields[1] == fields[0] else _2r(meshes[1])
-        A0 = _2c(meshes[0] if fields[1] == fields[0] else meshes[1])
-        del meshes
-
-        # The real-space grid
-        xvec = mattrs.xcoords(sparse=True)
-
-        # The Fourier-space grid
-        kvec = A0.coords(sparse=True)
-
-        Ylms = {ell: [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)] for ell in set(ells) | set(ellsin)}
-        spherical_jn = {ell: get_spherical_jn(ell) for ell in set(ells) | set(ellsin)}
-        has_buffer = False
-
-        if isinstance(buffer, str) and buffer in ['gpu', 'cpu']:
-            buffer = jax.devices(buffer)[0]
-            has_buffer = True
-        elif isinstance(buffer, (str, Path)):
-            buffer = str(buffer)
-            has_buffer = True
-
-        def my_map(f, xs):
-            if has_buffer or pbar:
-                return np_map(f, xs)
-            return jax.lax.map(f, xs=xs, batch_size=batch_size)
-
-        def dump_to_buffer(mesh, key):
-            toret = None
-            if buffer is None:
-                toret = mesh
-            elif isinstance(buffer, str):
-                key = '_'.join(list(map(str, key)))
-                toret = os.path.join(buffer, f'mesh_{key}.npz')
-                mesh.save(toret)
-            else:
-                toret = jax.device_put(mesh, device=buffer, donate=True)
-            return toret
-
-        def load_from_buffer(obj):
-            if buffer is None:
-                toret = obj
-            elif isinstance(buffer, str):
-                toret = RealMeshField.load(obj)
-            else:
-                toret = jax.device_put(obj)
-            return toret
-
-        if theory_los == 'firstpoint':
-
-            ellsin = [ellin if isinstance(ellin, tuple) else (ellin, 0) for ellin in ellsin]
-            wmat_tmp = {}
-            if 'smooth' in flags:
-                sedges = None
-                #sedges = np.arange(0., rmesh1.boxsize.max() / 2., rmesh1.cellsize.min() / 4.)
-                sbin = BinMesh2CorrelationPoles(rmesh1, edges=sedges)
-                kout = jnp.where(bin.nmodes == 0, 0., bin.xavg)
-
-                for ellin, wain in ellsin:
-                    wmat_tmp[ellin, wain] = 0
-                    for ill, ell in enumerate(ells):
-                        Qs = 0.
-                        xnorm = jnp.sqrt(sum(xx**2 for xx in xvec))
-                        snorm = jnp.sqrt(sum(xx**2 for xx in svec))
-                        for im1, Yl1m1 in enumerate(Ylms[ellin]):
-                            for im, Ylm in enumerate(Ylms[ell]):
-                                Q = (4. * np.pi) / (2 * ellin + 1) * _2r(_2c(rmesh1 * xnorm**(-wain) * Ylm(*xvec) * Yl1m1(*xvec)).conj() * A0) * snorm**wain
-                                Qs += 4. * np.pi * sbin(Q * Ylm(*svec) * Yl1m1(*svec)) * mattrs.cellsize.prod()
-
-                        if ell != 0: Qs = Qs.at[0].set(0.)
-                        Qs = jnp.where(sbin.nmodes == 0, 0., Qs)
-                        savg = jnp.where(sbin.nmodes == 0, 0., sbin.xavg)
-                        snmodes = sbin.nmodes
-
-                        del xnorm, snorm
-
-                        def f(edgein):
-                            tophat_Qs = BesselIntegral(edgein, savg, ell=ellin, edges=True, method=tophat_method, mode='backward').w[..., 0] * Qs
-
-                            def f2(kout):
-                                return (-1)**(ell // 2) * jnp.sum(snmodes * spherical_jn[ell](kout * savg) * tophat_Qs)
-
-                            batch_size = int(min(max(mattrs.meshsize.prod(dtype=float) / savg.size, 1), kout.size))
-                            spectrum = jax.lax.map(f2, kout, batch_size=batch_size) * rnorm[ill]
-
-                            if pbar:
-                                t.update(n=round(1 / len(ells) / len(ellsin)))
-                            spectrum = jnp.zeros_like(spectrum, shape=(len(ells), spectrum.size)).at[ill].set(spectrum)
-                            return spectrum.ravel()
-
-                        wmat_tmp[ellin, wain] += my_map(f, edgesin)
-
-            elif 'infinite' in flags:
-                for ellin, wain in ellsin:
-                    wmat_tmp[ellin, wain] = 0
-                    for ill, ell in enumerate(ells):
-                        for im, Ylm in enumerate(Ylms[ell]):
-                            xnorm = jnp.sqrt(sum(xx**2 for xx in xvec))
-                            snorm = jnp.sqrt(sum(xx**2 for xx in svec))
-                            Qs = 0.
-                            for im1, Yl1m1 in enumerate(Ylms[ellin]):
-                                Q = (4. * np.pi) / (2 * ellin + 1) * _2r(_2c(rmesh1 * xnorm**(-wain) * Ylm(*xvec) * Yl1m1(*xvec)).conj() * A0) * snorm**wain
-                                Qs += Yl1m1(*svec) * Q * mattrs.cellsize.prod()
-                            del xnorm
-
-                            def f(edgein):
-                                tophat_Qs = BesselIntegral(edgein, snorm, ell=ellin, edges=True, method=tophat_method, mode='backward').w[..., 0] * Qs
-                                spectrum = 4 * jnp.pi * bin(Ylm(*kvec) * _2c(tophat_Qs), remove_zero=ell == 0) * rnorm[ill]
-                                if pbar:
-                                    t.update(n=round(1. / sum(len(Ylms[ell]) for ell in ells) / len(ellsin)))
-                                spectrum = jnp.zeros_like(spectrum, shape=(len(ells), spectrum.size)).at[ill].set(spectrum)
-                                return spectrum.ravel()
-                            wmat_tmp[ellin, wain] += my_map(f, edgesin)
-            else:
-
-                for ellin, wain in ellsin:
-                    wmat_tmp[ellin, wain] = 0
-                    Qs = {}
-                    for im1, Yl1m1 in enumerate(Ylms[ellin]):
-                        for ill, ell in enumerate(ells):
-                            if 'recompute' in flags: Qs = {}
-                            xnorm = jnp.sqrt(sum(xx**2 for xx in xvec))
-                            snorm = jnp.sqrt(sum(xx**2 for xx in svec))
-                            for im, Ylm in enumerate(Ylms[ell]):
-                                key = ell, im, im1
-                                tmp = (4. * np.pi) / (2 * ellin + 1) * _2r(_2c(rmesh1 * xnorm**(-wain) * Ylm(*xvec) * Yl1m1(*xvec)).conj() * A0) * snorm**wain
-                                Qs[key] = dump_to_buffer(tmp, key)
-                            del xnorm, snorm
-                            if 'recompute' in flags:
-                                def f(edgein):
-                                    Aell = {ell: {im: 0. for im, Ylm in enumerate(Ylms[ell])} for ell in ells}
-                                    knorm = jnp.sqrt(sum(xx**2 for xx in kvec))
-                                    xi = mattrs.create(kind='complex', fill=((knorm >= edgein[0]) & (knorm <= edgein[-1])) * Yl1m1(*kvec)).c2r()
-                                    for im in Aell[ell]:
-                                        Aell[ell][im] += xi * load_from_buffer(Qs[ell, im, im1])
-
-                                    Aell[ell] = sum(Aell[ell][im].r2c() * Ylms[ell][im](*kvec) for im in Aell[ell])
-                                    spectrum = 4 * jnp.pi * bin(Aell[ell], remove_zero=ell == 0) * rnorm[ill]
-                                    del Aell[ell]
-                                    if pbar:
-                                        t.update(n=round((im1 + 1) / sum(len(Ylms[ell]) for ell in ells)) / sum(len(Ylms[ell]) for ell, _ in ellsin))
-                                    spectrum = jnp.zeros_like(spectrum, shape=(len(ells), spectrum.size)).at[ill].set(spectrum)
-                                    return spectrum.ravel()
-
-                                wmat_tmp[ellin, wain] += my_map(f, edgesin)
-
-                    if 'recompute' not in flags:
-                        def f(edgein):
-                            Aell = {ell: {im: 0. for im, Ylm in enumerate(Ylms[ell])} for ell in ells}
-                            knorm = jnp.sqrt(sum(xx**2 for xx in kvec))
-                            for im1, Yl1m1 in enumerate(Ylms[ellin]):
-                                xi = mattrs.create(kind='complex', fill=((knorm >= edgein[0]) & (knorm <= edgein[-1])) * Yl1m1(*kvec)).c2r()
-                                for ell in Aell:
-                                    for im in Aell[ell]:
-                                        Aell[ell][im] += xi * load_from_buffer(Qs[ell, im, im1])
-
-                            spectrum = []
-                            for ill, ell in enumerate(ells):
-                                Aell[ell] = sum(Aell[ell][im].r2c() * Ylms[ell][im](*kvec) for im in Aell[ell])
-                                spectrum.append(4 * jnp.pi * bin(Aell[ell], remove_zero=ell == 0) * rnorm[ill])
-                                del Aell[ell]
-                            if pbar:
-                                t.update(n=round((im1 + 1) / sum(len(Ylms[ell]) for ell, _ in ellsin)))
-                            return jnp.concatenate(spectrum)
-
-                        wmat_tmp[ellin, wain] = my_map(f, edgesin)
-
-            wmat = jnp.concatenate(list(wmat_tmp.values()), axis=0).T
-
-        elif theory_los == 'local':
-
-            wmat_tmp = {}
-            if 'smooth' in flags:
-                sedges = None
-                #sedges = np.arange(0., rmesh1.boxsize.max() / 2., rmesh1.cellsize.min() / 4.)
-                sbin = BinMesh2CorrelationPoles(rmesh1, edges=sedges)
-                kout = jnp.where(bin.nmodes == 0, 0., bin.xavg)
-
-                for ell1, ell2 in itertools.product((2, 0), (2, 0)):
-                    wmat_tmp[ell1, ell2] = 0
-                    for ill, ell in enumerate(ells):
-                        ps = [p for p in (0, 2, 4) if real_gaunt((p, 0), (ell1, 0), (ell2, 0))]
-                        Qs = {p: 0. for p in ps}
-                        for (im1, Yl1m1), (im2, Yl2m2) in itertools.product(enumerate(Ylms[ell1]), enumerate(Ylms[ell2])):
-                            for im, Ylm in enumerate(Ylms[ell]):
-                                Q = (4. * np.pi)**2 / ((2 * ell1 + 1) * (2 * ell2 + 1)) * _2r(_2c(rmesh1 * Ylm(*xvec) * Yl1m1(*xvec)).conj() * _2c(rmesh2 * Yl2m2(*xvec)))
-                                for p in ps:
-                                    key = p
-                                    tmp = 0.
-                                    for imp, Ypmp in enumerate(Ylms[p]):
-                                        rg = real_gaunt((p, imp - p), (ell1, im1 - ell1), (ell2, im2 - ell2))
-                                        if rg:  # rg != 0
-                                            tmp += rg * Ylm(*svec) * Ypmp(*svec) * Q
-                                    if hasattr(tmp, 'shape'):
-                                        tmp = 4. * np.pi * sbin(tmp) * mattrs.cellsize.prod()
-                                        Qs[key] += dump_to_buffer(tmp, key)
-
-                        for p in ps:
-                            Q = load_from_buffer(Qs[p])
-                            if ell != 0: Q = Q.at[0].set(0.)
-                            Q = jnp.where(sbin.nmodes == 0, 0., Q)
-                            savg = jnp.where(sbin.nmodes == 0, 0., sbin.xavg)
-                            snmodes = sbin.nmodes
-
-                            def f(edgein):
-                                tophat_Q = BesselIntegral(edgein, savg, ell=p, edges=True, method=tophat_method, mode='backward').w[..., 0] * Q
-
-                                def f2(kout):
-                                    return (-1)**(ell // 2) * jnp.sum(snmodes * spherical_jn[ell](kout * savg) * tophat_Q)
-
-                                batch_size = int(min(max(mattrs.meshsize.prod(dtype=float) / savg.size, 1), kout.size))
-                                spectrum = jax.lax.map(f2, kout, batch_size=batch_size) * rnorm[ill]
-                                if pbar:
-                                    t.update(n=round(1 / len(ells) / 6))
-                                spectrum = jnp.zeros_like(spectrum, shape=(len(ells), spectrum.size)).at[ill].set(spectrum)
-                                return spectrum.ravel()
-
-                            wmat_tmp[ell1, ell2] += my_map(f, edgesin)
-
-            elif 'infinite' in flags:
-                for ell1, ell2 in itertools.product((2, 0), (2, 0)):
-                    wmat_tmp[ell1, ell2] = 0
-                    for ill, ell in enumerate(ells):
-                        ps = [p for p in (0, 2, 4) if real_gaunt((p, 0), (ell1, 0), (ell2, 0))]
-                        for im, Ylm in enumerate(Ylms[ell]):
-                            Qs = {p: 0. for p in ps}
-                            snorm = jnp.sqrt(sum(xx**2 for xx in svec))
-                            for (im1, Yl1m1), (im2, Yl2m2) in itertools.product(enumerate(Ylms[ell1]), enumerate(Ylms[ell2])):
-                                Q = (4. * np.pi)**2 / ((2 * ell1 + 1) * (2 * ell2 + 1)) * _2r(_2c(rmesh1 * Ylm(*xvec) * Yl1m1(*xvec)).conj() * _2c(rmesh2 * Yl2m2(*xvec)))
-                                for p in ps:
-                                    for imp, Ypmp in enumerate(Ylms[p]):
-                                        rg = real_gaunt((p, imp - p), (ell1, im1 - ell1), (ell2, im2 - ell2))
-                                        if rg:  # rg != 0
-                                            Qs[p] += rg * Ypmp(*svec) * Q
-                            for p in Qs:
-                                Qs[p] = dump_to_buffer(Qs[p] * mattrs.cellsize.prod(), p)
-
-                            def f(edgein):
-                                xi = 0.
-                                for p in ps:
-                                    tophat = BesselIntegral(edgein, snorm, ell=p, edges=True, method=tophat_method, mode='backward').w[..., 0]
-                                    Q = load_from_buffer(Qs[p])
-                                    xi += tophat * Q
-                                spectrum = 4 * jnp.pi * bin(Ylm(*kvec) * _2c(xi), remove_zero=ell == 0) * rnorm[ill]
-                                if pbar:
-                                    t.update(n=round(1 / sum(len(Ylms[ell]) for ell in ells) / 4))
-                                spectrum = jnp.zeros_like(spectrum, shape=(len(ells), spectrum.size)).at[ill].set(spectrum)
-                                return spectrum.ravel()
-                            wmat_tmp[ell1, ell2] += my_map(f, edgesin)
-
-            else:
-
-                for ell1, ell2 in itertools.product((2, 0), (2, 0)):
-                    wmat_tmp[ell1, ell2] = 0
-                    Qs = {}
-                    for im12, (Yl1m1, Yl2m2) in enumerate(itertools.product(Ylms[ell1], Ylms[ell2])):
-                        for ill, ell in enumerate(ells):
-                            if 'recompute' in flags: Qs = {}
-                            for im, Ylm in enumerate(Ylms[ell]):
-                                key = ell, im, im12
-                                tmp = (4. * np.pi)**2 / ((2 * ell1 + 1) * (2 * ell2 + 1)) * _2r(_2c(rmesh1 * Ylm(*xvec) * Yl1m1(*xvec)).conj() * _2c(rmesh2 * Yl2m2(*xvec)))
-                                Qs[key] = dump_to_buffer(tmp, key)
-                            if 'recompute' in flags:
-                                def f(edgein):
-                                    knorm = jnp.sqrt(sum(xx**2 for xx in kvec))
-                                    Aell = {ell: {im: 0. for im, Ylm in enumerate(Ylms[ell])} for ell in ells}
-                                    xi = mattrs.create(kind='complex', fill=((knorm >= edgein[0]) & (knorm <= edgein[-1])) * Yl1m1(*kvec) * Yl2m2(*[-kk for kk in kvec])).c2r()
-                                    for im in Aell[ell]:
-                                        Aell[ell][im] += xi * load_from_buffer(Qs[ell, im, im12])
-                                    Aell[ell] = sum(Aell[ell][im].r2c() * Ylms[ell][im](*kvec) for im in Aell[ell])
-                                    spectrum = 4 * jnp.pi * bin(Aell[ell], remove_zero=ell == 0) * rnorm[ill]
-                                    if pbar:
-                                        t.update(n=round((im + 1) / sum(len(Ylms[ell]) for ell in ells) / 36))
-                                    spectrum = jnp.zeros_like(spectrum, shape=(len(ells), spectrum.size)).at[ill].set(spectrum)
-                                    return spectrum.ravel()
-                                wmat_tmp[ell1, ell2] += my_map(f, edgesin)
-
-                    if 'recompute' not in flags:
-                        knorm = jnp.sqrt(sum(xx**2 for xx in kvec))
-
-                        def f(edgein):
-                            Aell = {ell: {im: 0. for im, Ylm in enumerate(Ylms[ell])} for ell in ells}
-                            for im12, (Yl1m1, Yl2m2) in enumerate(itertools.product(Ylms[ell1], Ylms[ell2])):
-                                xi = mattrs.create(kind='complex', fill=((knorm >= edgein[0]) & (knorm <= edgein[-1])) * Yl1m1(*kvec) * Yl2m2(*[-kk for kk in kvec])).c2r()
-                                # Typically takes ~ 2x the time to load all Qs than the above FFT
-                                # Not great, but... recomputing 15 FFTs would have taken more time
-                                for ell in Aell:
-                                    for im in Aell[ell]:
-                                        Aell[ell][im] += xi * load_from_buffer(Qs[ell, im, im12])
-                            spectrum = []
-                            for ill, ell in enumerate(ells):
-                                Aell[ell] = sum(Aell[ell][im].r2c() * Ylms[ell][im](*kvec) for im in Aell[ell])
-                                spectrum.append(4 * jnp.pi * bin(Aell[ell], remove_zero=ell == 0) * rnorm[ill])
-                                del Aell[ell]
-                            if pbar:
-                                t.update(n=round((im12 + 1) / 36))
-                            return jnp.concatenate(spectrum)
-
-                        wmat_tmp[ell1, ell2] = my_map(f, edgesin)
-
-            wmat = jnp.zeros((len(ellsin),) + wmat_tmp[0, 0].shape, dtype=wmat_tmp[0, 0].dtype)
-            coeff2 = {(0, 0): [(0, 1), (4, -7. / 18.)],
-                      (0, 2): [(2, 1. / 2.), (4, -5. / 18.)],
-                      (2, 2): [(4, 35. / 18.)]}
-            coeff2[2, 0] = coeff2[0, 2]
-            for illin, ellin in enumerate(ellsin):
-                for ell1, ell2 in coeff2:
-                    coeff = sum(coeff * (ell == ellin) for ell, coeff in coeff2[ell1, ell2])
-                    wmat = wmat.at[illin].add(coeff * wmat_tmp[ell1, ell2])
-            wmat = wmat.reshape(-1, wmat.shape[-1]).T
-
-        else:
-            raise NotImplementedError(f'theory los {theory_los} not implemented')
+        wmat = _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, ellsin, edgesin, rnorm, los_vector=vlos, infinite=infinite, pbar=pbar)
 
     wmat = np.array(wmat)
     observable, start = [], 0
@@ -1665,16 +1829,14 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
         observable.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=jnp.zeros_like(bin.xavg), num_shotnoise=jnp.zeros_like(bin.xavg), norm=jnp.ones_like(bin.xavg) * norm[ill], ell=ell))
         stop = start + observable[-1].size
         wmat[start:stop] = wmat[start:stop].real if ell % 2 == 0 else wmat[start:stop].imag
-        stop = start
+        start = stop
     wmat = wmat.real
     observable = Mesh2SpectrumPoles(observable)
 
     theory = []
     kin, edgesin = jnp.mean(edgesin, axis=-1), edgesin
     for ill, ell in enumerate(ellsin):
-        #theory.append(ObservableLeaf(k=kin, k_edges=edgesin, value=jnp.zeros_like(kin), coords=['k']))
         theory.append(Mesh2SpectrumPole(k=kin, k_edges=edgesin, num_raw=jnp.zeros_like(kin)))
-    #theory = Mesh2SpectrumPoles(theory, ells=ellsin)
     kw = dict(ells=list(ellsin))
     if isinstance(ellsin[0], tuple):  # ell, wide-angle order
         kw = dict(ells=[ell[0] for ell in ellsin], wa_orders=[ell[1] for ell in ellsin])

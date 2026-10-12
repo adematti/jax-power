@@ -213,11 +213,11 @@ def test_mesh_power():
         #mock(random.key(43), los='x')
         #mock(random.key(43), los='local')
 
-        for flag in ['smooth', 'infinite'][1:]:
+        for flags in [(), ('infinite',)]:
             for los, thlos in [('x', None), ('firstpoint', 'firstpoint'), ('firstpoint', 'local')]:
-                print(flag, los, thlos, flush=True)
+                print(flags, los, thlos, flush=True)
                 mean = compute_mesh2_spectrum_mean(mattrs, theory=(theory, thlos) if thlos is not None else theory, bin=bin, los=los)
-                wmatrix = compute_mesh2_spectrum_window(mattrs, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, flags=(flag,))
+                wmatrix = compute_mesh2_spectrum_window(mattrs, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, flags=flags)
 
 
 def test_mem():

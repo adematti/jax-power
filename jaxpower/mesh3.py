@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, get_sharding_mesh, _get_hermitian_weights, _find_unique_edges, _get_bin_attrs, _bincount,
 compute_normalization, compute_box_normalization, split_particles, __format_meshes, _gather_mpi, get_mpicomm)
-from .mesh2 import _get_los_vector
+from .mesh2 import _get_los_vector, _is_same_spacing, _get_squared_index_modes, _find_unique_edges_from_modes, _get_bin_attrs_from_modes, _sum_per_bin, _get_shell_mask
 from .types import Mesh3SpectrumPole, Mesh3SpectrumPoles, Mesh3CorrelationPole, Mesh3CorrelationPoles, ObservableLeaf, ObservableTree, WindowMatrix
 from .utils import real_gaunt, get_legendre, get_spherical_jn, get_Ylm, get_Ylm_all, wigner_3j, wigner_9j, register_pytree_dataclass
 
@@ -60,12 +60,16 @@ def _make_edges3(kind, mattrs, edges, ells, basis='scoccimarro', batch_size=None
     if kind == 'complex':
         vec = mattrs.kcoords(kind='separation', sparse=True)
         vec0 = mattrs.kfun.min()
-        if mattrs.is_hermitian:
-            wmodes = _get_hermitian_weights(vec, mattrs.meshsize, sharding_mesh=None)
     else:
         vec = mattrs.xcoords(kind='separation', sparse=True)
         vec0 = mattrs.cellsize.min()
     vecmax = vec0 * np.min(mattrs.meshsize) / 2.
+    # Same spacing along all axes: the norm depends only on the integer i^2 + j^2 + k^2, so bin each leg through a table of the bin of each
+    # i^2 + j^2 + k^2, instead of storing the bin index (and hermitian weight) of every mode
+    same_spacing = _is_same_spacing(mattrs, kind)
+    if same_spacing: norms, counts = _get_squared_index_modes(mattrs, kind)
+    elif kind == 'complex' and mattrs.is_hermitian:
+        wmodes = _get_hermitian_weights(vec, mattrs.meshsize, sharding_mesh=None)
     #print(vecmax)
 
     if edges is None:
@@ -77,7 +81,9 @@ def _make_edges3(kind, mattrs, edges, ells, basis='scoccimarro', batch_size=None
         if isinstance(edge, dict):
             step = edge.get('step', None)
             if step is None:
-                edge = _find_unique_edges(vec, vec0, xmin=edge.get('min', 0.), xmax=edge.get('max', np.inf))
+                xmin, xmax = edge.get('min', 0.), edge.get('max', np.inf)
+                if same_spacing: edge = _find_unique_edges_from_modes(norms, counts, xmin=xmin, xmax=xmax)
+                else: edge = _find_unique_edges(vec, vec0, xmin=xmin, xmax=xmax)
             else:
                 edge = np.arange(edge.get('min', 0.), edge.get('max', vecmax), step)
         else:
@@ -89,18 +95,22 @@ def _make_edges3(kind, mattrs, edges, ells, basis='scoccimarro', batch_size=None
 
     ells = _format_ells(ells, basis=basis)
 
-    coords = jnp.sqrt(sum(xx**2 for xx in vec))
-    ibin1d, nmodes1d, xavg1d, edges1d = [], [], [], []
+    if not same_spacing: coords = jnp.sqrt(sum(xx**2 for xx in vec))
+    ibin1d, squared_index_bins1d, nmodes1d, xavg1d, edges1d = [], [], [], [], []
     for edge in edges[:ndim]:
-        ib, nm, x = _get_bin_attrs(coords, edge, wmodes, ravel=False)
-        ib = ib - 1
-        x /= nm
-        ibin1d.append(ib)
+        if same_spacing:
+            table, nm, x = _get_bin_attrs_from_modes(norms, counts, edge)
+            squared_index_bins1d.append(table)
+        else:
+            ib, nm, x = _get_bin_attrs(coords, edge, wmodes, ravel=False)
+            ibin1d.append(ib - 1)
+        x = x / nm
         nmodes1d.append(nm)
         xavg1d.append(x)
         edges1d.append(jnp.column_stack([edge[:-1], edge[1:]]))
     edges1d = edges1d + [edges1d[-1]] * (ndim - len(edges1d))
-    ibin1d = ibin1d + [ibin1d[-1]] * (ndim - len(ibin1d))
+    if same_spacing: ibin1d, squared_index_bins1d = None, tuple(squared_index_bins1d + [squared_index_bins1d[-1]] * (ndim - len(squared_index_bins1d)))
+    else: ibin1d, squared_index_bins1d = tuple(ibin1d + [ibin1d[-1]] * (ndim - len(ibin1d))), None
     nmodes1d = nmodes1d + [nmodes1d[-1]] * (ndim - len(nmodes1d))
     iedges1d = [jnp.arange(len(xx)) for xx in nmodes1d]
     xavg1d = xavg1d + [xavg1d[-1]] * (ndim - len(xavg1d))
@@ -173,7 +183,7 @@ def _make_edges3(kind, mattrs, edges, ells, basis='scoccimarro', batch_size=None
     else:
         _buffer_iedges = None
 
-    return dict(edges=edges, ibin1d=tuple(ibin1d), edges1d=tuple(edges1d), nmodes1d=tuple(nmodes1d), xavg1d=tuple(xavg1d), nmodes=nmodes, xavg=xavg, wmodes=wmodes, mattrs=mattrs, basis=basis, batch_size=batch_size, buffer_size=buffer_size, _iedges=iedges, _buffer_iedges=_buffer_iedges, ells=ells)
+    return dict(edges=edges, ibin1d=ibin1d, squared_index_bins1d=squared_index_bins1d, edges1d=tuple(edges1d), nmodes1d=tuple(nmodes1d), xavg1d=tuple(xavg1d), nmodes=nmodes, xavg=xavg, wmodes=wmodes, mattrs=mattrs, basis=basis, batch_size=batch_size, buffer_size=buffer_size, _iedges=iedges, _buffer_iedges=_buffer_iedges, ells=ells)
 
 
 @partial(register_pytree_dataclass, meta_fields=['basis', 'batch_size', 'buffer_size', 'ells'])
@@ -203,6 +213,7 @@ class BinMesh3SpectrumPoles(object):
     edges1d: tuple = None
     xavg1d: tuple = None
     ibin1d: tuple = None
+    squared_index_bins1d: tuple = None
     nmodes: jax.Array = None
     xavg: jax.Array = None
     wmodes: jax.Array = None
@@ -213,6 +224,7 @@ class BinMesh3SpectrumPoles(object):
     batch_size: int = 1
     buffer_size: int = 0
     ells: tuple = None
+    _kind = 'complex'  # binned coordinates: wavevectors
 
     def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, ells=0, basis='sugiyama', batch_size=None, buffer_size=0, mask_edges=None):
         if not isinstance(mattrs, MeshAttrs):
@@ -227,7 +239,7 @@ class BinMesh3SpectrumPoles(object):
             #symfactor = jnp.where((xmid[1] == xmid[0]) & (xmid[2] == xmid[0]), 6, symfactor)
 
             def bin(axis, ibin):
-                return mattrs.c2r(self.ibin1d[axis] == ibin)
+                return mattrs.c2r(self.shell(axis, ibin))
 
             def reduce(meshes):
                 return prod(meshes).sum()
@@ -235,6 +247,17 @@ class BinMesh3SpectrumPoles(object):
             nmodes = self.bin_reduce_meshs(bin, reduce) * self.mattrs.meshsize.prod(dtype=self.mattrs.rdtype)**2
             nmodes = [nmodes] * len(ells)
             self.__dict__.update(nmodes=nmodes)
+
+    def shell(self, axis, ibin):
+        """Mask of the modes of 1d bin ``ibin`` on leg ``axis``."""
+        if self.squared_index_bins1d is None: return self.ibin1d[axis] == ibin
+        return _get_shell_mask(self.mattrs, self._kind, self.squared_index_bins1d[axis], ibin)
+
+    def sum1d(self, mesh, axis):
+        """Sum of the mesh over the modes of each 1d bin of leg ``axis``, counting the conjugate modes the rfft does not store."""
+        value, nbins = getattr(mesh, 'value', mesh), len(self.nmodes1d[axis])
+        if self.squared_index_bins1d is None: return _bincount(self.ibin1d[axis] + 1, value, weights=self.wmodes, length=nbins)
+        return _sum_per_bin(self.mattrs, self._kind, self.squared_index_bins1d[axis], value, nbins)
 
     def bin_reduce_meshs(self, bin, reduce):
         """
@@ -303,7 +326,7 @@ class BinMesh3SpectrumPoles(object):
             values.append(value)
 
         def bin(axis, ibin):
-            return self.mattrs.c2r(values[axis] * (self.ibin1d[axis] == ibin))
+            return self.mattrs.c2r(values[axis] * self.shell(axis, ibin))
 
         def reduce(meshes):
             return prod(meshes, 1. if 'scoccimarro' in self.basis else values[2]).sum()
@@ -339,6 +362,7 @@ class BinMesh3CorrelationPoles(object):
     edges1d: tuple = None
     xavg1d: tuple = None
     ibin1d: tuple = None
+    squared_index_bins1d: tuple = None
     nmodes: jax.Array = None
     xavg: jax.Array = None
     wmodes: jax.Array = None
@@ -351,6 +375,7 @@ class BinMesh3CorrelationPoles(object):
     buffer_size: int = 0
     ells: tuple = None
     klimit: tuple = None
+    _kind = 'real'  # binned coordinates: separations
 
     def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, ells=0, basis='sugiyama', batch_size=None, buffer_size=0, mask_edges=None, klimit=None):
         if not isinstance(mattrs, MeshAttrs):
@@ -361,6 +386,8 @@ class BinMesh3CorrelationPoles(object):
         self.__dict__.update(klimit=klimit)
 
     bin_reduce_meshs = BinMesh3SpectrumPoles.bin_reduce_meshs
+    shell = BinMesh3SpectrumPoles.shell
+    sum1d = BinMesh3SpectrumPoles.sum1d
 
     def __call__(self, *meshes, ell=(0, 0, 0), remove_zero=False):
         """
@@ -824,8 +851,7 @@ def _compute_scoccimarro_S(cmeshw, cmeshw2, sumw3, bin=None, los='z'):
     mattrs = cmeshw.attrs
 
     def bin_mesh2(mesh, axis):
-        nmodes1d = bin.nmodes1d[axis]
-        return _bincount(bin.ibin1d[axis] + 1, getattr(mesh, 'value', mesh), weights=bin.wmodes, length=len(nmodes1d)) / nmodes1d
+        return bin.sum1d(mesh, axis) / bin.nmodes1d[axis]
 
     def apply_fourier_legendre(ell, cmesh):
         mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.sqrt(sum(kk**2 for kk in kvec)).at[(0,) * mattrs.ndim].set(1.)
@@ -883,8 +909,7 @@ def _compute_sugiyama_spectrum_S122(rmesh, cmesh, s111=dict(), cmesh_s111=1., bi
     los, vlos = _format_los(los, ndim=mattrs.ndim)
 
     def bin_mesh2(bin, mesh, axis):
-        nmodes1d = bin.nmodes1d[axis]
-        return _bincount(bin.ibin1d[axis] + 1, getattr(mesh, 'value', mesh), weights=bin.wmodes, length=len(nmodes1d)) / nmodes1d
+        return bin.sum1d(mesh, axis) / bin.nmodes1d[axis]
 
     rmesh -= rmesh.mean()
     cmesh = cmesh.clone(value=cmesh.value.at[(0,) * cmesh.ndim].set(0.))  # remove zero-mode
@@ -960,8 +985,7 @@ def _compute_sugiyama_correlation_S122(rmesh, cmesh, s111=dict(), cmesh_s111=1.,
     los, vlos = _format_los(los, ndim=mattrs.ndim)
 
     def bin_mesh2(mesh, axis):
-        nmodes1d = bin.nmodes1d[axis]
-        return _bincount(bin.ibin1d[axis] + 1, getattr(mesh, 'value', mesh), weights=bin.wmodes, length=len(nmodes1d)) / nmodes1d
+        return bin.sum1d(mesh, axis) / bin.nmodes1d[axis]
 
     rmesh -= rmesh.mean()
     cmesh = cmesh.clone(value=cmesh.value.at[(0,) * cmesh.ndim].set(0.))  # remove zero-mode

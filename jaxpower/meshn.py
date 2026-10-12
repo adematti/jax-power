@@ -45,6 +45,7 @@ from dataclasses import dataclass
 
 from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, staticarray, _get_hermitian_weights, _find_unique_edges, _get_bin_attrs,
 compute_box_normalization, __format_meshes)
+from .mesh2 import _is_same_spacing, _get_squared_index_modes, _find_unique_edges_from_modes, _get_bin_attrs_from_modes, _get_shell_mask
 from .mesh3 import _format_los
 from .types import MeshNSpectrumPole, MeshNSpectrumPoles
 from .utils import get_legendre, register_pytree_dataclass
@@ -80,7 +81,11 @@ def _make_edgesn(mattrs, edges, ells, ndim, basis='scoccimarro', batch_size=None
     vec = mattrs.kcoords(kind='separation', sparse=True)
     vec0 = mattrs.kfun.min()
     wmodes = None
-    if mattrs.is_hermitian:
+    # Same spacing along all axes: the norm depends only on the integer i^2 + j^2 + k^2, so bin each leg through a table of the bin of each
+    # i^2 + j^2 + k^2, instead of storing the bin index (and hermitian weight) of every mode
+    same_spacing = _is_same_spacing(mattrs, 'complex')
+    if same_spacing: norms, counts = _get_squared_index_modes(mattrs, 'complex')
+    elif mattrs.is_hermitian:
         wmodes = _get_hermitian_weights(vec, mattrs.meshsize, sharding_mesh=None)
     vecmax = vec0 * np.min(mattrs.meshsize) / 2.
 
@@ -108,7 +113,9 @@ def _make_edgesn(mattrs, edges, ells, ndim, basis='scoccimarro', batch_size=None
         if isinstance(edge, dict):
             step = edge.get('step', None)
             if step is None:
-                edge = _find_unique_edges(vec, vec0, xmin=edge.get('min', 0.), xmax=edge.get('max', np.inf))
+                xmin, xmax = edge.get('min', 0.), edge.get('max', np.inf)
+                if same_spacing: edge = _find_unique_edges_from_modes(norms, counts, xmin=xmin, xmax=xmax)
+                else: edge = _find_unique_edges(vec, vec0, xmin=xmin, xmax=xmax)
             else:
                 edge = np.arange(edge.get('min', 0.), edge.get('max', vecmax), step)
         else:
@@ -120,13 +127,16 @@ def _make_edgesn(mattrs, edges, ells, ndim, basis='scoccimarro', batch_size=None
     edges = edges + [edges[-1]] * (ndim - len(edges))
     same_edges = all(len(edge) == len(edges[0]) and np.allclose(edge, edges[0]) for edge in edges[1:])
 
-    coords = jnp.sqrt(sum(xx**2 for xx in vec))
-    ibin1d, nmodes1d, xavg1d, edges1d = [], [], [], []
+    if not same_spacing: coords = jnp.sqrt(sum(xx**2 for xx in vec))
+    ibin1d, squared_index_bins1d, nmodes1d, xavg1d, edges1d = [], [], [], [], []
     for edge in edges:
-        ib, nm, x = _get_bin_attrs(coords, edge, wmodes, ravel=False)
-        ib = ib - 1
-        x /= nm
-        ibin1d.append(ib)
+        if same_spacing:
+            table, nm, x = _get_bin_attrs_from_modes(norms, counts, edge)
+            squared_index_bins1d.append(table)
+        else:
+            ib, nm, x = _get_bin_attrs(coords, edge, wmodes, ravel=False)
+            ibin1d.append(ib - 1)
+        x = x / nm
         nmodes1d.append(nm)
         xavg1d.append(x)
         edges1d.append(np.column_stack([edge[:-1], edge[1:]]))
@@ -158,7 +168,8 @@ def _make_edgesn(mattrs, edges, ells, ndim, basis='scoccimarro', batch_size=None
     # (numpy) so that the python-level grouping of legs in bin_reduce_meshs works under jit.
     uiedges = [np.unique(iedges[:, axis]) for axis in range(ndim)]
 
-    return dict(edges=edges, ibin1d=tuple(ibin1d), edges1d=tuple(jnp.asarray(edge) for edge in edges1d), nmodes1d=tuple(nmodes1d), xavg1d=tuple(xavg1d),
+    ibin1d, squared_index_bins1d = (None, tuple(squared_index_bins1d)) if same_spacing else (tuple(ibin1d), None)
+    return dict(edges=edges, ibin1d=ibin1d, squared_index_bins1d=squared_index_bins1d, edges1d=tuple(jnp.asarray(edge) for edge in edges1d), nmodes1d=tuple(nmodes1d), xavg1d=tuple(xavg1d),
                 nmodes=nmodes, xavg=xavg, wmodes=wmodes, mattrs=mattrs, basis=basis, batch_size=batch_size, buffer_size=buffer_size,
                 _iedges=staticarray(iedges), _uiedges=tuple(staticarray(u) for u in uiedges),
                 _same_edges=same_edges, ells=ells, ndim=ndim)
@@ -212,6 +223,7 @@ class BinMeshNSpectrumPoles(object):
     edges1d: tuple = None
     xavg1d: tuple = None
     ibin1d: tuple = None
+    squared_index_bins1d: tuple = None
     nmodes: jax.Array = None
     xavg: jax.Array = None
     wmodes: jax.Array = None
@@ -233,7 +245,7 @@ class BinMeshNSpectrumPoles(object):
 
         # Number of closed n-gons with one leg in each shell
         def bin(axis, ibin):
-            return mattrs.c2r((self.ibin1d[axis] == ibin).astype(mattrs.cdtype))
+            return mattrs.c2r(self.shell(axis, ibin).astype(mattrs.cdtype))
 
         def reduce(meshes):
             return prod(meshes).sum()
@@ -241,6 +253,11 @@ class BinMeshNSpectrumPoles(object):
         nmodes = self.bin_reduce_meshs(bin, reduce, shared=self._same_edges) * self.mattrs.meshsize.prod(dtype=self.mattrs.rdtype)**(self.ndim - 1)
         nmodes = [nmodes] * len(self.ells)
         self.__dict__.update(nmodes=nmodes)
+
+    def shell(self, axis, ibin):
+        """Mask of the modes of 1d bin ``ibin`` on leg ``axis``."""
+        if self.squared_index_bins1d is None: return self.ibin1d[axis] == ibin
+        return _get_shell_mask(self.mattrs, 'complex', self.squared_index_bins1d[axis], ibin)
 
     def bin_reduce_meshs(self, bin, reduce, shared=None):
         """
@@ -332,7 +349,7 @@ class BinMeshNSpectrumPoles(object):
                 shared.append(seen.index(key))
 
         def bin(axis, ibin):
-            return self.mattrs.c2r(values[axis] * (self.ibin1d[axis] == ibin))
+            return self.mattrs.c2r(values[axis] * self.shell(axis, ibin))
 
         def reduce(meshes):
             return prod(meshes).sum()
