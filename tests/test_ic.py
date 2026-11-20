@@ -356,6 +356,71 @@ def test_harmonic_mixed():
             assert rel < 1e-4 and rel_sn < 1e-4  # exact up to the angular and radial quadratures
 
 
+def get_cross_toy():
+    """Two legs for the cross power spectrum, on the toy of get_harmonic_toy: leg A, its geometry, RIC and SYSNet-like harmonic template;
+    leg B, the same footprint with another radial profile (as two weightings of one catalog), its own RIC and a harmonic template of other
+    radial weights (so the harmonic templates of A and B are different weights)."""
+    from jaxpower import ic
+    toy = get_harmonic_toy()
+    redges, geometry_a, norm = toy['redges'], toy['geometry'], toy['norm']
+    shell_centers = (redges[1:] + redges[:-1]) / 2.
+    profile = 1. + 0.5 * (shell_centers - shell_centers[0]) / (shell_centers[-1] - shell_centers[0])  # leg B: g_B = g_A (1 + 0.5 x)
+    geometry_b = [ic.Template(reg.angular, reg.radial * profile, redges) for reg in geometry_a]
+    ic_a = toy['ric'] + toy['harmonic']
+    shuffle = [ic.Template(t.mean[0][0], reg.radial, redges) for t, reg in zip(toy['ric'], geometry_a)]  # the shuffle regions of leg A's RIC
+    ic_b = ic.ric_templates(geometry_b, shuffle)
+    kappa = np.zeros(3 * 32)
+    kappa[3] = 0.8
+    ic_b += ic.harmonic_templates(geometry_b[1], toy['zbin'], kappa)
+    return dict(redges=redges, geometry=(geometry_a, geometry_b), ic=(ic_a, ic_b), norm=norm, lmax=toy['lmax'])
+
+
+def test_cross_identity():
+    """The cross power spectrum of two identical legs is the auto power spectrum (each term, its shot noise and the additive term), with the
+    global integral constraint of each leg."""
+    from jaxpower import ic
+    toy = get_cross_toy()
+    geometry, ic_a, norm, lmax = toy['geometry'][0], toy['ic'][0], toy['norm'], toy['lmax']
+    edges, k = np.linspace(0., 0.3, 31), np.linspace(0.005, 0.15, 6)
+    terms = ('ft', 'tf', 'tt', 'total')
+    kw = dict(norm=norm, lmax=lmax, deconvolve=False)
+    auto = ic.compute_smooth2_ic_window(ic.IC2Model(geometry, ic_a, **kw), edges, k, ells=(0, 2), terms=terms)
+    cross = ic.compute_smooth2_ic_window(ic.IC2Model((geometry, geometry), (ic_a, ic_a), **kw), edges, k, ells=(0, 2), terms=terms)
+    for key in [term for term in terms] + [(term, 'shotnoise') for term in terms] + [('total', 'additive')]:
+        value = lambda out: np.asarray(out[key].value() if isinstance(key, str) else out[key])
+        rel = np.max(np.abs(value(cross) - value(auto))) / max(np.max(np.abs(value(auto))), 1e-300)  # the additive term is zero here
+        print(f'{key}: cross of identical legs vs auto, max |diff| / max {rel:.2e}')
+        assert rel < 1e-12
+
+
+def test_cross_polarization():
+    """Each cross term against the auto model: the field W_A delta + W_B delta (the regions of both legs, the templates of both) has
+    P^{A+B, A+B} = P^{AA} + P^{AB} + P^{BA} + P^{BB}, the line of sight on the first leg of each, every term (ft, tf, tt) and their shot
+    noise; the global integral constraints passed explicitly (alpha of the sum is not the sum of the alphas), harmonic templates included."""
+    from jaxpower import ic
+    toy = get_cross_toy()
+    (geometry_a, geometry_b), (ic_a, ic_b), norm, lmax = toy['geometry'], toy['ic'], toy['norm'], toy['lmax']
+    ic_a = ic_a + ic.gic_templates(geometry_a, ic_a)
+    ic_b = ic_b + ic.gic_templates(geometry_b, ic_b)
+    # groups are labelled per leg (e.g. ('ric', region, part)): in the sum of the two legs, those of A and B must stay apart (a group
+    # shares its radial profile); the normalizations of the harmonic templates keep their label, which names their own template
+    import dataclasses
+    relabel = lambda leg, templates: [t if t.group is None or ic._is_harmonic_normalization(t) else dataclasses.replace(t, group=(leg, t.group)) for t in templates]
+    ic_a, ic_b = relabel('A', ic_a), relabel('B', ic_b)
+    edges, k = np.linspace(0., 0.3, 31), np.linspace(0.005, 0.15, 6)
+    terms = ('ft', 'tf', 'tt', 'total')
+    kw = dict(norm=norm, lmax=lmax, deconvolve=False, gic=False)
+    run = lambda model: ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2), terms=terms)
+    union = run(ic.IC2Model(geometry_a + geometry_b, ic_a + ic_b, **kw))
+    blocks = [run(ic.IC2Model(*legs, **kw)) for legs in [(geometry_a, ic_a), (geometry_b, ic_b)]]
+    blocks += [run(ic.IC2Model((ga, gb), (ia, ib), **kw)) for (ga, ia), (gb, ib) in [((geometry_a, ic_a), (geometry_b, ic_b)), ((geometry_b, ic_b), (geometry_a, ic_a))]]
+    for key in [term for term in terms] + [(term, 'shotnoise') for term in terms]:
+        value = lambda out: np.asarray(out[key].value() if isinstance(key, str) else out[key])
+        rel = np.max(np.abs(sum(value(block) for block in blocks) - value(union))) / np.max(np.abs(value(union)))
+        print(f'{key}: AA + AB + BA + BB vs (A + B)(A + B), max |diff| / max {rel:.2e}')
+        assert rel < 1e-10
+
+
 def test_sugiyama_norm():
     """<Phi_e^2> of the Sugiyama basis over independent directions: the analytic 1 / [(2 l1 + 1)(2 l2 + 1)(2 L + 1) H^2] against a fine quadrature."""
     import jax.numpy as jnp
@@ -419,6 +484,55 @@ def test_smooth3():
     dB = (out['DBP'] @ pth.ravel()).reshape(len(ells), npoint)
     print('modulation: max |Delta B000 / (6 e P0) - 1|', np.max(np.abs(dB[0, sel] / (6. * e * p0) - 1.)))
     assert np.allclose(dB[0, sel], 6. * e * p0, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
+
+
+def test_smooth3_cross():
+    """
+    A cross bispectrum B^{ABB}: constant removal kernels c_A on leg 1 and c_B on legs 2 and 3 give, for constant B, Delta B000 = c_A + 2 c_B;
+    for B000 = k1' + 2 k2', c_A B(q, k2) + c_B B(k1, q) + c_B [B(q, k2) + B(k1, q)] / 2; the swapped multipoles must then be given. The
+    modulation of each ordered pair of legs (l, i), P^{eta_l X_i} = e_{li}, with the theory P^{X_l X_j} = p_{lj} (two distinct spectra):
+    Delta B000 = sum_{i != j} e_{li} p_{lj}, l the third leg.
+    """
+    from jaxpower import ic
+    c_a, c_b = 0.1, 0.25
+    nodes = np.linspace(0., 1., 21)
+    kin = np.column_stack([x.ravel() for x in np.meshgrid(nodes, nodes, indexing='ij')])
+    ells = [(0, 0, 0), (0, 2, 2), (1, 1, 0), (1, 1, 2), (2, 2, 0), (2, 2, 2)]
+    ft_a, ft_b = get_toy_ft(c=c_a), get_toy_ft(c=c_b)
+    kw = dict(kin=kin, ells=ells, nmu=8, nc=16, npsi=8, nx=4)
+    try:  # legs 1 and 2 of different tracers, without the multipoles (2, 0, 2)
+        ic.compute_smooth3_ic_window((ft_a, ft_b, ft_b), **kw)
+    except ValueError as exc:
+        print('cross without the swapped multipoles:', exc)
+    else:
+        raise AssertionError('the swapped multipoles of a cross bispectrum must be given')
+    ellsin = ells + [(2, 0, 2)]
+    # the six ordered pairs of legs (l, i): P^eta of each, and the theory P of each (two distinct spectra: legs 1, 2 with 1, 2)
+    pairs = [(l, i) for l in range(3) for i in range(3) if l != i]
+    e = {pair: 0.3 * (1. + 0.1 * ipair) for ipair, pair in enumerate(pairs)}
+    p = {pair: 2. if 0 in pair else 3. for pair in pairs}
+    pins = {value: get_poles(nodes, [[value] * nodes.size, [0.] * nodes.size, [0.] * nodes.size], ells=[0, 2, 4]) for value in set(p.values())}
+    out = ic.compute_smooth3_ic_window((ft_a, ft_b, ft_b), ellsin=ellsin, modulation={pair: get_poles([0., 2.], [[e[pair], e[pair]]]) for pair in pairs},
+                                       pin={pair: pins[p[pair]] for pair in pairs}, **kw)
+    npoint = len(kin)
+    sel = np.all(kin <= 0.4, axis=-1)  # all legs and replaced legs inside the nodes and the kernel
+    bth = np.zeros((len(ellsin), npoint))
+    bth[0] = 1.
+    dB = (out['DBB'] @ bth.ravel()).reshape(len(ells), npoint)
+    print('constant B: max |Delta B000 / (c_A + 2 c_B) - 1|', np.max(np.abs(dB[0, sel] / (c_a + 2. * c_b) - 1.)), 'other multipoles', np.max(np.abs(dB[1:, sel])))
+    assert np.allclose(dB[0, sel], c_a + 2. * c_b, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
+    qc = 0.075
+    bth[0] = kin[:, 0] + 2. * kin[:, 1]
+    dB = (out['DBB'] @ bth.ravel()).reshape(len(ells), npoint)
+    k1, k2 = kin[sel, 0], kin[sel, 1]
+    expected = c_a * (qc + 2. * k2) + c_b * (k1 + 2. * qc) + 0.5 * c_b * ((qc + 2. * k2) + (k1 + 2. * qc))
+    print('linear B000: max |Delta B000 / expected - 1|', np.max(np.abs(dB[0, sel] / expected - 1.)))
+    assert np.allclose(dB[0, sel], expected, rtol=1e-10, atol=0.)
+    # modulation: one block per distinct theory P, keyed by its pairs of legs
+    dB = sum((out['DBP'][key] @ np.asarray(pins[p[key[0]]].value()).ravel()).reshape(len(ells), npoint) for key in out['DBP'])
+    expected = sum(e[3 - i - j, i] * p[3 - i - j, j] for i in range(3) for j in range(3) if i != j)
+    print('modulation: max |Delta B000 / sum e p - 1|', np.max(np.abs(dB[0, sel] / expected - 1.)), 'blocks', list(out['DBP']))
+    assert len(out['DBP']) == 2 and np.allclose(dB[0, sel], expected, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
 
 
 def test_fkp_modulation_templates():
@@ -838,8 +952,11 @@ if __name__ == '__main__':
     test_gic()
     test_harmonic()
     test_harmonic_mixed()
+    test_cross_identity()
+    test_cross_polarization()
     test_sugiyama_norm()
     test_smooth3()
+    test_smooth3_cross()
     test_fkp_modulation_templates()
     test_smooth3_closure_kernel()
     test_smooth3_shotnoise()

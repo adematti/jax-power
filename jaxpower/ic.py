@@ -748,7 +748,8 @@ def sketch_templates(templates: list, nprobe: int, blocks: list=None, method: st
     return out
 
 
-def harmonic_templates(region: Template, zbin: np.ndarray, removed_fraction: np.ndarray, uncorrelated_power: np.ndarray=None) -> list:
+def harmonic_templates(region: Template, zbin: np.ndarray, removed_fraction: np.ndarray, uncorrelated_power: np.ndarray=None,
+                       radial_weights: np.ndarray=None) -> list:
     r"""
     Templates of imaging weights calibrated on mocks with a harmonic response (e.g. SYSNet), in one imaging region and redshift bin. As
     every :class:`Template`, they do not hold the weights but describe how they respond to the density (derivation: notes, Eq. 162
@@ -785,6 +786,11 @@ def harmonic_templates(region: Template, zbin: np.ndarray, removed_fraction: np.
         density, responses to the density at other degrees, and the weights times the density (a modulation of the field); the weights
         times the data's Poisson noise, white, should be left out (the shot-noise subtraction of the weighted measurement removes it).
         Default: zero.
+    radial_weights : array (nshell,), optional
+        :math:`\lambda_R(s)`, the radial distribution with which the weights read the density (restricted to the bin and normalized to sum 1
+        here). Default: that of the region's randoms in the bin, ``region.radial`` times the shell volumes. Give it when ``region.radial``
+        carries other weights than the catalog's (e.g. the optimal weights of one leg of a cross power spectrum): the weights of the catalog
+        read its density the same way for every leg, and :class:`IC2Model` pairs the harmonic templates of two legs with the same response.
 
     Returns
     -------
@@ -797,7 +803,8 @@ def harmonic_templates(region: Template, zbin: np.ndarray, removed_fraction: np.
     uncorrelated_power = np.zeros_like(kappa) if uncorrelated_power is None else np.asarray(uncorrelated_power, dtype='f8')
     # lambda_RZ(s), the radial distribution of the randoms of the region in the bin, the density being projected with it (Eq. 162)
     zbin = np.asarray(zbin, dtype='f8')
-    radial_weights = (np.diff(np.asarray(redges) ** 3) / 3.) * region.radial * zbin
+    if radial_weights is None: radial_weights = (np.diff(np.asarray(redges) ** 3) / 3.) * region.radial
+    radial_weights = np.asarray(radial_weights, dtype='f8') * zbin
     radial_weights = radial_weights / np.sum(radial_weights)
     g = region.radial * zbin
     harmonic = Template(region.angular, g, redges, response=('harmonic', radial_weights, kappa, uncorrelated_power))
@@ -1038,26 +1045,38 @@ class IC2Model(object):
     splits: tuple
     separations: np.ndarray
     pairs: dict
+    cross: bool = False
 
     def __init__(self, geometry: list, ic: list, norm: float, lmax: int, wsum: float=None, gic: bool=True,
                  deconvolve: bool=True, theta: np.ndarray=None, ds: float=0.25, splits: tuple=(0, 1, 2), iter: int=0, mpicomm=None):
         import healpy as hp
         t0 = time.time()
-        geometry, ic = list(geometry), list(ic)
-        redges = check_common_redges(geometry=geometry, ic=ic)  # everything radial is tabulated on these shells
-        normalized = {t.group[1] for t in ic if _is_harmonic_normalization(t)}
-        if any(t.kind == 'harmonic' and id(t) not in normalized for t in ic):
-            raise ValueError('a harmonic template must come with the normalization of the weights to mean 1 over its region: build it with harmonic_templates')
+        # One leg (auto power spectrum), or two legs A and B (cross power spectrum, e.g. two tracers, or two weightings of one catalog), given
+        # as pairs: geometry = (geometry_A, geometry_B), ic = (ic_A, ic_B), wsum = (wsum_A, wsum_B)
+        cross = isinstance(geometry, tuple)
+        if cross:
+            if not (len(geometry) == 2 and isinstance(ic, tuple) and len(ic) == 2):
+                raise ValueError('cross power spectrum: geometry and ic must both be pairs (leg A, leg B)')
+            if wsum is not None and not (isinstance(wsum, tuple) and len(wsum) == 2): raise ValueError('cross power spectrum: wsum must be a pair')
+            legs_geometry, legs_ic = tuple(list(g) for g in geometry), tuple(list(t) for t in ic)
+            legs_wsum = wsum if wsum is not None else (None, None)
+        else:
+            legs_geometry, legs_ic, legs_wsum = (list(geometry),), (list(ic),), (wsum,)
+        redges = check_common_redges(geometry=sum(legs_geometry, []), ic=sum(legs_ic, []))  # everything radial is tabulated on these shells
+        for leg_ic in legs_ic:
+            normalized = {t.group[1] for t in leg_ic if _is_harmonic_normalization(t)}
+            if any(t.kind == 'harmonic' and id(t) not in normalized for t in leg_ic):
+                raise ValueError('a harmonic template must come with the normalization of the weights to mean 1 over its region: build it with harmonic_templates')
         # Global integral constraint (gic=True, gic_templates): alpha, read on the final catalog, removes the survey mean of what the other
         # templates leave, as rank-one templates added last. The field is then W delta, the plain window convolution: Delta P includes the GIC
-        # (with ic=[], it is the GIC alone). Built first: the survey means of harmonic templates have their own mean windows
-        alpha = gic_templates(geometry, ic) if gic else []
+        # (with ic=[], it is the GIC alone). Built first: the survey means of harmonic templates have their own mean windows. One alpha per leg
+        legs_alpha = tuple(gic_templates(leg_geometry, leg_ic) if gic else [] for leg_geometry, leg_ic in zip(legs_geometry, legs_ic))
         # Sky maps ready for the model, {id(array): (alms, maps, integrals)}, one entry per random subset: non-negative maps (footprints, mean
         # windows) normalized to int Theta = 1, signed maps as given, the pixel window deconvolved, the maps resynthesized from the deconvolved
         # harmonics; the integrals are those of the input maps. Each array is processed once
-        import healpy as hp
         maps = {}
-        for arr in [t.angular for t in geometry + ic + alpha] + [m for t in ic + alpha if t.mean is not None for m, _ in t.mean]:
+        all_templates = sum(legs_geometry, []) + sum(legs_ic, []) + sum(legs_alpha, [])
+        for arr in [t.angular for t in all_templates] + [m for t in all_templates if t.mean is not None for m, _ in t.mean]:
             if id(arr) in maps: continue
             subsets = np.atleast_2d(np.asarray(arr, dtype='f8'))  # the random subsets, (nsplit, npix)
             nside = hp.npix2nside(subsets.shape[-1])
@@ -1085,7 +1104,7 @@ class IC2Model(object):
         # the integrals over the pair separations run over theta, with weights dtheta sin(theta) (np.gradient): it must span [0, pi], increasing
         if not (np.isclose(theta[0], 0.) and np.isclose(theta[-1], np.pi) and np.all(np.diff(theta) > 0.)):
             raise ValueError('theta must increase from 0 to pi')
-        nside = hp.npix2nside(get(geometry[0].angular, 0)[1].size)
+        nside = hp.npix2nside(get(legs_geometry[0][0].angular, 0)[1].size)
         if lmax > 3 * nside - 1:  # the maps resolve degrees up to 3 nside - 1 only
             logger.warning(f'lmax = {lmax} capped at 3 nside - 1 = {3 * nside - 1} (nside = {nside} of the maps): the angular modes above are not modelled')
             lmax = 3 * nside - 1
@@ -1093,21 +1112,29 @@ class IC2Model(object):
         s0, s1, s2 = splits
         # separations at which the theory xi_ell(s) is tabulated: up to the largest distance between two shells, plus margin
         separations = np.arange(0., redges[-1] + redges[-2] + 4. * ds, ds)
-        if wsum is not None:  # the measured normalization, of the data-weighted field, in the units of W delta: divided by alpha^2
-            integral = sum(np.sum((np.diff(np.asarray(redges) ** 3) / 3.) * reg.radial) for reg in geometry)  # int d^3x W, footprints integrating to 1
-            norm = norm * (integral / wsum)**2
-        attrs = dict(redges=redges, geometry=geometry, norm=float(norm), lmax=lmax, theta=theta, ds=float(ds), splits=tuple(splits),
-                     separations=separations)
-
-        harmonic = [t for t in ic if t.kind == 'harmonic']  # calibrated harmonic responses, handled at the end
-        ic = [t for t in ic if t.kind != 'harmonic']
+        # the measured normalization, of the data-weighted fields, in the units of W delta: divided by alpha_A alpha_B (alpha^2 for one leg)
+        for leg_geometry, leg_wsum in zip(legs_geometry * (1 if cross else 2), legs_wsum * (1 if cross else 2)):
+            if leg_wsum is None: continue
+            integral = sum(np.sum((np.diff(np.asarray(redges) ** 3) / 3.) * reg.radial) for reg in leg_geometry)  # int d^3x W, footprints integrating to 1
+            norm = norm * (integral / leg_wsum)
+        attrs = dict(redges=redges, geometry=legs_geometry if cross else legs_geometry[0], norm=float(norm), lmax=lmax, theta=theta, ds=float(ds),
+                     splits=tuple(splits), separations=separations, cross=cross)
 
         # Nothing here depends on the data realization. A template is not given by its measured amplitude delta^t_a but by how that amplitude
         # is obtained from the density: delta^t_a(r) = int ds Lambda_a(r, s) \bar{delta}_{U_a}(s), \bar{delta}_{U_a}(s) = int d^2x U_a delta(s x) the
         # mean of the density over the mean window U_a in shell s. This is linear in delta, and the model only needs the linear map
         # (U_a, Lambda_a): for a Gaussian field, the expected power spectrum of what is removed is a quadratic form of that map with the theory
-        # correlation function.
-        removed, pairs = {'t': ic + alpha}, {}
+        # correlation function. For two legs, the density of each leg is its own (two tracers) or the same (two weightings): all terms are
+        # then linear in the cross correlation function of the two legs.
+        legs_removed = []
+        for leg_ic, leg_alpha in zip(legs_ic, legs_alpha):
+            leg_removed = {'t': [t for t in leg_ic if t.kind != 'harmonic'] + leg_alpha}
+            harmonic = [t for t in leg_ic if t.kind == 'harmonic']  # calibrated harmonic responses, handled at the end
+            if harmonic: leg_removed['h'] = harmonic
+            legs_removed.append(leg_removed)
+        # the field of leg A against what is removed from leg B, and vice versa; one leg: the same
+        (geometry_a, removed_a), (geometry_b, removed_b) = (zip(legs_geometry, legs_removed) if cross else [(legs_geometry[0], legs_removed[0])] * 2)
+        pairs = {}
 
         # Mean windows. Template.mean stores a mean window U_a as a linear combination of maps, ((map, coefficient), ...): a single map for
         # most templates (e.g. a shuffle region), several for the survey means of a group of rank-one templates built above
@@ -1132,29 +1159,29 @@ class IC2Model(object):
         #     Pi^{phi psi}(theta) dtheta = int d^2n d^2m phi(n) psi(m) [angle(n, m) in dtheta],
         # (the pair-count function: with maps of randoms, the weighted number of random pairs at that separation). It follows from the cross
         # angular power of the two maps, C^{phi psi}_l (pair_counts below). The theory enters later, in compute_smooth2_ic_window:
-        # xi^{phi psi}(r, s) = int dtheta Pi^{phi psi}(theta) xi(r, s, theta). Skipped if only harmonic templates are removed
-        if removed['t']:
-            wtheta = jnp.asarray(np.gradient(theta) * np.sin(theta))  # dtheta sin(theta): the measure of the integrals over theta
+        # xi^{phi psi}(r, s) = int dtheta Pi^{phi psi}(theta) xi(r, s, theta).
+        wtheta = jnp.asarray(np.gradient(theta) * np.sin(theta))  # dtheta sin(theta): the measure of the integrals over theta
 
-            # Pi^{phi psi}(theta) dtheta sin(theta): the number of phi--psi pairs at angle theta, 2 pi sum_l (2l + 1) C^{phi psi}_l L_l(cos theta), with
-            # which the shell kernels xi^{phi psi}(r, s) are one integral over theta (Eq. 131; Sec. V E, "Numerical evaluation", shell kernels)
-            def pair_counts(cls):  # dtheta sin(theta) 2 pi sum_l (2l + 1) C_l L_l(cos theta), (..., lmax + 1) -> (..., ntheta)
-                cls = jnp.asarray(cls)
-                ell = jnp.arange(cls.shape[-1])
-                return np.asarray(wtheta * (2. * np.pi * ((2 * ell + 1) * cls) @ _legendre_matrix(cls.shape[-1] - 1, np.cos(theta))))
+        # Pi^{phi psi}(theta) dtheta sin(theta): the number of phi--psi pairs at angle theta, 2 pi sum_l (2l + 1) C^{phi psi}_l L_l(cos theta), with
+        # which the shell kernels xi^{phi psi}(r, s) are one integral over theta (Eq. 131; Sec. V E, "Numerical evaluation", shell kernels)
+        def pair_counts(cls):  # dtheta sin(theta) 2 pi sum_l (2l + 1) C_l L_l(cos theta), (..., lmax + 1) -> (..., ntheta)
+            cls = jnp.asarray(cls)
+            ell = jnp.arange(cls.shape[-1])
+            return np.asarray(wtheta * (2. * np.pi * ((2 * ell + 1) * cls) @ _legendre_matrix(cls.shape[-1] - 1, np.cos(theta))))
 
+        def field_template_pairs(geometry, templates):
             # Field x removed (Eq. 132 [eq:ric_field_removed]). The field in region b correlates with template a through the points of the mean
             # window U_a, where the template's amplitude is measured; at degree L' of the template leg (S_{L'}, Eq. 130), only the degree-L' part
             # of the pattern Theta_a enters. With the two sky maps
             #     phi = Theta_b sum_M' Theta_{a, L'M'} Y_{L'M'},   psi = U_a,
             # the code below computes, for each region b, template a and degree L' (theory independent; summed over the templates of a group):
-            #     C^{phi psi}_l = sum_m phi_lm psi*_lm / (2l + 1), their cross angular power  -> pairs['f', 't']['cross_pairs'] = pair_counts(C^{phi psi}),
+            #     C^{phi psi}_l = sum_m phi_lm psi*_lm / (2l + 1), their cross angular power  -> cross_pairs = pair_counts(C^{phi psi}),
             #                                                                                   the pair-count function of phi and psi;
-            #     int d^2n phi psi, the pairs at zero separation (shot noise)                   -> pairs['f', 't']['auto_pairs'].
+            #     int d^2n phi psi, the pairs at zero separation (shot noise)                   -> auto_pairs.
             # The theory enters in compute_smooth2_ic_window, which integrates cross_pairs against xi(r, s, theta). One SHT per pattern and degree L'. The
             # three maps come from different random subsets (s0: Theta_a, s1: Theta_b, s2: U_a), so that no random pairs with itself
             needed = {}  # each pattern once: {id(Theta_a): (Theta_a, {(region b, mean window key): mean window})}
-            for t in removed['t']:
+            for t in templates:
                 entry = needed.setdefault(id(t.angular), (t.angular, {}))
                 for ib in range(len(geometry)): entry[1][ib, mean_key(t.mean)] = t.mean
             cls = {}  # {(b, id(Theta_a), mean key): (C^{phi psi}_l for each L' (lmax + 1, lm + 1), int phi psi for each L' (lmax + 1,))}
@@ -1184,7 +1211,7 @@ class IC2Model(object):
                 logger.info(f'pair-count functions: template pattern {ipat + 1} / {len(needed)} ({time.time() - t0:.0f} s)')
             # templates of a group share g_a and Lambda_a: S^ft is linear in K^{ba}, so their cls add
             groups = {}
-            for t in removed['t']: groups.setdefault(t.group if t.group is not None else ('_single', id(t)), []).append(t)
+            for t in templates: groups.setdefault(t.group if t.group is not None else ('_single', id(t)), []).append(t)
             groups = [(members[0], members) for members in groups.values()]
             cl, auto = np.zeros((len(geometry), len(groups), lmax + 1, lm + 1)), np.zeros((len(geometry), len(groups), lmax + 1))
             for ib in range(len(geometry)):
@@ -1197,28 +1224,34 @@ class IC2Model(object):
                         auto[ib, ig] += tr
             if mpicomm is not None:  # the sums of all ranks' patterns
                 cl, auto = mpicomm.allreduce(cl), mpicomm.allreduce(auto)
-            pairs['f', 't'] = dict(kind='K', groups=groups, cross_pairs=pair_counts(cl), auto_pairs=auto)
+            return dict(kind='K', groups=groups, cross_pairs=pair_counts(cl), auto_pairs=auto)
+
+        def template_template_pairs(templates1, templates2):
             # Removed x removed, Eq. 133 [eq:ric_removed_removed]: xi^{uu'} = xi^{phi psi} for phi = U_a, psi = U_a' (pair counts of the mean windows),
             # the patterns through sum_M Theta_{a, L'M} Theta*_{a', L'M} = (2L' + 1) C^{Theta_a Theta_a'}_{L'}; int U_a U_a' for the shot noise
-            for name1, name2 in [('t', 't')]:
-                t1, t2 = removed[name1], removed[name2]
-                cl, auto, C = [], [], []
-                for a1 in t1:
-                    U1, T1 = get_mean(a1.mean, s1), get(a1.angular, s0)[0]
-                    for a2 in t2:
-                        U2, T2 = get_mean(a2.mean, s2), get(a2.angular, s1)[0]
-                        cl.append(hp.alm2cl(U1[0], U2[0]))
-                        auto.append(np.sum(U1[1] * U2[1]) * pixarea)
-                        C.append(hp.alm2cl(T1, T2)[:lmax + 1])
-                n1, n2 = len(t1), len(t2)
-                pairs[name1, name2] = dict(kind='M', cross_pairs=pair_counts(np.array(cl)).reshape(n1, n2, -1),
-                                           auto_pairs=np.array(auto).reshape(n1, n2),
-                                           C=np.array(C).reshape(n1, n2, -1))
-                logger.info(f'pair-count functions: {name1} x {name2} done ({time.time() - t0:.0f} s)')
-        if harmonic:
+            cl, auto, C = [], [], []
+            for a1 in templates1:
+                U1, T1 = get_mean(a1.mean, s1), get(a1.angular, s0)[0]
+                for a2 in templates2:
+                    U2, T2 = get_mean(a2.mean, s2), get(a2.angular, s1)[0]
+                    cl.append(hp.alm2cl(U1[0], U2[0]))
+                    auto.append(np.sum(U1[1] * U2[1]) * pixarea)
+                    C.append(hp.alm2cl(T1, T2)[:lmax + 1])
+            n1, n2 = len(templates1), len(templates2)
+            return dict(kind='M', cross_pairs=pair_counts(np.array(cl)).reshape(n1, n2, -1), auto_pairs=np.array(auto).reshape(n1, n2),
+                        C=np.array(C).reshape(n1, n2, -1))
+
+        # ('f', 't'): the field of leg A against the templates of leg B; ('t', 'f') (two legs only): the field of leg B against the templates of
+        # leg A, for P^tf (one leg: the transpose of ('f', 't')); ('t', 't'): the templates of leg A against those of leg B
+        if removed_b['t']: pairs['f', 't'] = field_template_pairs(geometry_a, removed_b['t'])
+        if cross and removed_a['t']: pairs['t', 'f'] = field_template_pairs(geometry_b, removed_a['t'])
+        if removed_a['t'] and removed_b['t']:
+            pairs['t', 't'] = template_template_pairs(removed_a['t'], removed_b['t'])
+            logger.info(f'pair-count functions: t x t done ({time.time() - t0:.0f} s)')
+        if 'h' in removed_a or 'h' in removed_b:
             # Calibrated harmonic response (Eq. 162 [eq:amr_sysnet_template]): the sums over the harmonics are analytic, through the mode-coupling
             # matrices M^{bR}_{L'L} of the footprints, Eq. 166 [eq:amr_sysnet] (their survey mean is a regular template, gic_templates)
-            removed['h'] = harmonic
+            harmonic_a, harmonic_b = removed_a.get('h', []), removed_b.get('h', [])
 
             # Mode-coupling matrix of two footprints, M^{bR}_{L'L} (Eq. 165, in Eq. 166 [eq:amr_sysnet]):
             #     M_{L'L} = (2L + 1) / 2 int dx L_L'(x) L_L(x) xi(x),   xi(x) = sum_l (2l + 1) / (4 pi) C_l L_l(x),
@@ -1233,18 +1266,16 @@ class IC2Model(object):
                 xi = ((2 * jnp.arange(cl.size) + 1) / (4. * np.pi) * cl) @ _legendre_matrix(cl.size - 1, x)
                 return np.asarray((PL * (wx * xi)[None, :]) @ PL.T * (2 * jnp.arange(lmax + 1) + 1)[None, :] / 2.)
 
-            pairs['f', 'h'] = dict(kind='harmonic', M=np.array([[coupling(reg.angular, t.angular) for t in harmonic] for reg in geometry]))
-            pairs['h', 'h'] = dict(kind='harmonic', M=np.array([coupling(t.angular, t.angular) for t in harmonic]))
-            if removed['t']:
+            def harmonic_regular_coupling(harmonic, templates):
                 # Harmonic x regular templates (beyond Eq. 166): <W_R(x) epsilon_R(x) W_a(x') delta^t_a(r')> = g_R(r) g_a(r') Theta_R(n) Theta_a(n')
                 # sum_L kappa_R(L) c_L(r') sum_M U_{a, LM} Y_LM(n), the degree-L part of the mean window of a, and
                 # c_L(r') = int ds' Lambda_a(r', s') int ds lambda_R(s) C_L(s', s); the product of the two angular factors projects on degree L'
                 # as sum_M' (Theta_R sum_M U_{a, LM} Y_LM)_{L'M'} Theta*_{a, L'M'} = (2L' + 1) N^{Ra}_{L'L}. One SHT per mean window, degree and region
                 resize = lambda alm: hp.resize_alm(alm, lm, lm, lmax, lmax)
-                N = np.zeros((len(harmonic), len(removed['t']), lmax + 1, lmax + 1))
+                N = np.zeros((len(harmonic), len(templates), lmax + 1, lmax + 1))
                 by_mean = {}
-                for ia, a in enumerate(removed['t']): by_mean.setdefault(mean_key(a.mean), (a.mean, []))[1].append(ia)
-                theta_a = [resize(get(a.angular, s1)[0]) for a in removed['t']]
+                for ia, a in enumerate(templates): by_mean.setdefault(mean_key(a.mean), (a.mean, []))[1].append(ia)
+                theta_a = [resize(get(a.angular, s1)[0]) for a in templates]
                 theta_R = [get(t.angular, s0)[1] for t in harmonic]
                 for imean, (spec, members) in enumerate(by_mean.values()):
                     if mpicomm is not None and imean % mpicomm.size != mpicomm.rank: continue  # another rank's mean window
@@ -1258,8 +1289,32 @@ class IC2Model(object):
                             for ia in members: N[iR, ia, :, L] = hp.alm2cl(alm_prod, theta_a[ia])
                     logger.info(f'harmonic x regular templates: mean window {imean + 1} / {len(by_mean)} ({time.time() - t0:.0f} s)')
                 if mpicomm is not None: N = mpicomm.allreduce(N)  # each entry computed by one rank, zero elsewhere
-                pairs['h', 't'] = dict(kind='harmonic', N=N)
-        self.__dict__.update(removed=removed, pairs=pairs, **attrs)
+                return dict(kind='harmonic', N=N)
+
+            # ('f', 'h'): the footprints of leg A against the harmonic templates of leg B; ('h', 'f') (two legs only): leg B against leg A
+            if harmonic_b: pairs['f', 'h'] = dict(kind='harmonic', M=np.array([[coupling(reg.angular, t.angular) for t in harmonic_b] for reg in geometry_a]))
+            if cross and harmonic_a:
+                pairs['h', 'f'] = dict(kind='harmonic', M=np.array([[coupling(reg.angular, t.angular) for t in harmonic_a] for reg in geometry_b]))
+            # ('h', 'h'): a harmonic template removes a fraction of the angular modes of the density with its own radial weights; as for one leg,
+            # only the harmonic templates of the two legs describing the same weights (same radial weights and removed fraction, e.g. the two
+            # weightings of one catalog) are paired: index (iA, iB), M of their footprints
+            if cross:
+                index = [(ia, ib) for ia, ta in enumerate(harmonic_a) for ib, tb in enumerate(harmonic_b)
+                         if all(np.array_equal(ra, rb) for ra, rb in zip(ta.response[1:3], tb.response[1:3]))]
+            else:
+                index = [(ia, ia) for ia in range(len(harmonic_a))]
+            if index:
+                pairs['h', 'h'] = dict(kind='harmonic', index=index, M=np.array([coupling(harmonic_a[ia].angular, harmonic_b[ib].angular) for ia, ib in index]))
+            # ('h', 't'): the harmonic templates of leg A against the regular templates of leg B; ('t', 'h') (two legs only): those of leg B
+            # against the regular templates of leg A
+            if harmonic_a and removed_b['t']: pairs['h', 't'] = harmonic_regular_coupling(harmonic_a, removed_b['t'])
+            if cross and harmonic_b and removed_a['t']: pairs['t', 'h'] = harmonic_regular_coupling(harmonic_b, removed_a['t'])
+        self.__dict__.update(removed=tuple(legs_removed) if cross else legs_removed[0], pairs=pairs, **attrs)
+
+    def legs(self):
+        """((geometry, removed) of leg A, (geometry, removed) of leg B): the same for one leg (auto power spectrum)."""
+        if self.cross: return tuple(zip(self.geometry, self.removed))
+        return ((self.geometry, self.removed),) * 2
 
 
 # Theory-dependent part (JAX)
@@ -1537,15 +1592,21 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
     additive = None
 
     ft = tf = tt = np.zeros((len(xi), len(ells), len(k)))
-    if model.removed['t']:
-        # Regular templates: P^ft, P^tf and P^tt from the angular kernels S_L'(r, r') of the two pairs of fields, field x template and
-        # template x template (notes Eqs. 130-133). The field is W delta; the global integral constraint is among the templates.
+    # the two legs A and B of the measured spectrum (one leg: twice the same), the line of sight on leg A
+    (geometry_a, removed_a), (geometry_b, removed_b) = model.legs()
+    if any(pair in model.pairs for pair in [('f', 't'), ('t', 'f'), ('t', 't')]):
+        # Regular templates: P^ft, P^tf and P^tt from the angular kernels S_L'(r, r') of the pairs of fields, field x template and
+        # template x template (notes Eqs. 130-133). The field is W delta; the global integral constraint is among the templates. Two legs:
+        # P^ft = <field A, templates B> (line of sight on the field), P^tf = <templates A, field B>, the transposed kernel of (field B,
+        # templates A) with the line of sight on the templates, P^tt = <templates A, templates B>; one leg: P^tf from the kernel of P^ft
         shell_centers = (model.redges[1:] + model.redges[:-1]) / 2.
         # number of shells, of degrees L' = 0..lmax, of angular separations theta at which the pair-count functions are tabulated
         n_shells, n_degrees, n_theta = shell_centers.size, model.lmax + 1, model.theta.size
-        templates = model.removed['t']
-        field_template = model.pairs['f', 't']  # geometric factors computed by IC2Model
-        template_template = model.pairs['t', 't']
+        templates_a, templates_b = removed_a['t'], removed_b['t']
+        # the field x template pairs of each orientation: 'ft' (field A, templates B), 'tf' (field B, templates A; two legs only)
+        orientations = {'ft': (geometry_a, model.pairs.get(('f', 't'), None))}
+        if model.cross: orientations['tf'] = (geometry_b, model.pairs.get(('t', 'f'), None))
+        template_template = model.pairs.get(('t', 't'), None)
 
         # The theory enters through angular integrals: for each pair-count function c(theta) of the geometric factors (a "column"),
         #     K_c(r, s) = sum_theta c(theta) xi(r, s, theta)   for all pairs of shells (r, s).
@@ -1557,7 +1618,7 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         # (one column per pair of templates) are kept for all shells: S^tt needs the whole covariance M(s, s') of the template means; S^tt is
         # then projected a block of rows at a time too.
         # The columns are stored in batches: an array (n, n_theta), n columns, n_degrees (one per L') for field x template, 1 for template x
-        # template; separately for the two pairs of fields ('ft', 'tt').
+        # template; separately for the two kinds of pairs ('ft': field x template, both orientations; 'tt').
         full_columns = {'ft': [], 'tt': []}  # batches of full columns
         radial_weights_list = []  # the distinct lambda(s), each (n_shells,)
         rank_one_columns = {'ft': {}, 'tt': {}}  # {index in radial_weights_list: list of batches of rank-one columns}
@@ -1581,33 +1642,36 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
             return iweights, first
 
         # Field x template: one pair-count function per region of the field, group of templates (same radial profile and response, their
-        # pair counts summed in IC2Model) and degree L'. Record where the columns of each (region, group) are.
-        field_template_terms = []  # (region index, group index, index of lambda or None if full, first column)
-        for iregion in range(len(model.geometry)):
-            for igroup, (template, _) in enumerate(field_template['groups']):
-                pair_counts = field_template['cross_pairs'][iregion, igroup]  # (n_degrees, n_theta)
-                if template.kind == 'outer':
-                    iweights, first = add_rank_one_columns('ft', template.response[2], pair_counts)
-                else:
-                    iweights, first = None, add_full_columns('ft', pair_counts)
-                field_template_terms.append((iregion, igroup, iweights, first))
+        # pair counts summed in IC2Model) and degree L'. Record, for each orientation, where the columns of each (region, group) are.
+        field_template_terms = {name: [] for name in orientations}  # {orientation: [(region index, group index, index of lambda or None if full, first column)]}
+        for name, (geometry, field_template) in orientations.items():
+            if field_template is None: continue
+            for iregion in range(len(geometry)):
+                for igroup, (template, _) in enumerate(field_template['groups']):
+                    pair_counts = field_template['cross_pairs'][iregion, igroup]  # (n_degrees, n_theta)
+                    if template.kind == 'outer':
+                        iweights, first = add_rank_one_columns('ft', template.response[2], pair_counts)
+                    else:
+                        iweights, first = None, add_full_columns('ft', pair_counts)
+                    field_template_terms[name].append((iregion, igroup, iweights, first))
 
-        # Template x template: one pair-count function per pair of templates, that of their mean windows, giving the covariance M(s, s') of
-        # their shell means. S needs Lambda_1 M Lambda_2^T: a rank-one response on either side is summed over during the angular integral (M is
-        # symmetric). Record which side is rank one.
-        template_template_terms = []  # (template index 1, index 2, rank-one side 'both' / 'first' / 'second' / None, index of lambda, first column)
-        for i1, template1 in enumerate(templates):
-            for i2, template2 in enumerate(templates):
-                pair_counts = template_template['cross_pairs'][i1, i2][None, :]  # (1, n_theta): the degree L' enters through the overlap C, not here
-                if template2.kind == 'outer':  # M lambda_2
-                    side = 'both' if template1.kind == 'outer' else 'second'
-                    iweights, first = add_rank_one_columns('tt', template2.response[2], pair_counts)
-                elif template1.kind == 'outer':  # M lambda_1
-                    side = 'first'
-                    iweights, first = add_rank_one_columns('tt', template1.response[2], pair_counts)
-                else:  # M(s, s')
-                    side, iweights, first = None, None, add_full_columns('tt', pair_counts)
-                template_template_terms.append((i1, i2, side, iweights, first))
+        # Template x template: one pair-count function per pair of templates (leg A, leg B), that of their mean windows, giving the
+        # covariance M(s, s') of their shell means. S needs Lambda_1 M Lambda_2^T: a rank-one response on either side is summed over during the
+        # angular integral (M(s, s') = M(s', s) with the mean windows swapped: the same pair-count function). Record which side is rank one.
+        template_template_terms = []  # (template index 1 (A), index 2 (B), rank-one side 'both' / 'first' / 'second' / None, index of lambda, first column)
+        if template_template is not None:
+            for i1, template1 in enumerate(templates_a):
+                for i2, template2 in enumerate(templates_b):
+                    pair_counts = template_template['cross_pairs'][i1, i2][None, :]  # (1, n_theta): the degree L' enters through the overlap C, not here
+                    if template2.kind == 'outer':  # M lambda_2
+                        side = 'both' if template1.kind == 'outer' else 'second'
+                        iweights, first = add_rank_one_columns('tt', template2.response[2], pair_counts)
+                    elif template1.kind == 'outer':  # M lambda_1
+                        side = 'first'
+                        iweights, first = add_rank_one_columns('tt', template1.response[2], pair_counts)
+                    else:  # M(s, s')
+                        side, iweights, first = None, None, add_full_columns('tt', pair_counts)
+                    template_template_terms.append((i1, i2, side, iweights, first))
 
         # the columns as arguments of the jitted function: for each pair of fields, all full columns (n_theta, n_full), and the rank-one
         # columns, one array (n_theta, n) per lambda (each its own width: the cost scales with the number of columns); the lambdas (n_lambda, n_shells)
@@ -1617,7 +1681,7 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
                                             for i in range(len(radial_weights_list))] for pairs, columns in rank_one_columns.items()}
         radial_weights_array = jnp.asarray(np.array(radial_weights_list) if radial_weights_list else np.zeros((0, n_shells)))
         # responses that are not rank one, as matrices Lambda(r, s)
-        response_matrix = {id(t): np.diag(t.response[1]) if t.kind == 'diag' else t.response[1] for t in templates if t.kind in ('diag', 'dense')}
+        response_matrix = {id(t): np.diag(t.response[1]) if t.kind == 'diag' else t.response[1] for t in templates_a + templates_b if t.kind in ('diag', 'dense')}
         shotnoise_kernel = jnp.asarray(1. / (np.diff(np.asarray(model.redges) ** 3) / 3.))  # shot noise per unit amplitude: delta_D(r - s) / r^2 on the shells
         degree_weights = 2 * jnp.arange(n_degrees) + 1  # 2L' + 1
         project, bessel_table = _bessel_projector(model.redges, model.lmax, model.norm, k, ells)
@@ -1642,6 +1706,31 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
             (xi_theory, noise), (full_pair_counts, rank_one_pair_counts, radial_weights_array, bessel_table) = args, arrays
             has_rank_one = radial_weights_array.shape[0] > 0
 
+            def field_template_kernel_rows(name, ishells, kernels, rank_one_kernels):
+                # rows r of S^{field x template}_L'(r, r') = sum_{b, a} g_b(r) g_a(r') sum_s K^{ba}_L'(r, s) Lambda_a(r', s), (n_degrees, n_rows,
+                # n_shells) (Eq. 132), for the orientation name: b the regions of its field, a the groups of templates of the other leg
+                geometry, field_template = orientations[name]
+                S = jnp.zeros((n_degrees, rows_per_chunk, n_shells))
+                for iregion, igroup, iweights, first in field_template_terms[name]:
+                    region, template = geometry[iregion], field_template['groups'][igroup][0]
+                    region_radial = jnp.asarray(region.radial)[ishells]
+                    zero_separation = jnp.asarray(field_template['auto_pairs'][iregion, igroup])  # (n_degrees,), for the shot noise
+                    if iweights is not None:  # rank one, Lambda_a(r', s) = alpha(r') lambda(s)
+                        profile, radial_weights = template.response[1:]
+                        # sum_s K(r, s) lambda(s), from the angular integral, plus the shot noise: (n_degrees, n_rows)
+                        kernel = rank_one_kernels['ft'][iweights, :, first:first + n_degrees].T
+                        kernel = kernel + noise * zero_separation[:, None] * (shotnoise_kernel * radial_weights)[ishells][None, :]
+                        S = S + (region_radial[None, :, None] * kernel[:, :, None]) * (profile * template.radial)[None, None, :]
+                    else:  # diagonal or dense Lambda_a(r', s)
+                        # K(r, s), from the angular integral, plus the shot noise: (n_degrees, n_rows, n_shells)
+                        kernel = jnp.moveaxis(kernels['ft'][:, :, first:first + n_degrees], -1, 0)
+                        kernel = kernel + noise * zero_separation[:, None, None] * shotnoise_rows(ishells)[None]
+                        # sum_s K(r, s) Lambda(r', s)
+                        if template.kind == 'diag': kernel = kernel * template.response[1][None, None, :]
+                        else: kernel = jnp.einsum('lrs,us->lru', kernel, template.response[1])
+                        S = S + region_radial[None, :, None] * kernel * template.radial[None, None, :]
+                return S
+
             def field_template_rows(carry, chunk):
                 # the angular integrals of the theory for the rows r of the block, all columns in one pass
                 ishells, valid = chunk
@@ -1651,58 +1740,42 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
                 if has_rank_one:  # sum over s against lambda(s) first, then over theta (Sec. VI A, "Numerical evaluation": ~200 times faster)
                     xi_weighted = jnp.einsum('rsq,ws->wrq', xi_rs, radial_weights_array)  # (n_lambda, n_rows, n_theta)
                     rank_one_kernels = {pairs: rank_one_rows(xi_weighted, rank_one_pair_counts[pairs]) for pairs in ['ft', 'tt']}
-                # rows r of S^ft_L'(r, r') = sum_{b, a} g_b(r) g_a(r') sum_s K^{ba}_L'(r, s) Lambda_a(r', s), (n_degrees, n_rows, n_shells) (Eq. 132)
-                S_ft = jnp.zeros((n_degrees, rows_per_chunk, n_shells))
-                for iregion, igroup, iweights, first in field_template_terms:
-                    region, template = model.geometry[iregion], field_template['groups'][igroup][0]
-                    region_radial = jnp.asarray(region.radial)[ishells]
-                    zero_separation = jnp.asarray(field_template['auto_pairs'][iregion, igroup])  # (n_degrees,), for the shot noise
-                    if iweights is not None:  # rank one, Lambda_a(r', s) = alpha(r') lambda(s)
-                        profile, radial_weights = template.response[1:]
-                        # sum_s K(r, s) lambda(s), from the angular integral, plus the shot noise: (n_degrees, n_rows)
-                        kernel = rank_one_kernels['ft'][iweights, :, first:first + n_degrees].T
-                        kernel = kernel + noise * zero_separation[:, None] * (shotnoise_kernel * radial_weights)[ishells][None, :]
-                        S_ft = S_ft + (region_radial[None, :, None] * kernel[:, :, None]) * (profile * template.radial)[None, None, :]
-                    else:  # diagonal or dense Lambda_a(r', s)
-                        # K(r, s), from the angular integral, plus the shot noise: (n_degrees, n_rows, n_shells)
-                        kernel = jnp.moveaxis(kernels['ft'][:, :, first:first + n_degrees], -1, 0)
-                        kernel = kernel + noise * zero_separation[:, None, None] * shotnoise_rows(ishells)[None]
-                        # sum_s K(r, s) Lambda(r', s)
-                        if template.kind == 'diag': kernel = kernel * template.response[1][None, None, :]
-                        else: kernel = jnp.einsum('lrs,us->lru', kernel, template.response[1])
-                        S_ft = S_ft + region_radial[None, :, None] * kernel * template.radial[None, None, :]
-                S_ft = S_ft * valid[None, :, None]
-                # P^tf is P^ft with the line of sight on the template, S^tf_L'(r, r') = S^ft_L'(r', r)
-                carry = carry + jnp.stack([project(S_ft, bessel_table, rows=ishells), project(S_ft, bessel_table, transpose=True, rows=ishells)])
+                S_ft = field_template_kernel_rows('ft', ishells, kernels, rank_one_kernels) * valid[None, :, None]
+                # P^tf: the line of sight on the templates, S^tf_L'(r, r') = S^{field B x templates A}_L'(r', r); one leg: S^ft_L'(r', r)
+                S_tf = field_template_kernel_rows('tf', ishells, kernels, rank_one_kernels) * valid[None, :, None] if model.cross else S_ft
+                carry = carry + jnp.stack([project(S_ft, bessel_table, rows=ishells), project(S_tf, bessel_table, transpose=True, rows=ishells)])
                 return carry, (kernels['tt'], rank_one_kernels.get('tt', None))
 
             ft_tf, (tt_kernels, tt_rank_one_kernels) = jax.lax.scan(field_template_rows, jnp.zeros((2, len(ells), len(k))), chunks)
+            if not template_template_terms: return jnp.concatenate([ft_tf, jnp.zeros((1, len(ells), len(k)))], axis=0)
             # the template x template kernels of all rows: (n_shells, n_shells, n_full) and (n_lambda, n_shells, n_max)
             tt_kernels = tt_kernels.reshape(n_chunks * rows_per_chunk, n_shells, tt_kernels.shape[-1])[:n_shells]
             if has_rank_one:
                 tt_rank_one_kernels = jnp.moveaxis(tt_rank_one_kernels, 0, 1).reshape(len(radial_weights_list), n_chunks * rows_per_chunk, tt_rank_one_kernels.shape[-1])[:, :n_shells]
 
-            # S^tt_L'(r, r') = sum_{a1, a2} (2L' + 1) C_{a1 a2, L'} g_a1(r) g_a2(r') [Lambda_a1 M Lambda_a2^T](r, r'), (Eq. 133), M(s, s') the
-            # covariance of the shell means of the two templates, plus the shot noise
+            # S^tt_L'(r, r') = sum_{a1, a2} (2L' + 1) C_{a1 a2, L'} g_a1(r) g_a2(r') [Lambda_a1 M Lambda_a2^T](r, r'), (Eq. 133), a1 the templates of
+            # leg A, a2 those of leg B, M(s, s') the covariance of the shell means of the two templates, plus the shot noise
             overlap = jnp.asarray(template_template['C'][:, :, :n_degrees])  # C_{a1 a2, L'}: overlap of the two patterns at degree L'
             # both responses rank one, all such pairs at once: the amplitude covariance lambda_a1^T M lambda_a2 times alpha_a1(r) alpha_a2(r')
             both = [term for term in template_template_terms if term[2] == 'both']
             if both:
                 i1, i2, _, iweights, first = (np.array(x) for x in zip(*both))
-                weights1 = np.array([templates[i].response[2] for i in i1])
-                weights2 = np.array([templates[i].response[2] for i in i2])
+                weights1 = np.array([templates_a[i].response[2] for i in i1])
+                weights2 = np.array([templates_b[i].response[2] for i in i2])
                 # M lambda_a2, from the angular integral, plus the shot noise: (n_pairs, n_shells)
                 covariance_weights2 = tt_rank_one_kernels[iweights, :, first]
                 covariance_weights2 = covariance_weights2 + noise * template_template['auto_pairs'][i1, i2][:, None] * shotnoise_kernel[None, :] * weights2
-                amplitude_covariance = jnp.zeros((len(templates), len(templates))).at[i1, i2].set(jnp.sum(covariance_weights2 * weights1, axis=-1))
-                profiles = jnp.asarray(np.array([t.response[1] * t.radial if t.kind == 'outer' else np.zeros(n_shells) for t in templates]))  # alpha_a g_a
-                both_columns = jnp.einsum('ijl,ij,js->ils', overlap, amplitude_covariance, profiles)  # (n_templates, n_degrees, n_shells)
+                amplitude_covariance = jnp.zeros((len(templates_a), len(templates_b))).at[i1, i2].set(jnp.sum(covariance_weights2 * weights1, axis=-1))
+                # alpha_a g_a of the templates of each leg
+                profiles_a, profiles_b = (jnp.asarray(np.array([t.response[1] * t.radial if t.kind == 'outer' else np.zeros(n_shells) for t in templates]))
+                                          for templates in (templates_a, templates_b))
+                both_columns = jnp.einsum('ijl,ij,js->ils', overlap, amplitude_covariance, profiles_b)  # (n_templates A, n_degrees, n_shells)
             # one rank-one side: [Lambda_a1 M Lambda_a2^T](r, r') = left(r) right(r'), stacked over the pairs, with their degree weights
             # (2L' + 1) C_{a1 a2, L'}; no rank-one side: the matrices g_a1(r) [Lambda_a1 M Lambda_a2^T](r, r') g_a2(r'), one per pair
             left, right, pair_weights, dense_terms = [], [], [], []
             for i1, i2, side, iweights, first in template_template_terms:
                 if side == 'both': continue
-                template1, template2 = templates[i1], templates[i2]
+                template1, template2 = templates_a[i1], templates_b[i2]
                 zero_separation = template_template['auto_pairs'][i1, i2]
                 weights = degree_weights * overlap[i1, i2]
                 if side is None:  # M(s, s') from the angular integral, plus the shot noise
@@ -1727,7 +1800,7 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
                 # rows r of S^tt_L'(r, r'), (n_degrees, n_rows, n_shells), projected at once
                 ishells, valid = chunk
                 S_tt = jnp.zeros((n_degrees, rows_per_chunk, n_shells))
-                if both: S_tt = S_tt + degree_weights[:, None, None] * jnp.einsum('ir,ils->lrs', profiles[:, ishells], both_columns)
+                if both: S_tt = S_tt + degree_weights[:, None, None] * jnp.einsum('ir,ils->lrs', profiles_a[:, ishells], both_columns)
                 if len(left): S_tt = S_tt + jnp.einsum('plr,ps->lrs', pair_weights[:, :, None] * left[:, None, ishells], right)
                 for weights, matrix in dense_terms: S_tt = S_tt + weights[:, None, None] * matrix[ishells][None]
                 return carry + project(S_tt * valid[None, :, None], bessel_table, rows=ishells), None
@@ -1742,57 +1815,94 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         ft, tf, tt = np.moveaxis(map_columns(run, arrays), 1, 0)  # each (ncol, len(ells), nk)
         logger.info(f'regular templates: {len(xi)} theory columns in {time.time() - t0:.0f} s (including compilation), peak memory {_peak_memory()}')
 
-    if 'h' in model.removed:
+    if 'h' in removed_a or 'h' in removed_b:
         rc = (model.redges[1:] + model.redges[:-1]) / 2.
-        templates, nL = model.removed['h'], model.lmax + 1
+        nL = model.lmax + 1
         Lp = jnp.arange(nL)
+        harmonic_a, harmonic_b = removed_a.get('h', []), removed_b.get('h', [])
+        # the harmonic templates of both legs, once each (one leg: those of leg A); offset of those of leg B in the list
+        harmonic = harmonic_a + harmonic_b if model.cross else harmonic_a
+        offset_b = len(harmonic_a) if model.cross else 0
         # Eq. 166 [eq:amr_sysnet]. Columns 2 pi dtheta sin(theta) L_L(cos theta): C^{delta delta}_L(r, s), integrated against lambda_R (Eq. 164)
         pw = (2. * np.pi * jnp.asarray(np.gradient(model.theta) * np.sin(model.theta))[None, :] * _legendre_matrix(model.lmax, np.cos(model.theta))).T
-        radial_weights = jnp.asarray(np.array([t.response[1] for t in templates]))  # lambda_R(s) ds
-        removed_fraction = jnp.asarray(np.array([t.response[2][:nL] for t in templates]))  # kappa_R(L)
-        uncorrelated_power = jnp.asarray(np.array([t.response[3][:nL] for t in templates]))
-        gR = jnp.asarray(np.array([t.radial for t in templates]))
-        gb = jnp.asarray(np.array([reg.radial for reg in model.geometry]))
-        Mft, Mtt = jnp.asarray(model.pairs['f', 'h']['M']), jnp.asarray(model.pairs['h', 'h']['M'])  # (nb, nR, nL', nL), (nR, nL', nL)
         project, V = _bessel_projector(model.redges, model.lmax, model.norm, k, ells)
         diag = jnp.asarray(1. / (np.diff(np.asarray(model.redges) ** 3) / 3.))
-        cross_t = ('h', 't') in model.pairs
-        if cross_t:  # regular templates: radial profiles g_a and responses Lambda_a(r', s') as dense matrices
-            regular = model.removed['t']
-            dense = {'diag': lambda t: np.diag(t.response[1]), 'dense': lambda t: t.response[1], 'outer': lambda t: np.outer(*t.response[1:])}
-            Lam, ga, N = (jnp.asarray(np.array([dense[t.kind](t) for t in regular])), jnp.asarray(np.array([t.radial for t in regular])),
-                          jnp.asarray(model.pairs['h', 't']['N']))
-        else: Lam = ga = N = None
-        arrays = (pw, radial_weights, removed_fraction, uncorrelated_power, gR, gb, Mft, Mtt, V, Lam, ga, N)  # arguments of the jitted functions, not constants
+        dense = {'diag': lambda t: np.diag(t.response[1]), 'dense': lambda t: t.response[1], 'outer': lambda t: np.outer(*t.response[1:])}
+
+        def regular_arrays(templates):  # responses Lambda_a(r', s') as dense matrices and radial profiles g_a of regular templates
+            return jnp.asarray(np.array([dense[t.kind](t) for t in templates])), jnp.asarray(np.array([t.radial for t in templates]))
+
+        # arguments of the jitted functions, not constants: the harmonic templates (lambda_R(s) ds, kappa_R(L), C^perp_R(L), g_R), the
+        # footprints of each leg (g_b), and the couplings of each pair of fields present
+        arrays = dict(pw=pw, V=V, radial_weights=jnp.asarray(np.array([t.response[1] for t in harmonic])),
+                      removed_fraction=jnp.asarray(np.array([t.response[2][:nL] for t in harmonic])),
+                      uncorrelated_power=jnp.asarray(np.array([t.response[3][:nL] for t in harmonic])),
+                      gR=jnp.asarray(np.array([t.radial for t in harmonic])),
+                      gb_a=jnp.asarray(np.array([reg.radial for reg in geometry_a])), gb_b=jnp.asarray(np.array([reg.radial for reg in geometry_b])))
+        if ('f', 'h') in model.pairs: arrays['M_fh'] = jnp.asarray(model.pairs['f', 'h']['M'])  # field A x harmonic B, (nb, nR, nL', nL)
+        if ('h', 'f') in model.pairs: arrays['M_hf'] = jnp.asarray(model.pairs['h', 'f']['M'])  # field B x harmonic A
+        hh_index = model.pairs['h', 'h']['index'] if ('h', 'h') in model.pairs else []
+        if hh_index: arrays['M_hh'] = jnp.asarray(model.pairs['h', 'h']['M'])  # harmonic A x harmonic B, matched pairs, (npairs, nL', nL)
+        if ('h', 't') in model.pairs:  # harmonic A x regular B
+            arrays['N_ht'] = jnp.asarray(model.pairs['h', 't']['N'])
+            arrays['Lam_b'], arrays['ga_b'] = regular_arrays(removed_b['t'])
+        if ('t', 'h') in model.pairs:  # harmonic B x regular A (two legs only)
+            arrays['N_th'] = jnp.asarray(model.pairs['t', 'h']['N'])
+            arrays['Lam_a'], arrays['ga_a'] = regular_arrays(removed_a['t'])
+        index_a, index_b = np.arange(len(harmonic_a)), offset_b + np.arange(len(harmonic_b))
 
         def column(args, arrays, with_uncorrelated=False):
-            (x, nn), (pw, radial_weights, removed_fraction, uncorrelated_power, gR, gb, Mft, Mtt, V, Lam, ga, N) = args, arrays
-            # (nR, nr, nL): int ds lambda_R(s) C_L(r, s)
-            proj = _angular_kernels(rc, model.theta, jnp.asarray(model.separations), x[None], ellsin, radial_weights=radial_weights,
-                                    rank_one_pair_counts=pw)[1][0]
-            proj = proj + nn * (diag[None, :, None] * radial_weights[:, :, None])  # shot noise N delta_D(r - s) / r^2 in C^{delta delta}_L
+            # P^ft, P^tf and P^tt of the harmonic templates, (3, len(ells), nk), for one theory column
+            x, nn = args
+            # (nR, nr, nL): int ds lambda_R(s) C_L(r, s), for all harmonic templates (both legs)
+            proj = _angular_kernels(rc, model.theta, jnp.asarray(model.separations), x[None], ellsin, radial_weights=arrays['radial_weights'],
+                                    rank_one_pair_counts=arrays['pw'])[1][0]
+            proj = proj + nn * (diag[None, :, None] * arrays['radial_weights'][:, :, None])  # shot noise N delta_D(r - s) / r^2 in C^{delta delta}_L
             # Memory: each contraction below has two operands, one matrix product (dot_general); an einsum of three or four operands may be
             # evaluated through an intermediate with all their indices, e.g. (nR, na, nL', nr', nL) for Y below: ~200 GB per MPI rank for the
             # DR2 ELG at z 1.1-1.6
-            kappa_proj = removed_fraction[:, None, :] * proj  # kappa_R(L) int ds lambda_R(s) C_L(r, s), (nR, nr, nL)
-            cross = jnp.einsum('bRml,Rrl->bRrm', Mft, kappa_proj)  # sum_L M_{L'L} kappa_L proj_L(r), (nb, nR, nr, nL')
-            # Eq. 166 [eq:amr_sysnet], first line: S^ft_L'(r, r') = sum_{b, R} g_b(r) g_R(r') (2L' + 1) sum_L M^{bR}_{L'L} kappa_R(L) int ds lambda_R
-            # C_L(r, s)
-            field_sum = jnp.einsum('br,bRrm->Rmr', gb, cross)  # sum_b g_b(r) cross, (nR, nL', nr)
-            S_ft = (2 * Lp + 1)[:, None, None] * jnp.einsum('Rmr,Rs->mrs', field_sum, gR)
-            # second line: kappa_R(L)^2 C^dd_L (C^dd_L = int int lambda_R lambda_R C_L), + C^perp_{R, L} for the additive template
-            c = removed_fraction**2 * jnp.einsum('Rrl,Rr->Rl', proj, radial_weights) + (uncorrelated_power if with_uncorrelated else 0.)
-            template_sum = jnp.einsum('Rml,Rl->Rm', Mtt, c)[:, :, None] * gR[:, None, :]  # (nR, nL', nr)
-            S_tt = (2 * Lp + 1)[:, None, None] * jnp.einsum('Rmr,Rs->mrs', template_sum, gR)
-            tt = project(S_tt, V)
-            if cross_t:
+            kappa_proj = arrays['removed_fraction'][:, None, :] * proj  # kappa_R(L) int ds lambda_R(s) C_L(r, s), (nR, nr, nL)
+            gR, V = arrays['gR'], arrays['V']
+
+            def field_harmonic(M, gb, index):
+                # Eq. 166 [eq:amr_sysnet], first line: S^fh_L'(r, r') = sum_{b, R} g_b(r) g_R(r') (2L' + 1) sum_L M^{bR}_{L'L} kappa_R(L)
+                # int ds lambda_R C_L(r, s), b the regions of a field, R the harmonic templates (index) of the other leg
+                coupled = jnp.einsum('bRml,Rrl->bRrm', M, kappa_proj[index])  # sum_L M_{L'L} kappa_L proj_L(r), (nb, nR, nr, nL')
+                field_sum = jnp.einsum('br,bRrm->Rmr', gb, coupled)  # sum_b g_b(r) coupled, (nR, nL', nr)
+                return (2 * Lp + 1)[:, None, None] * jnp.einsum('Rmr,Rs->mrs', field_sum, gR[index])
+
+            def harmonic_regular(N, Lam, ga, index):
                 # S^ht_L'(r, r') = sum_{R, a} g_R(r) g_a(r') (2L' + 1) sum_L N^{Ra}_{L'L} kappa_R(L) c_{Ra, L}(r'), with
-                # c_{Ra, L}(r') = sum_s' Lambda_a(r', s') int ds lambda_R(s) C_L(s', s); in P^tt with both orderings, the line of sight on either
-                c_ht = jnp.einsum('aus,RsL->RauL', Lam, kappa_proj) * ga[None, :, :, None]  # g_a(r') kappa_R(L) c_{Ra, L}(r'), (nR, na, nr', nL)
+                # c_{Ra, L}(r') = sum_s' Lambda_a(r', s') int ds lambda_R(s) C_L(s', s); R the harmonic templates (index) of one leg, a the regular
+                # templates of the other
+                c_ht = jnp.einsum('aus,RsL->RauL', Lam, kappa_proj[index]) * ga[None, :, :, None]  # g_a(r') kappa_R(L) c_{Ra, L}(r'), (nR, na, nr', nL)
                 Y = jnp.einsum('RaML,RauL->RMu', N, c_ht)  # sum_a g_a(r') sum_L N_{L'L} kappa_L c_L(r'), (nR, nL', nr'): contracted over (a, L)
-                S_ht = (2 * Lp + 1)[:, None, None] * jnp.einsum('Rr,RMu->Mru', gR, Y)
-                tt = tt + project(S_ht, V) + project(S_ht, V, transpose=True)
-            return jnp.stack([project(S_ft, V), project(S_ft, V, transpose=True), tt])
+                return (2 * Lp + 1)[:, None, None] * jnp.einsum('Rr,RMu->Mru', gR[index], Y)
+
+            zero = jnp.zeros((len(ells), len(k)))
+            # P^ft: field A x harmonic templates of leg B; P^tf: harmonic templates of leg A x field B (one leg: the transpose of the former)
+            S_ft = field_harmonic(arrays['M_fh'], arrays['gb_a'], index_b) if 'M_fh' in arrays else None
+            ft = project(S_ft, V) if S_ft is not None else zero
+            if model.cross: tf = project(field_harmonic(arrays['M_hf'], arrays['gb_b'], index_a), V, transpose=True) if 'M_hf' in arrays else zero
+            else: tf = project(S_ft, V, transpose=True) if S_ft is not None else zero
+            tt = zero
+            if hh_index:
+                # second line of Eq. 166: kappa_RA(L) kappa_RB(L) C^dd_L (C^dd_L = int int lambda_R lambda_R C_L) for the matched pairs (RA, RB) of
+                # harmonic templates of the same weights, + C^perp_{R, L} for the additive template
+                ia, ib = (np.array(x) for x in zip(*hh_index))
+                ia, ib = index_a[ia], index_b[ib]
+                c = (arrays['removed_fraction'][ia] * arrays['removed_fraction'][ib] * jnp.einsum('prl,pr->pl', proj[ia], arrays['radial_weights'][ib])
+                     + (arrays['uncorrelated_power'][ia] if with_uncorrelated else 0.))
+                template_sum = jnp.einsum('pml,pl->pm', arrays['M_hh'], c)[:, :, None] * gR[ia][:, None, :]  # (npairs, nL', nr)
+                tt = tt + project((2 * Lp + 1)[:, None, None] * jnp.einsum('pmr,ps->mrs', template_sum, gR[ib]), V)
+            # harmonic x regular templates, in P^tt with both orderings, the line of sight on leg A: harmonic A x regular B, and regular A x
+            # harmonic B (the transpose of harmonic B x regular A; one leg: of harmonic A x regular A)
+            S_ht = harmonic_regular(arrays['N_ht'], arrays['Lam_b'], arrays['ga_b'], index_a) if 'N_ht' in arrays else None
+            if S_ht is not None: tt = tt + project(S_ht, V)
+            if model.cross:
+                if 'N_th' in arrays: tt = tt + project(harmonic_regular(arrays['N_th'], arrays['Lam_a'], arrays['ga_a'], index_b), V, transpose=True)
+            elif S_ht is not None: tt = tt + project(S_ht, V, transpose=True)
+            return jnp.stack([ft, tf, tt])
 
         t0 = time.time()
         vals = map_columns(jax.jit(lambda xs, ns, arrays: jax.lax.map(lambda args: column(args, arrays), (xs, ns), batch_size=batch_size)), arrays)
@@ -1879,9 +1989,9 @@ def compute_smooth2_modulation_window(geometry: list, eta: list, removed: list, 
     return out
 
 
-def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: np.ndarray=None, ells: tuple=None, ellsin: tuple=None,
-                              closure_kernel: WindowMatrix=None, modulation: ObservableTree=None, closure_modulation: ObservableTree=None,
-                              shotnoise: ObservableTree=None, closure_shotnoise: ObservableTree=None, qsplit: float=0.02, pin: ObservableTree=None,
+def compute_smooth3_ic_window(ft: WindowMatrix | tuple, window: WindowMatrix=None, kin: np.ndarray=None, ells: tuple=None, ellsin: tuple=None,
+                              closure_kernel: WindowMatrix=None, modulation: ObservableTree | dict=None, closure_modulation: ObservableTree=None,
+                              shotnoise: ObservableTree | dict=None, closure_shotnoise: ObservableTree=None, qsplit: float=0.02, pin: ObservableTree | dict=None,
                               nmu: int=16, nc: int=64, npsi: int=16, nx: int=6, batch_size: int=8) -> dict:
     r"""
     The window matrices of the change of the measured bispectrum when the templates are removed (notes, Sec. V G), at first order in the
@@ -1943,9 +2053,12 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
 
     Parameters
     ----------
-    ft : WindowMatrix
+    ft : WindowMatrix or tuple of 3 WindowMatrix
         Window of :math:`P^{\rm ft}`, ``compute_smooth2_ic_window(..., ells=(0, 2, 4, 6, 8), terms=('ft',))['ft']``, on a ``k`` grid
-        covering the legs to remove (e.g. up to 0.2), finer than the variation of the kernel.
+        covering the legs to remove (e.g. up to 0.2), finer than the variation of the kernel. For a cross bispectrum (e.g. B^{ABB}), one per
+        leg (k1, k2, the closure leg), each from the model of the tracer of that leg (its own templates: the removal of a leg reads the
+        density of its own tracer), all on the same ``k`` grid, multipoles and theory bands. Legs 1 and 2 of different kernels: B is not
+        symmetric in its two binned legs, and ``ellsin`` must list the multipoles :math:`(\ell_2, \ell_1, L)` itself.
     window : WindowMatrix, optional
         Geometry window of the bispectrum (Sugiyama basis, e.g. from :func:`mesh3.compute_smooth3_spectrum_window`), whose theory
         gives the grid ``kin`` and the multipoles ``ells`` (all its theory multipoles on the same grid).
@@ -1970,7 +2083,10 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
         so it is a template field: for the FKP example, shell means of the cap (as :func:`ric_templates`) with response
         :math:`-\beta(r)`; for imaging weights, :math:`W \eta = -\delta^{\rm t}` and :math:`P^\eta = -P^{\rm ft} + P^{\rm tt}`, the windows
         ``'ft'`` and ``'tt'`` of :func:`compute_smooth2_ic_window` applied to the fiducial theory (with its shot noise). If given, also
-        return :math:`D^{BP}`.
+        return :math:`D^{BP}`. For a cross bispectrum, a dict over the ordered pairs of legs ``(l, i)``, ``l != i`` (all six), of
+        :math:`P^{\eta_l X_i}`: the cross power spectrum of the weights of leg :math:`l` (of its tracer) with the field of leg :math:`i`
+        (the weights of leg :math:`l` multiply leg :math:`l`; leg :math:`i` carries their cross power with its own field, the third leg
+        :math:`j` the theory :math:`P^{X_l X_j}`).
     closure_modulation : ObservableTree, optional
         With ``modulation`` and ``window``: :math:`C^{BP}` below ``qsplit`` (Eq. 153), from :math:`P^\eta_{W^2}`, the :math:`P^\eta` of
         ``modulation`` with the window :math:`W^2` on the field and the normalization :math:`\int W^3` (the window of
@@ -1989,13 +2105,16 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
         is neglected, which overcounts the anisotropic part (:math:`B_{202}` 2.5x on a synthetic angular cut, :math:`B_{000}` unaffected). As
         lsstypes multipoles: the ``'shotnoise'`` entry of the kernel's :func:`compute_smooth2_ic_window` (``shotnoise=True``) on the points
         ``q`` of the kernel, relative to :math:`\alpha` as the kernel.
+        For a cross bispectrum, ``shotnoise`` as ``modulation``: a dict over the ordered pairs of legs (closure terms: one tracer only).
     qsplit : float, default=0.02
         :math:`q_{\rm split}`: the closure leg is composed with the window above ``qsplit``, and given by the exact terms below (when
         given): a few times the window scale, above which the composition holds on the closure leg as on the binned legs.
     pin : ObservableTree, optional
         With ``modulation`` or ``shotnoise``: the grid (``k`` and multipoles; values ignored) on which :math:`D^{BP}` (:math:`D^{BN}`) takes the
         theory power spectrum :math:`P`, e.g. the fiducial power spectrum itself, so that ``out['BP'].dot(pin)`` applies it; default the
-        multipoles 0, 2, 4 at the :math:`k_1'` nodes.
+        multipoles 0, 2, 4 at the :math:`k_1'` nodes. For a cross bispectrum, a dict over the ordered pairs of legs ``(l, j)`` (all six) of
+        the theory :math:`P^{X_l X_j}` (pairs of the same tracers may share one object); ``'BP'`` (``'BN'``, ``'DBP'``, ``'DBN'``) is then a
+        dict over the distinct ones, keyed by the tuple of the pairs that use it: ``sum(out['BP'][pairs].dot(pin[pairs[0]]) for pairs in out['BP'])``.
     nmu, nc, npsi : int, default=16, 64, 16
         Directions: Gauss-Legendre in :math:`\mu_1` and in the cosine of the angle between :math:`\hat{k}_1` and :math:`\hat{k}_2`, on
         sub-intervals clustered at :math:`\cos\theta_{12} = -1` (which resolves the squeezed third leg down to :math:`k_3 / k \sim 0.03`),
@@ -2033,6 +2152,12 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
     ...                                 closure_shotnoise=wft_w2.observable.clone(value=n_w2.ravel()), pin=pth)
     >>> dB = out['BB'].value() @ bth.ravel() + sn * out['BN'].dot(pth)
     """
+    # the removal kernel of each leg (k1, k2, closure leg): one window for all, or one per leg (a cross bispectrum)
+    fts = list(ft) if isinstance(ft, tuple) else [ft] * 3
+    if len(fts) != 3: raise ValueError('ft: one window, or one per leg (k1, k2, the closure leg)')
+    crossed = not (fts[0] is fts[1] is fts[2]) or any(isinstance(term, dict) for term in [modulation, shotnoise, pin])
+    if crossed and any(term is not None for term in [closure_kernel, closure_modulation, closure_shotnoise]):
+        raise NotImplementedError('the exact closure terms are for one tracer only')
     if closure_kernel is not None and window is None: raise ValueError('closure_kernel requires the geometry window')
     if closure_shotnoise is not None and (window is None or shotnoise is None): raise ValueError('closure_shotnoise requires window and shotnoise')
     if closure_modulation is not None and (window is None or modulation is None): raise ValueError('closure_modulation requires window and modulation')
@@ -2059,7 +2184,19 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
     if np.any(index < 0): raise ValueError('kin must hold all pairs of the k1\' and k2\' nodes')
     if pin is None:  # the grid of the theory power spectrum of D^BP, D^BN: default its multipoles 0, 2, 4 at the k1' nodes
         pin = ObservableTree([Mesh2SpectrumPole(k=k1n, k_edges=np.column_stack([k1n - 1e-8, k1n + 1e-8]), num_raw=np.zeros(k1n.size)) for _ in range(3)], ells=[0, 2, 4])
-    kpin, ellspin, _ = _spectrum_poles(pin, 'pin')
+    # the ordered pairs of legs (l, i), l != i; the theory P of each pair (one pin for all, or one per pair), the distinct ones once each
+    pairs = [(l, i) for l in range(3) for i in range(3) if l != i]
+
+    def as_pairs(value, name):  # {(l, i): value} for the six ordered pairs of legs
+        if not isinstance(value, dict): return {pair: value for pair in pairs}
+        missing = [pair for pair in pairs if pair not in value]
+        if missing: raise ValueError(f'{name}: the ordered pairs of legs {missing} are missing')
+        return {pair: value[pair] for pair in pairs}
+
+    pin_pairs = as_pairs(pin, 'pin')
+    pins = list({id(value): value for value in pin_pairs.values()}.values())  # distinct, in the order of the pairs
+    pin_index = {pair: [id(value) for value in pins].index(id(value)) for pair, value in pin_pairs.items()}
+    pin_grids = [tuple(_spectrum_poles(value, 'pin')[:2]) for value in pins]  # (k, multipoles) of each
     # multipoles (l2, l1, L) not given are those of (l1, l2, L) at (k2', k1'), B being symmetric in its two legs (as in the geometry window)
     # ellsfull: the theory multipoles the integrand needs, ellsin and these swapped ones; source[f] = (index in ellsin, swapped or not)
     ellsfull, source = list(ellsin), [(ill, False) for ill in range(len(ellsin))]
@@ -2067,6 +2204,8 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
         if ell[0] != ell[1] and (ell[1], ell[0], ell[2]) not in ellsin:
             ellsfull.append((ell[1], ell[0], ell[2]))
             source.append((ill, True))
+    if len(ellsfull) > len(ellsin) and fts[0] is not fts[1]:
+        raise ValueError(f'legs 1 and 2 of different tracers: B is not symmetric in its two legs, give the multipoles {ellsfull[len(ellsin):]} in ellsin')
     if len(ellsfull) > len(ellsin) and not (k1n.size == k2n.size and np.allclose(k1n, k2n)):
         raise ValueError('the k1\' and k2\' nodes must be the same to take the multipoles (l2, l1, L) from (l1, l2, L)')
 
@@ -2110,20 +2249,27 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
     # removal kernel, Eq. 142 [eq:ric_tau_kernel]: -P^ft(k, mu) = int dq dmu' / 2 tau(k, mu; q, mu') P^th(q, mu'), i.e. tau the window of -P^ft with
     # the Legendre factors, Eq. 145 [eq:ric_tau_matrix]: tau(k, mu; q_b, mu'_j) = sum_l L_l(mu) T[k, l, b, j], the Gauss-Legendre weights of mu'_j included (P^ft for all legs;
     # the line of sight on the removed field, P^tf, differs by 0.3%)
-    kft, ellsft, _ = _spectrum_poles(ft.observable, 'ft (observable)')  # k and multipoles l of W^ft
-    ellsq = [int(ell) for ell in ft.theory.ells]  # its theory multipoles l', on the bands in q (the same for all, checked)
-    qedges, qcoords = np.asarray(next(iter(ft.theory)).edges('k')), np.asarray(next(iter(ft.theory)).coords('k'))
-    if not all(np.shape(pole.edges('k')) == qedges.shape and np.allclose(pole.edges('k'), qedges) for pole in ft.theory):
-        raise ValueError('the theory multipoles of ft must share their bands')
-    wft = np.asarray(ft.value()).reshape(len(ellsft), kft.size, len(ellsq), len(qedges))
+    kft, ellsft, _ = _spectrum_poles(fts[0].observable, 'ft (observable)')  # k and multipoles l of W^ft
+    ellsq = [int(ell) for ell in fts[0].theory.ells]  # its theory multipoles l', on the bands in q (the same for all, checked)
+    qedges, qcoords = np.asarray(next(iter(fts[0].theory)).edges('k')), np.asarray(next(iter(fts[0].theory)).coords('k'))
     band = np.diff(qedges, axis=-1)[:, 0] > 0.  # non-empty bands
     qmid = jnp.asarray(qcoords[band])  # band coordinates q_b
     mup, wmup = np.polynomial.legendre.leggauss(nx)  # mu'_j and their Gauss-Legendre weights
-    # tau(k, mu; q_b, mu'_j) = sum_l L_l(mu) tau[k, l, b, j], (nk, nl, nb, nx), with (2l' + 1) L_l'(mu'_j) w_j / 2
-    tau = jnp.asarray(-np.einsum('lkpb,pj->klbj', wft[..., band], np.asarray(_legendre(ellsq, mup)) * (2 * np.array(ellsq) + 1)[:, None] * wmup / 2.))
+    taus = {}  # the kernel of each distinct window of the legs
+    for leg_ft in fts:
+        if id(leg_ft) in taus: continue
+        leg_kft, leg_ellsft, _ = _spectrum_poles(leg_ft.observable, 'ft (observable)')
+        if not (leg_kft.shape == kft.shape and np.allclose(leg_kft, kft) and list(leg_ellsft) == list(ellsft) and [int(ell) for ell in leg_ft.theory.ells] == ellsq):
+            raise ValueError('the windows ft of the legs must share their k, multipoles and theory multipoles')
+        if not all(np.shape(pole.edges('k')) == qedges.shape and np.allclose(pole.edges('k'), qedges) for pole in leg_ft.theory):
+            raise ValueError('the theory multipoles of ft must share their bands')
+        wft = np.asarray(leg_ft.value()).reshape(len(ellsft), kft.size, len(ellsq), len(qedges))
+        # tau(k, mu; q_b, mu'_j) = sum_l L_l(mu) tau[k, l, b, j], (nk, nl, nb, nx), with (2l' + 1) L_l'(mu'_j) w_j / 2
+        taus[id(leg_ft)] = jnp.asarray(-np.einsum('lkpb,pj->klbj', wft[..., band], np.asarray(_legendre(ellsq, mup)) * (2 * np.array(ellsq) + 1)[:, None] * wmup / 2.))
+    leg_taus = [taus[id(leg_ft)] for leg_ft in fts]
 
-    def tau_at(k):  # tau at the wavenumbers k (k.size, nl, nb, nx), linear within the table, its first value below it, zero above
-        return jnp.tensordot(_interp_matrix(k, kft), tau, axes=1)
+    def tau_at(k, leg):  # tau of leg at the wavenumbers k (k.size, nl, nb, nx), linear within the table, its first value below it, zero above
+        return jnp.tensordot(_interp_matrix(k, kft), leg_taus[leg], axes=1)
 
     def rotate(leg):  # unit vectors at angle arccos(mu'_j) to the line of sight, in the plane of the leg and the line of sight: (ndir, nx, 3)
         perp = leg.at[..., 2].set(0.)
@@ -2145,14 +2291,24 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
         logger.warning(f'the bands of q below the first theory node k = {float(k1n[0]):.4f} take the theory at that node')
     # the terms of the D^BP form, sum over legs i of P^eta(k_i, mu_i) [P(k_j) + P(k_l)]: name, k, multipoles, values (nell_eta, nk), whether
     # the closure leg below qsplit is left to its exact term
+    # each: name, {(l, i): (k, multipoles, values (nell_eta, nk))} the function carried by leg i for the weights of leg l, and whether the
+    # closure leg below qsplit is left to its exact term
     etas = []
+
+    def eta_pairs(value, name, sign=1.):
+        out, done = {}, {}
+        for pair, term in as_pairs(value, name).items():
+            if id(term) not in done:
+                kmod, ellseta, values = _spectrum_poles(term, name)
+                done[id(term)] = (jnp.asarray(kmod), ellseta, sign * jnp.asarray(values))
+            out[pair] = done[id(term)]
+        return out
+
     if modulation is not None:  # D^BP, Eq. 149 [eq:ric_bispectrum_eta]; its closure leg below qsplit is C^BP with closure_modulation
-        kmod, ellseta, peta = _spectrum_poles(modulation, 'modulation')
-        etas.append(('DBP', jnp.asarray(kmod), ellseta, jnp.asarray(peta), closure_modulation is not None))
+        etas.append(('DBP', eta_pairs(modulation, 'modulation'), closure_modulation is not None))
     if shotnoise is not None:  # D^BN, Eq. 150 [eq:ric_bispectrum_shotnoise], P^eta -> -N; its closure leg below qsplit is C^BN with closure_shotnoise
-        kmod, ellseta, noise = _spectrum_poles(shotnoise, 'shotnoise')
-        etas.append(('DBN', jnp.asarray(kmod), ellseta, -jnp.asarray(noise), closure_shotnoise is not None))
-    kpin = jnp.asarray(kpin)
+        etas.append(('DBN', eta_pairs(shotnoise, 'shotnoise', sign=-1.), closure_shotnoise is not None))
+    pin_grids = [(jnp.asarray(kpin), ellspin) for kpin, ellspin in pin_grids]
 
     def one_point(inodes):
         # The entries of one grid point (k1', k2') = (k1n[inodes[0]], k2n[inodes[1]]) of D^BB: row, on the theory points (any k1' node, this
@@ -2163,15 +2319,15 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
         mu3 = kvec3[:, 2] / jnp.maximum(knorm3, 1e-10)  # its cosine to the line of sight
         knorm3_c12 = jnp.sqrt(k1**2 + k2**2 + 2. * k1 * k2 * c12_nodes)  # its norm, a function of c12 only, (nc,)
         # first leg replaced: B(q, k2), nodes (., k2); second: B(k1, q), nodes (k1, .)
-        row = jnp.einsum('elmj,lbj->emb', proj1, tau_at(k1)[0]) @ qmid_on_k1n  # (nell, nellfull, n1)
-        col = jnp.einsum('elmj,lbj->emb', proj2, tau_at(k2)[0]) @ qmid_on_k2n  # (nell, nellfull, n2)
+        row = jnp.einsum('elmj,lbj->emb', proj1, tau_at(k1, 0)[0]) @ qmid_on_k1n  # (nell, nellfull, n1)
+        col = jnp.einsum('elmj,lbj->emb', proj2, tau_at(k2, 1)[0]) @ qmid_on_k2n  # (nell, nellfull, n2)
         # third leg replaced (Eq. 143 [eq:bispectrum_rem]: "one side absorbs the change, averaged over the two choices"): the triangles {q, k2, -(q +
         # k2)} and {k1, q, -(k1 + q)}, half each, taken as the pairs (q, k2) and (k1, q), so that q, small where the kernel is largest, is a grid
         # magnitude (as the pairs (-(q + k2), k2), (k1, -(k1 + q)), the multipoles converge slowly: the squeezed triangle is then in the opening
         # angle). The kernel at k3 is taken per c12.
         qhat3 = rotate(kvec3)  # directions of q replacing the third leg, (ndir, nx, 3)
         Sw_legendre3 = (Sw[:, None] * _legendre(ellsft, mu3)[None]).reshape((nell, len(ellsft)) + grid)  # Sw_e L_l(mu3), (e, l, mu1, c12, psi)
-        tau3 = 0.5 * tau_at(knorm3_c12)  # the kernel at the third leg, half for each of the two choices, (nc, nl, nb, nx)
+        tau3 = 0.5 * tau_at(knorm3_c12, 2)  # the kernel at the third leg, half for each of the two choices, (nc, nl, nb, nx)
         if closure_kernel is not None: tau3 = tau3 * (knorm3_c12 >= qsplit)[:, None, None, None]  # below qsplit: C^BB instead (Eq. 154)
         # the triangle read as (q, k2), on the k1' axis (added to row), then as (k1, q), on the k2' axis (added to col)
         for sugiyama3, qmid_on_nodes, on_k1n in [(sugiyama(ellsfull, qhat3, khat2[:, None, :]), qmid_on_k1n, True),
@@ -2190,20 +2346,24 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
         knorms_c12 = [jnp.broadcast_to(k1, c12_nodes.shape), jnp.broadcast_to(k2, c12_nodes.shape), knorm3_c12]
         mus = [khat1[:, 2], khat2[:, 2], mu3]
         bps = []
-        for _, kmod, ellseta, peta, cut3 in etas:
-            bp = 0.
+        for _, peta_pairs, cut3 in etas:
+            bp = [0.] * len(pin_grids)  # one block per distinct theory P
             for i in range(3):  # leg i carries P^eta
-                # P^eta(k_i, mu_i), from its multipoles, its first value below kmod, zero above
-                peta_i = jnp.sum((_interp_matrix(knorms[i], kmod) @ peta.T).T * _legendre(ellseta, mus[i]), axis=0)
-                if i == 2 and cut3: peta_i = peta_i * (knorms[2] >= qsplit)  # the closure leg below qsplit: C^BP or C^BN instead (Eq. 154)
-                for j in range(3):  # each other leg j carries P
+                for j in range(3):  # leg j carries P
                     if j == i: continue
+                    l = 3 - i - j  # the leg of the weights: P^{eta_l X_i}(k_i) P^{X_l X_j}(k_j); one tracer: P^eta(k_i) P(k_j)
+                    kmod, ellseta, peta = peta_pairs[l, i]
+                    # P^eta(k_i, mu_i), from its multipoles, its first value below kmod, zero above
+                    peta_i = jnp.sum((_interp_matrix(knorms[i], kmod) @ peta.T).T * _legendre(ellseta, mus[i]), axis=0)
+                    if i == 2 and cut3: peta_i = peta_i * (knorms[2] >= qsplit)  # the closure leg below qsplit: C^BP or C^BN instead (Eq. 154)
+                    ipin = pin_index[l, j]
+                    kpin, ellspin = pin_grids[ipin]
                     # multipole e of P^eta(k_i, mu_i) L_l'(mu_j), per c12 (summed over mu1 and psi: the third leg's norm depends on c12 only),
                     # (nell, len(ellspin), nc); P_l'(k_j) interpolated on the nodes kpin
                     proj = (Sw[:, None] * (peta_i * _legendre(ellspin, mus[j]))[None]).reshape((nell, len(ellspin)) + grid).sum(axis=(-3, -1))
-                    bp = bp + jnp.einsum('epc,cn->epn', proj, _interp_matrix(knorms_c12[j], kpin))
-            bps.append(bp)
-        return row, col, jnp.stack(bps)
+                    bp[ipin] = bp[ipin] + jnp.einsum('epc,cn->epn', proj, _interp_matrix(knorms_c12[j], kpin))
+            bps.append(tuple(bp))
+        return row, col, tuple(bps)
 
     t0 = time.time()
     # all grid points: res = (row, col[, bp]), each with a leading axis npoint (lax.map compiles one_point)
@@ -2227,8 +2387,12 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
     DBB = scipy.sparse.csr_matrix((np.transpose(data, (1, 0, 2, 3)).ravel(), np.broadcast_to(cols, (nell,) + cols.shape).ravel(),
                                    np.arange(nell * npoint + 1, dtype=itype) * nrow), shape=(nell * npoint, nellin * npoint))
     out = {'DBB': DBB}
+    # the pairs of legs of each distinct theory P: the keys of the outputs of a cross bispectrum
+    pin_keys = [tuple(pair for pair in pairs if pin_index[pair] == ipin) for ipin in range(len(pins))]
     for ieta, (name, *_) in enumerate(etas):
-        out[name] = np.transpose(np.asarray(res[2][:, ieta]), (1, 0, 2, 3)).reshape(nell * npoint, -1)  # (ell, point), (ell', node)
+        # (ell, point), (ell', node) for each distinct theory P
+        blocks = [np.transpose(np.asarray(res[2][ieta][ipin]), (1, 0, 2, 3)).reshape(nell * npoint, -1) for ipin in range(len(pins))]
+        out[name] = blocks[0] if not isinstance(pin, dict) else dict(zip(pin_keys, blocks))
     logger.info(f'D^BB with {DBB.nnz} entries assembled in {time.time() - t0:.1f} s')
     if window is None: return out
 
@@ -2249,8 +2413,12 @@ def compute_smooth3_ic_window(ft: WindowMatrix, window: WindowMatrix=None, kin: 
     if ellsin != ells:
         theory = ObservableTree([pole] * nellin, ells=ellsin)
     out['BB'] = WindowMatrix(observable=window.observable, theory=theory, value=value.reshape(wgeo.shape[0], -1))
-    for name, *_ in etas:  # the theory power spectrum on the grid of pin
-        out[name[1:]] = WindowMatrix(observable=window.observable, theory=pin, value=np.asarray(window.value()) @ out[name])
+    for name, *_ in etas:  # the theory power spectrum on the grid of pin (of each distinct pin of a cross bispectrum)
+        if isinstance(pin, dict):
+            out[name[1:]] = {key: WindowMatrix(observable=window.observable, theory=pins[ipin], value=np.asarray(window.value()) @ out[name][key])
+                             for ipin, key in enumerate(pin_keys)}
+        else:
+            out[name[1:]] = WindowMatrix(observable=window.observable, theory=pins[0], value=np.asarray(window.value()) @ out[name])
     logger.info(f'composed with the geometry window in {time.time() - t0:.1f} s')
     # the closure leg below qsplit, Eqs. 152-153: C^BB added to 'BB', C^BP to 'BP', C^BN to 'BN'
     if closure_kernel is not None and [tuple(int(l) for l in ell) for ell in window.theory.ells] != list(ellsin):
