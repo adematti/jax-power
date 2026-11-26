@@ -186,6 +186,19 @@ class MemoryMonitor(object):
         self()
 
 
+def get_peak_memory() -> str:
+    """
+    Peak memory of this process (MPI rank), for the logs: the host's resident memory, and on a GPU (whose buffers are not in it) the peak
+    of the device's allocator over its limit.
+    """
+    import resource
+    text = f'host {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6:.1f} GB'  # ru_maxrss in kB on Linux
+    stats = jax.local_devices()[0].memory_stats()  # None on CPU
+    if stats and 'peak_bytes_in_use' in stats:
+        text += f', device {stats["peak_bytes_in_use"] / 1e9:.1f} / {stats.get("bytes_limit", 0.) / 1e9:.1f} GB'
+    return text
+
+
 
 @lru_cache(maxsize=32, typed=False)
 @lru_cache(maxsize=None)
