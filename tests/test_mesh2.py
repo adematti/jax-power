@@ -237,19 +237,22 @@ def test_mesh2_spectrum_mean(plot=False):
 
     f, b = 0.8, 1.5
     beta = f / b
-    poles = {0: lambda k: (1. + 2. / 3. * beta + 1. / 5. * beta ** 2) * pk(k),
-             2: lambda k: 0.9 * (4. / 3. * beta + 4. / 7. * beta ** 2) * pk(k),
-             4: lambda k: 8. / 35 * beta ** 2 * pk(k)}
+    # the theory in fine bins, constant in each
+    kedges = np.linspace(0., 0.4, 401)
+    kin = (kedges[:-1] + kedges[1:]) / 2.
+    poles = {0: (1. + 2. / 3. * beta + 1. / 5. * beta ** 2) * pk(kin),
+             2: 0.9 * (4. / 3. * beta + 4. / 7. * beta ** 2) * pk(kin),
+             4: 8. / 35 * beta ** 2 * pk(kin)}
 
     list_los = [('x', None), ('endpoint', None), ('endpoint', 'local')][1:2]
     mattrs = MeshAttrs(boxsize=1000., meshsize=64, boxcenter=1000.)
     bin = BinMesh2SpectrumPoles(mattrs, edges={'step': 0.01}, ells=(0, 2, 4))
 
-    @partial(jax.jit, static_argnames=['los', 'thlos'])
     def mean(los='x', thlos=None):
-        theory = poles
+        # not jitted: compute_mesh2_spectrum_mean runs the window engine eagerly, kernel by kernel
+        theory = (kedges, poles)
         if thlos is not None:
-            theory = (poles, thlos)
+            theory = theory + (thlos,)
         return compute_mesh2_spectrum_mean(mattrs, theory=theory, los=los, bin=bin)
 
     for los, thlos in list_los:
@@ -257,7 +260,7 @@ def test_mesh2_spectrum_mean(plot=False):
         #power_mock = mock(random.key(43), los=los)
         t0 = time.time()
         spectrum_mean = mean(los=los, thlos=thlos)
-        print(f'time for jit {time.time() - t0:.2f}')
+        print(f'time for the first call {time.time() - t0:.2f}')
         nmock = 2
         t0 = time.time()
         for i in range(nmock):
@@ -269,7 +272,7 @@ def test_mesh2_spectrum_mean(plot=False):
             ax = spectrum_mean.plot().axes[0]
             for ell in spectrum_mean.ells:
                 k = spectrum_mean.get(ells=ell).coords('k')
-                ax.plot(k, k * poles[ell](k), color='k', linestyle='--')
+                ax.plot(kin, kin * poles[ell], color='k', linestyle='--')
             ax.set_title(los)
             plt.show()
 
@@ -783,17 +786,13 @@ def test_smooth_window(plot=False):
         if plot:
             plot_xi(xi, show=True)
 
-    wmatrix = compute_smooth2_spectrum_window(xi, edgesin=edgesin, ellsin=ellsin, bin=bin, flags=('rect',))
     wmatrix2 = compute_smooth2_spectrum_window(xi2, edgesin=edgesin, ellsin=ellsin, bin=bin, flags=('fftlog',))
     #wmatrix2.plot(show=True)
-    wpoles = wmatrix.dot(poles.ravel(), return_type=None)
     wpoles2 = wmatrix2.dot(poles.ravel(), return_type=None)
     if plot:
         ax = plt.gca()
-        for ill, ell in enumerate(wpoles.ells):
+        for ill, ell in enumerate(wpoles2.ells):
             ax.plot(kin, kin * poles[ill], color='k')
-            pole = wpoles.get(ells=ell)
-            ax.plot(pole.coords('k'), pole.coords('k') * pole.value(), color='C1')
             pole = wpoles2.get(ells=ell)
             ax.plot(pole.coords('k'), pole.coords('k') * pole.value(), color='C2')
         plt.show()

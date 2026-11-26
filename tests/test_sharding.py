@@ -205,7 +205,7 @@ def test_mesh_power():
         mattrs = MeshAttrs(meshsize=meshsize, boxsize=1000.)
         bin = BinMesh2SpectrumPoles(mattrs, edges={'step': 0.01}, ells=(0, 2, 4))
 
-        @partial(jax.jit, static_argnames=['los', 'ells'])
+        @partial(jax.jit, static_argnames=['los'])
         def mock(seed, los='x'):
             mesh = generate_anisotropic_gaussian_mesh(mattrs, theory, seed=seed, los=los, unitary_amplitude=True)
             return compute_mesh2_spectrum(mesh, los={'local': 'firstpoint'}.get(los, los), bin=bin)

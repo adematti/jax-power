@@ -589,7 +589,7 @@ def covariance_weight(mattrs: MeshAttrs, power: Callable | tuple, selection, noi
     # Fourier grid: the Hermitian layout stores half of it, so the conjugate modes are weighted back in
     weights = 1.
     if mattrs.is_hermitian:
-        weights = _get_hermitian_weights(mattrs.kcoords(kind='separation', sparse=True), mattrs.meshsize, sharding_mesh=None).reshape(pk.shape)
+        weights = _get_hermitian_weights(mattrs)
     xi0 = jnp.sum(pk * weights) / mattrs.meshsize.prod(dtype=mattrs.rdtype)
     diagonal = _invert(jnp.asarray(selection)**2 * xi0 + jnp.asarray(noise))
 

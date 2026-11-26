@@ -209,12 +209,16 @@ def _get_Ylm(ell, m, modules=None, reduced=False, real=False, conj=False):
     m : int
         The order of the harmonic; abs(m) <= ell.
 
+    as_poly : bool, default=False
+        (:func:`get_Ylm` only) Return the harmonic as a polynomial of the unit vector instead,
+        ``{(a, b, c): coefficient}`` for :math:`\hat{x}^a \hat{y}^b \hat{z}^c` (requires sympy).
+
     Returns
     -------
-    Ylm : callable
+    Ylm : callable, dict
         A function that takes 3 arguments: (xhat, yhat, zhat)
         unit-normalized Cartesian coordinates and returns the
-        specified Ylm.
+        specified Ylm; with ``as_poly``, its polynomial.
 
     References
     ----------
@@ -335,10 +339,22 @@ def _get_Ylm(ell, m, modules=None, reduced=False, real=False, conj=False):
     return Ylm
 
 
-def get_Ylm(ell, m, modules=None, reduced=False, real=False, conj=False):
+@lru_cache(maxsize=None)
+def _get_Ylm_poly(ell, m, reduced=False, real=False, conj=False):
+    # the sympy expression of the harmonic as {(a, b, c): coefficient} for xhat^a yhat^b zhat^c
+    import sympy as sp
+    expr = _get_Ylm(ell, m, reduced=reduced, real=real, conj=conj).expr
+    gens = sp.symbols('xhat yhat zhat', real=True, positive=True)  # the symbols (and assumptions) of _get_Ylm
+    convert = float if real else complex
+    return {tuple(int(i) for i in key): convert(value) for key, value in sp.Poly(expr, *gens).as_dict().items()}
+
+
+def get_Ylm(ell, m, modules=None, reduced=False, real=False, conj=False, as_poly=False):
     # Cached: building the harmonic lambdifies a sympy expression, which costs ~0.1 s per (ell, m)
     # and grows with ell -- ~30 s for every order up to ell = 16, as the bispectrum window's
     # reference-leg shape factor needs. The returned closure is read-only, so sharing it is safe.
+    if as_poly:  # a copy: the cached dictionary must not be modified by the caller
+        return dict(_get_Ylm_poly(int(ell), int(m), reduced=bool(reduced), real=bool(real), conj=bool(conj)))
     if isinstance(modules, list): modules = tuple(modules)
     return _get_Ylm(int(ell), int(m), modules=modules, reduced=bool(reduced), real=bool(real), conj=bool(conj))
 

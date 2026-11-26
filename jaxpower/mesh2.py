@@ -18,152 +18,25 @@ from jax.sharding import PartitionSpec as P
 
 from .types import WindowMatrix, Mesh2SpectrumPole, Mesh2SpectrumPoles, Mesh2CorrelationPole, Mesh2CorrelationPoles, ObservableLeaf, ObservableTree
 from .utils import get_legendre, get_spherical_jn, get_Ylm, real_gaunt, legendre_product, register_pytree_dataclass
-from .mesh import (BaseMeshField, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, MeshAttrs, _get_hermitian_weights, _find_unique_edges,
-                    _get_bin_attrs, _bincount, default_sharding_mesh, __format_meshes, get_mesh_attrs, create_sharded_random, split_particles, compute_normalization, compute_box_normalization)
+from .mesh import (BaseMeshField, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, MeshAttrs, _get_hermitian_weights,
+                    BinMeshNorm, _is_same_spacing, default_sharding_mesh, __format_meshes, get_mesh_attrs, create_sharded_random, split_particles, compute_normalization, compute_box_normalization)
 
 
 prod = functools.partial(functools.reduce, operator.mul)
 
 
-def _get_squared_index(mattrs, kind):
-    """Integer i^2 + j^2 + k^2 of each wavevector ('complex') or separation ('real') of the mesh: with the same spacing along all axes, the norm depends only on it."""
-    if kind == 'complex': vec, spacing = mattrs.kcoords(kind='separation', sparse=True), mattrs.kfun
-    else: vec, spacing = mattrs.xcoords(kind='separation', sparse=True), mattrs.cellsize
-    return sum(jnp.rint(xx / step).astype('i4')**2 for xx, step in zip(vec, spacing))
-
-
-def _get_hermitian_weight(mattrs):
-    """Weight of each stored mode of the rfft layout in a sum over the full grid: 2 for 0 < kz < Nyquist, else 1 (broadcastable)."""
-    kz = jnp.rint(mattrs.kcoords(kind='separation', sparse=True)[-1] / mattrs.kfun[-1]).astype('i4')
-    n = int(mattrs.meshsize[-1])
-    return jnp.where((kz > 0) & ((kz < n // 2) if n % 2 == 0 else True), 2, 1)
-
-
-@default_sharding_mesh
-@partial(jax.jit, static_argnames=('size', 'sharding_mesh'))
-def _sum_per_index(index, value, size=None, sharding_mesh=None):
-    """
-    Sum of ``value`` for each integer ``index`` in [0, size), over all devices (each sums its own block first).
-    Floats are accumulated in the widest float available (as :func:`_slab_bincount`), and returned in that precision.
-    """
-    axes = tuple(sharding_mesh.axis_names)
-    index = jnp.broadcast_to(index, value.shape)
-    if axes:
-        sharding = jax.sharding.NamedSharding(sharding_mesh, P(*axes))
-        index, value = jax.lax.with_sharding_constraint(index, sharding), jax.lax.with_sharding_constraint(value, sharding)
-
-    def per_block(index, value):
-        def add(values):
-            dtype = values.dtype
-            if jnp.issubdtype(dtype, jnp.floating): dtype = jnp.promote_types(dtype, jax.dtypes.canonicalize_dtype(np.float64))
-            return jnp.zeros(size, dtype=dtype).at[index.ravel()].add(values.ravel())
-        toret = add(value.real) + 1j * add(value.imag) if jnp.iscomplexobj(value) else add(value)  # complex scatters are slow
-        return jax.lax.psum(toret, axes) if axes else toret
-
-    if axes: per_block = shard_map(per_block, mesh=sharding_mesh, in_specs=(P(*axes), P(*axes)), out_specs=P())
-    return per_block(index, value)
-
-
-def _is_same_spacing(mattrs, kind):
-    """
-    Whether the spacing of the wavevectors ('complex': the box size) or separations ('real': the cell size) is the same
-    along all axes, so that their norm depends only on the integer i^2 + j^2 + k^2.
-    """
-    spacing = np.asarray(mattrs.kfun if kind == 'complex' else mattrs.cellsize)
-    return np.allclose(spacing, spacing[0], rtol=1e-12, atol=0.)
-
-
-def _get_squared_index_modes(mattrs, kind):
-    """Norm and number of modes of each i^2 + j^2 + k^2 of a grid with the same spacing along all axes, counting the conjugate modes the rfft does not store."""
-    spacing = float(np.asarray(mattrs.kfun if kind == 'complex' else mattrs.cellsize)[0])
-    nsquared = int(np.sum((np.asarray(mattrs.meshsize) // 2)**2)) + 1
-    norms = np.sqrt(np.arange(nsquared, dtype='f8')) * spacing
-    index = _get_squared_index(mattrs, kind)
-    weight = _get_hermitian_weight(mattrs) if kind == 'complex' and mattrs.is_hermitian else 1
-    counts = np.asarray(_sum_per_index(index, jnp.broadcast_to(jnp.asarray(weight, dtype='i8'), index.shape), size=nsquared))
-    return norms, counts
-
-
-def _find_unique_edges_from_modes(norms, counts, xmin=0., xmax=np.inf):
-    """Edges around each norm that has modes, as :func:`_find_unique_edges` (but without going through the mesh)."""
-    x = norms[(counts > 0) & (norms**2 >= xmin**2) & (norms**2 <= xmax**2)]
-    mid = (x[:-1] + x[1:]) / 2.
-    return np.concatenate([[mid[0] - (x[1] - x[0])], mid, [mid[-1] + (x[-1] - x[-2])]])
-
-
-def _get_bin_attrs_from_modes(norms, counts, edges):
-    """Bin of each i^2 + j^2 + k^2 (as ``np.digitize``: 0 below the first edge), number of modes and sum of the norms in each bin."""
-    squared_index_bins = np.digitize(norms, edges, right=False)
-    nmodes = np.bincount(squared_index_bins, weights=counts, minlength=len(edges) + 1)[1:len(edges)].round().astype('i8')
-    xsum = np.bincount(squared_index_bins, weights=counts * norms, minlength=len(edges) + 1)[1:len(edges)]
-    return jnp.asarray(squared_index_bins, dtype='i4'), jnp.asarray(nmodes), jnp.asarray(xsum)
-
-
-def _sum_per_bin(mattrs, kind, squared_index_bins, value, nbins):
-    """Sum of ``value`` over the modes of each bin, counting the conjugate modes the rfft does not store."""
-    if kind == 'complex' and mattrs.is_hermitian: value = value * _get_hermitian_weight(mattrs)
-    per_index = _sum_per_index(_get_squared_index(mattrs, kind), value, size=squared_index_bins.size)
-    return jnp.zeros(nbins + 2, dtype=per_index.dtype).at[squared_index_bins].add(per_index)[1:-1].astype(value.dtype)
-
-
-def _get_shell_mask(mattrs, kind, squared_index_bins, ibin):
-    """Mask of the modes of bin ``ibin`` (from 0): as the table is sorted, a range [start, stop) of i^2 + j^2 + k^2."""
-    start, stop = jnp.searchsorted(squared_index_bins, jnp.stack([ibin + 1, ibin + 2]), side='left')
-    index = _get_squared_index(mattrs, kind)
-    return (index >= start) & (index < stop)
-
-
 def _make_edges2(kind, mattrs, edges, ells, mode_oversampling=0):
-    wmodes = None
-    if kind == 'complex':
-        vec = mattrs.kcoords(kind='separation', sparse=True)
-        vec0 = mattrs.kfun.min()
-    else:
-        vec = mattrs.xcoords(kind='separation', sparse=True)
-        vec0 = mattrs.cellsize.min()
-
-    # Same spacing along all axes: the norm depends only on the integer i^2 + j^2 + k^2, so bin through a table of the bin of each
-    # i^2 + j^2 + k^2, instead of storing the bin index (and hermitian weight) of every mode
-    same_spacing = mode_oversampling == 0 and _is_same_spacing(mattrs, kind)
-    if same_spacing: norms, counts = _get_squared_index_modes(mattrs, kind)
-
-    if edges is None:
-        edges = {}
-    if isinstance(edges, dict):
-        step = edges.get('step', None)
-        vecmax = vec0 * np.min(mattrs.meshsize) / 2.
-        if step is None:
-            xmin, xmax = edges.get('min', 0.), edges.get('max', np.inf)
-            if same_spacing: edges = _find_unique_edges_from_modes(norms, counts, xmin=xmin, xmax=xmax)
-            else:
-                edges = _find_unique_edges(vec, vec0, xmin=xmin, xmax=xmax)
-        else:
-            edges = np.arange(edges.get('min', 0.), edges.get('max', vecmax), step)
-    if edges.ndim == 2:  # coming from ObservableTree
-        assert np.allclose(edges[1:, 0], edges[:-1, 1])
-        edges = np.append(edges[:, 0], edges[-1, 1])
-    squared_index_bins = None
-    if same_spacing:
-        squared_index_bins, nmodes, xsum = _get_bin_attrs_from_modes(norms, counts, edges)
-        ibin, wmodes = None, None
-    else:
-        if kind == 'complex' and mattrs.is_hermitian:  # weight of each stored mode, mesh-sized
-            wmodes = _get_hermitian_weights(vec, mattrs.meshsize, sharding_mesh=None)
-        shifts = [jnp.arange(-mode_oversampling, mode_oversampling + 1)] * len(mattrs.meshsize)
-        shifts = list(itertools.product(*shifts))
-        ibin, nmodes, xsum = [], 0, 0
-        for shift in shifts:
-            coords = jnp.sqrt(sum((xx + ss)**2 for (xx, ss) in zip(vec, shift)))
-            bin = _get_bin_attrs(coords, edges, weights=wmodes)
-            del coords
-            ibin.append(bin[0])
-            nmodes += bin[1]
-            xsum += bin[2]
-        if len(shifts) > 1:  # else keep as an integer
-            nmodes = nmodes / len(shifts)
-    edges = np.column_stack([edges[:-1], edges[1:]])
+    # the binning of the norm of the modes (BinMeshNorm), one per shift of the mode oversampling
+    shifts = list(itertools.product(*[jnp.arange(-mode_oversampling, mode_oversampling + 1)] * len(mattrs.meshsize))) if mode_oversampling else [None]
+    bins = tuple(BinMeshNorm(mattrs, edges=edges, kind=kind, shift=shift) for shift in shifts)
+    edges = bins[0].edges
+    nmodes = sum(bin.nmodes for bin in bins)
+    xavg = sum(bin.xavg * bin.nmodes for bin in bins) / nmodes
+    if len(bins) > 1:  # else keep as an integer
+        nmodes = nmodes / len(bins)
+    edges = jnp.column_stack([edges[:-1], edges[1:]])
     ells = _format_ells(ells)
-    return dict(edges=edges, nmodes=nmodes, xavg=xsum / nmodes, ibin=ibin, wmodes=wmodes, squared_index_bins=squared_index_bins, ells=ells, mattrs=mattrs)
+    return dict(edges=edges, nmodes=nmodes, xavg=xavg, bins=bins, ells=ells, mattrs=mattrs)
 
 
 @partial(register_pytree_dataclass, meta_fields=['ells'])
@@ -190,9 +63,7 @@ class BinMesh2SpectrumPoles(object):
     edges: jax.Array = None
     nmodes: jax.Array = None
     xavg: jax.Array = None
-    ibin: jax.Array = None
-    wmodes: jax.Array = None
-    squared_index_bins: jax.Array = None
+    bins: tuple = None
     ells: tuple = None
     mattrs: MeshAttrs = None
 
@@ -221,9 +92,7 @@ class BinMesh2SpectrumPoles(object):
         value = mesh.value if isinstance(mesh, BaseMeshField) else mesh
         if remove_zero:
             value = value.at[(0,) * value.ndim].set(0.)
-        if self.squared_index_bins is None:
-            return _bincount(self.ibin, value, weights=self.wmodes, length=len(self.xavg))
-        return _sum_per_bin(self.mattrs, 'complex', self.squared_index_bins, value, len(self.xavg))  # same spacing along all axes: through the table
+        return sum(bin.sum(value) for bin in self.bins) / len(self.bins)  # averaged over the shifts of the mode oversampling
 
     def __call__(self, mesh, remove_zero=False):
         """
@@ -267,8 +136,7 @@ class BinMesh2CorrelationPoles(object):
     edges: jax.Array = None
     nmodes: jax.Array = None
     xavg: jax.Array = None
-    ibin: jax.Array = None
-    squared_index_bins: jax.Array = None
+    bins: tuple = None
     ells: tuple = None
     basis: str = None
     batch_size: int = None
@@ -279,7 +147,6 @@ class BinMesh2CorrelationPoles(object):
         if not isinstance(mattrs, MeshAttrs):
             mattrs = mattrs.attrs
         kw = _make_edges2('real', mattrs, edges=edges, ells=ells, mode_oversampling=mode_oversampling)
-        kw.pop('wmodes')
         if isinstance(klimit, bool) and klimit: klimit = (0, mattrs.knyq.min())
         kw.update(basis=basis, batch_size=batch_size, klimit=klimit)
         self.__dict__.update(kw)
@@ -306,7 +173,7 @@ class BinMesh2CorrelationPoles(object):
             knorm = jnp.sqrt(sum(kk**2 for kk in self.mattrs.kcoords(sparse=True)))
             wmodes = None
             if self.mattrs.is_hermitian:  # count the missing conjugate modes of the hermitian layout
-                wmodes = _get_hermitian_weights(self.mattrs.kcoords(kind='separation', sparse=True), self.mattrs.meshsize, sharding_mesh=None).reshape(knorm.shape)
+                wmodes = _get_hermitian_weights(self.mattrs)
 
             def bin(ibin):
                 jn = get_spherical_jn(ell)(knorm * self.xavg[ibin])
@@ -318,9 +185,7 @@ class BinMesh2CorrelationPoles(object):
         else:
             if remove_zero:
                 value = value.at[(0,) * value.ndim].set(0.)
-            if self.squared_index_bins is not None:  # same spacing along all axes: through the table
-                return _sum_per_bin(self.mattrs, 'real', self.squared_index_bins, value, len(self.xavg)) / self.nmodes
-            return _bincount(self.ibin, value, weights=None, length=len(self.xavg)) / self.nmodes
+            return sum(bin.sum(value) for bin in self.bins) / len(self.bins) / self.nmodes
 
 
 def _get_los_vector(los: str | np.ndarray, ndim=3):
@@ -1027,10 +892,17 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
     flags : tuple, default=('fftlog',)
         ``'fftlog'``: FFTlog transforms, ``window`` must be sampled on a log-spaced :math:`s` grid
         (see :func:`interpolate_window_function`).
-        ``'rect'`` (deprecated): direct rectangle-rule Bessel sums on the window's own :math:`s` grid.
+        ``'tophat'`` (with ``'fftlog'``): each theory bin is the top hat over its edges, transformed to configuration space
+        analytically (:class:`BesselIntegral`, exact integral of :math:`k^2 j_\\ell(ks)` over the bin), instead of a linear
+        spline basis function sampled on the FFTlog :math:`k` grid and transformed by FFTlog. The spline basis needs several
+        FFTlog nodes per theory bin: with fewer, consecutive bins catch different numbers of nodes and the window rows alternate
+        (e.g. 2.5 nodes per bin of :math:`\\Delta k = 0.001` at :math:`k = 0.35` with 16384 points, 0.6 with 4096); the top hat is
+        exact at any node density, and is the basis of the exact window (``flags=('infinite',)`` of
+        :func:`compute_mesh2_spectrum_window`). ``ninsub`` is then ignored.
+        ``'cubic'`` (with ``'fftlog'``): average the FFTlog output onto the output bins through a cubic spline instead of a linear one,
+        which smooths a peak a few bins wide less when there are only 1 - 2 FFTlog nodes per output bin.
     ninsub : int, default=1
-        Theory-side sub-binning, ``'fftlog'`` path only (the deprecated ``'rect'`` path integrates the
-        theory over the input bin edges analytically, via ``BesselIntegral(..., edges=True)``).
+        Theory-side sub-binning (ignored with ``'tophat'``).
         With ``ninsub = 1`` the theory bin is represented by one spline basis function centred on
         the bin; with ``ninsub > 1`` the spline nodes are refined to ``ninsub`` Gauss-Legendre
         points per bin and combined with :math:`k^2` weights, i.e. the basis is averaged over the
@@ -1040,11 +912,10 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         Prefer a theory binning finer than the output one, e.g. :math:`\\Delta k_{\\rm th} = 0.001` against :math:`\\Delta k_{\\rm obs} = 0.005` -- and use
         ``ninsub`` when that is not possible.
     noutsub : int, default=1
-        Output-side sub-binning, both paths: average the prediction over each output bin using
+        Output-side sub-binning: average the prediction over each output bin using
         ``noutsub`` Gauss-Legendre points weighted by :math:`k^2`, instead of evaluating at the
-        bin's representative :math:`k`. The ``'fftlog'`` path already applies a :math:`k^2`-weighted
-        bin average through ``matrix_rebin``, so this mainly refines it; the deprecated ``'rect'`` path
-        evaluates at bin centres.
+        bin's representative :math:`k`. A :math:`k^2`-weighted bin average is already applied
+        through ``matrix_rebin``, so this mainly refines it.
     batch_size : int, optional
         Size of the batch for each step to execute in parallel.
     wide_angle : bool, default=False
@@ -1081,9 +952,6 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         if k2: w = w * k**2
         return k, w
     ells = bin.ells
-    if 'rect' in flags:
-        warnings.warn("flags=('rect',) is deprecated: use the default flags=('fftlog',), with the window interpolated "
-                      "on a log-spaced s grid (interpolate_window_function)", DeprecationWarning, stacklevel=2)
 
     if isinstance(edgesin, ObservableTree):
         ellsin = edgesin.ells
@@ -1119,100 +987,72 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
             swindow = next(iter(window)).coords('s')
             Qs = sum(coeff * get_w(q, n) * swindow**n for q, n, coeff in get_window_coeffs(ell, (ellin, wain), wide_angle=wide_angle))
 
-            #integ = BesselIntegral(window.get(0).edges('s'), kout, ell=ell, method='rect', mode='forward', edges=True, volume=False)
-            if 'rect' in flags:
-                tmpw = next(iter(window))
-                if 'volume' in tmpw.values():
-                    snmodes = tmpw.values('volume')
-                else:
-                    snmodes = jnp.ones_like(tmpw.value())
-                savg = jnp.where(snmodes == 0, 0., tmpw.coords('s'))
-                Qs = jnp.where(snmodes == 0, 0., Qs)
+            from .fftlog import SpectrumToCorrelation, CorrelationToSpectrum
+            from .cov2 import matrix_spline_interp, matrix_rebin
+            to_spectrum = CorrelationToSpectrum(s=next(iter(window)).coords('s'), ell=ell, check_level=1, lowring=False)
+            to_correlation = SpectrumToCorrelation(k=to_spectrum.k, ell=ellin, lowring=False)
 
-                def f(edgein):
-                    tophat_Qs = BesselIntegral(edgein, savg, ell=ellin, edges=True, method='rect', mode='backward').w[..., 0] * Qs
-                    def f2(kk):
-                        integ = BesselIntegral(savg, kk, ell=ell, method='rect', mode='forward', edges=False, volume=False)
-                        return integ(snmodes * tophat_Qs)
-                    #    return (-1)**(ell // 2) * jnp.sum(snmodes * spherical_jn[ell](kout * savg) * tophat_Qs)
-                    if noutsub > 1:
-                        # k^2-weighted average over each output bin, instead of the bin's centre
-                        _ks, _ws = _sub_nodes(bin.edges, noutsub)
-                        batch_size = int(min(max(1e7 / savg.size, 1), _ks.size))
-                        _sub = jax.lax.map(f2, jnp.asarray(_ks.ravel()), batch_size=batch_size)
-                        _w = jnp.asarray(_ws)
-                        spectrum = jnp.sum(_w * _sub.reshape(_ks.shape), axis=-1) / jnp.sum(_w, axis=-1)
-                    else:
-                        batch_size = int(min(max(1e7 / savg.size, 1), kout.size))
-                        spectrum = jax.lax.map(f2, kout, batch_size=batch_size)
-                    #spectrum = jnp.zeros_like(spectrum, shape=(len(ells), spectrum.size)).at[ill].set(spectrum)
-                    return spectrum#.ravel()
-
-                tmp = jax.lax.map(f, xs=edgesin, batch_size=batch_size).T
+            # Smooth replacements for the sharp input/output binning:
+            # theory: instead of a raw 0/1 mask sampled at to_spectrum.k
+            # (crude/aliased when to_spectrum.k is coarse relative to an
+            # input bin -- a bin can even catch zero fftlog nodes), use
+            # the same spline-basis-function construction matrix_rebin
+            # uses internally (interpolate a unit spike at each input
+            # bin's center, extended to to_spectrum.k by a linear spline
+            # -- Min[:, idx] is that bin's basis function).
+            # out: instead of jnp.interp at kout's bin centers, properly
+            # bin-average (weighted by k^2) onto kout's actual edges via
+            # matrix_rebin, as done throughout cov2.py/cov3.py.
+            #
+            # interp_order=1, not 3. A cubic spline basis rings.
+            if ninsub > 1:
+                # Refine the spline nodes to ninsub Gauss-Legendre points per input bin: the
+                # basis is then the bin average rather than a single function centred on the
+                # bin. This was introduced to suppress the cubic basis's negative side lobes
+                # for a sharply peaked theory; with the linear basis there are no side lobes
+                # to suppress, so it now only supplies the bin average itself.
+                # k2=False: no k^2 measure on the theory side -- the sub-nodes refine a basis
+                # that has to stay a partition of unity (see _sub_nodes), unlike the output
+                # side where the k^2 mode density is physical.
+                _kin, _ = _sub_nodes(edgesin, ninsub, k2=False)
+                _M = matrix_spline_interp(jnp.asarray(_kin.ravel()), to_spectrum.k, interp_order=interp_order)
+                # Sum the refined basis functions of each bin, rather than averaging them: the
+                # spline basis on the refined node set is a partition of unity over every node
+                # (sum_nodes M = 1) . Summing keeps sum_j Min[:, j] = 1,
+                # and a theory constant across the bin is then represented exactly.
+                Min = jnp.sum(_M.reshape(_M.shape[0], *_kin.shape), axis=-1)
+                kin_centers = jnp.mean(edgesin, axis=-1)
             else:
-                # fftlog
-                from .fftlog import SpectrumToCorrelation, CorrelationToSpectrum
-                from .cov2 import matrix_spline_interp, matrix_rebin
-                to_spectrum = CorrelationToSpectrum(s=next(iter(window)).coords('s'), ell=ell, check_level=1, lowring=False)
-                to_correlation = SpectrumToCorrelation(k=to_spectrum.k, ell=ellin, lowring=False)
+                kin_centers = jnp.mean(edgesin, axis=-1)
+                Min = matrix_spline_interp(kin_centers, to_spectrum.k, interp_order=interp_order)
+            # matrix_spline_interp extrapolates via the spline's own
+            # boundary polynomial pieces outside [kin_centers.min(),
+            # kin_centers.max()] -- to_spectrum.k typically spans a much
+            # wider (log-spaced) range than the input bins, and cubic
+            # extrapolation over that gap explodes.
+            in_range = (to_spectrum.k >= edgesin.min()) & (to_spectrum.k <= edgesin.max())
+            Min = Min * in_range[:, None]
+            if noutsub > 1:
+                # explicit k^2-weighted Gauss-Legendre average over each output bin
+                _kout, _wout = _sub_nodes(bin.edges, noutsub)
+                _I = matrix_spline_interp(to_spectrum.k, jnp.asarray(_kout.ravel()), interp_order=3 if 'cubic' in flags else interp_order)
+                _w = jnp.asarray(_wout / _wout.sum(axis=-1, keepdims=True))
+                Mout = jnp.einsum('bs,bsk->bk', _w, _I.reshape(*_kout.shape, _I.shape[-1]))
+            else:
+                Mout = matrix_rebin(bin.edges, to_spectrum.k, wt=to_spectrum.k**2, interp_order=3 if 'cubic' in flags else interp_order)
 
-                # Smooth replacements for the sharp input/output binning:
-                # theory: instead of a raw 0/1 mask sampled at to_spectrum.k
-                # (crude/aliased when to_spectrum.k is coarse relative to an
-                # input bin -- a bin can even catch zero fftlog nodes), use
-                # the same spline-basis-function construction matrix_rebin
-                # uses internally (interpolate a unit spike at each input
-                # bin's center, extended to to_spectrum.k by a linear spline
-                # -- Min[:, idx] is that bin's basis function).
-                # out: instead of jnp.interp at kout's bin centers, properly
-                # bin-average (weighted by k^2) onto kout's actual edges via
-                # matrix_rebin, as done throughout cov2.py/cov3.py.
-                #
-                # interp_order=1, not 3. A cubic spline basis rings.
-                if ninsub > 1:
-                    # Refine the spline nodes to ninsub Gauss-Legendre points per input bin: the
-                    # basis is then the bin average rather than a single function centred on the
-                    # bin. This was introduced to suppress the cubic basis's negative side lobes
-                    # for a sharply peaked theory; with the linear basis there are no side lobes
-                    # to suppress, so it now only supplies the bin average itself.
-                    # k2=False: no k^2 measure on the theory side -- the sub-nodes refine a basis
-                    # that has to stay a partition of unity (see _sub_nodes), unlike the output
-                    # side where the k^2 mode density is physical.
-                    _kin, _ = _sub_nodes(edgesin, ninsub, k2=False)
-                    _M = matrix_spline_interp(jnp.asarray(_kin.ravel()), to_spectrum.k, interp_order=interp_order)
-                    # Sum the refined basis functions of each bin, rather than averaging them: the
-                    # spline basis on the refined node set is a partition of unity over every node
-                    # (sum_nodes M = 1) . Summing keeps sum_j Min[:, j] = 1,
-                    # and a theory constant across the bin is then represented exactly.
-                    Min = jnp.sum(_M.reshape(_M.shape[0], *_kin.shape), axis=-1)
-                    kin_centers = jnp.mean(edgesin, axis=-1)
+            def convolve(idx):
+                if 'tophat' in flags:
+                    # the theory bin's top hat in configuration space, analytically, on the window's s grid
+                    correlation = BesselIntegral(edgesin[idx][None, :], swindow, ell=ellin, edges=True, method='exact', mode='backward').w[..., 0]
                 else:
-                    kin_centers = jnp.mean(edgesin, axis=-1)
-                    Min = matrix_spline_interp(kin_centers, to_spectrum.k, interp_order=interp_order)
-                # matrix_spline_interp extrapolates via the spline's own
-                # boundary polynomial pieces outside [kin_centers.min(),
-                # kin_centers.max()] -- to_spectrum.k typically spans a much
-                # wider (log-spaced) range than the input bins, and cubic
-                # extrapolation over that gap explodes.
-                in_range = (to_spectrum.k >= edgesin.min()) & (to_spectrum.k <= edgesin.max())
-                Min = Min * in_range[:, None]
-                if noutsub > 1:
-                    # explicit k^2-weighted Gauss-Legendre average over each output bin
-                    _kout, _wout = _sub_nodes(bin.edges, noutsub)
-                    _I = matrix_spline_interp(to_spectrum.k, jnp.asarray(_kout.ravel()), interp_order=interp_order)
-                    _w = jnp.asarray(_wout / _wout.sum(axis=-1, keepdims=True))
-                    Mout = jnp.einsum('bs,bsk->bk', _w, _I.reshape(*_kout.shape, _I.shape[-1]))
-                else:
-                    Mout = matrix_rebin(bin.edges, to_spectrum.k, wt=to_spectrum.k**2, interp_order=interp_order)
-
-                def convolve(idx):
                     theory = Min[:, idx]
                     correlation = to_correlation(theory)[1]
-                    #correlation = (ell == ellin) * correlation
-                    correlation = correlation * Qs
-                    return Mout @ to_spectrum(correlation)[1]
+                #correlation = (ell == ellin) * correlation
+                correlation = correlation * Qs
+                return Mout @ to_spectrum(correlation)[1]
 
-                tmp = jax.lax.map(convolve, jnp.arange(edgesin.shape[0]), batch_size=batch_size).T
+            tmp = jax.lax.map(convolve, jnp.arange(edgesin.shape[0]), batch_size=batch_size).T
 
             # Odd-multipole phase. The estimator (compute_mesh2_spectrum) stores the imaginary part of
             # sum delta(x1) delta(x2) L_ell(k.x1) e^{-ik.(x2 - x1)}, i.e. of (-i)^ell 4 pi int s^2 j_ell xi_ell,
@@ -1244,16 +1084,8 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
 
 
 
-@functools.lru_cache(maxsize=None)
-def get_real_Ylm_poly(ell, m):
-    r"""Real :math:`Y_{\ell m}` as a polynomial of the unit vector, ``{(a, b, c): coefficient}`` for :math:`\hat{x}^a \hat{y}^b \hat{z}^c`."""
-    import sympy as sp
-    expr = get_Ylm(ell, m, reduced=False, real=True).expr
-    gens = sp.symbols('xhat yhat zhat', real=True, positive=True)  # the symbols (and assumptions) of get_Ylm
-    return {tuple(int(i) for i in key): float(value) for key, value in sp.Poly(expr, *gens).as_dict().items()}
-
-
-def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, theory_ells, theory_edges, rnorm, los_vector=None, infinite=False, pbar=False):
+def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, theory_ells, theory_edges, rnorm, los_vector=None, infinite=False, pbar=False,
+                                       theory_values=None, memory_margin=1., max_groups_per_pass=None):
     r"""
     Window matrix of :func:`compute_mesh2_spectrum_window`, of shape (output multipoles x output bins, theory columns x input bins).
 
@@ -1274,17 +1106,38 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
     ----------
     theory_los : str
         'global', 'firstpoint' or 'local'.
+    mattrs : MeshAttrs
+        Mesh attributes.
     selections : list
         ``[W1, W2]``, the real mesh values of the two selections (possibly the same array), the line-of-sight one first;
         ``None`` for a periodic box with a global line of sight.
     theory_ells : list
         Theory multipoles: integers, or ``(ell, wide-angle order)`` for 'firstpoint'.
     theory_edges : array
-        Input bin edges, shape (nbins, 2).
+        Input bin edges [k0, k1), shape (nbins, 2): the columns of the window matrix; with ``theory_values``, the bins of the theory.
+    bin : BinMesh2SpectrumPoles
+        Output binning.
     rnorm : array
         Normalization of each output multipole.
     los_vector : array, optional
         Line of sight, for 'global'.
+    infinite : bool, default=False
+        Each input bin is the exact top hat of the theory in configuration space (Bessel integral over the bin), instead of the
+        shell of mesh modes in the bin.
+    pbar : bool, default=False
+        Whether to show a progress bar over the passes.
+    theory_values : list, optional
+        Return the window applied to this theory, i.e. the mean power spectrum (:func:`compute_mesh2_spectrum_mean`), instead of the
+        window matrix. One entry per theory column: an array of one value per bin of ``theory_edges`` (the theory constant in each bin).
+        Each theory column is then a single "input bin", whose basis is the sum of the bases of the bins of ``theory_edges`` weighted
+        by the values (the window matrix contracted with the theory, in one pass): with the mesh theory, each mode carries the value of
+        its bin, times the :math:`\\hat{k}` harmonic; with ``infinite``, the sum of the top hats of the bins.
+    memory_margin : float, default=1.
+        Fraction of the free device memory the memory plan may use: below 1 when the caller keeps other arrays on the device, or when
+        its allocations fragment the memory pool.
+    max_groups_per_pass : int, optional
+        Maximum number of output groups processed in one pass (and sharing its bases). The plan only counts the engine's own meshes,
+        so it overestimates what fits when the device holds other arrays: cap it then (e.g. 1).
     """
     import logging
     from math import factorial
@@ -1300,6 +1153,14 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
     cellsize, kfun = np.asarray(mattrs.cellsize), np.asarray(mattrs.kfun)
     same_spacing = _is_same_spacing(mattrs, 'real') and _is_same_spacing(mattrs, 'complex')
     four_pi, cell_volume = 4. * np.pi, float(np.prod(cellsize))
+
+    # --- Normalizations: the only factors of N, V or dV in the engine (the output normalization rnorm is the caller's) ---
+    # - The correlation of the selections, IFFT[conj(FFT(W1 w1)) FFT(W2 w2)](s) = sum_x W1 w1(x) W2 w2(x + s), is a sum over cells:
+    #   N for a periodic box (no selection, i.e. W1 = W2 = 1), where it is not computed.
+    periodic_correlation = ncells
+    # - The basis of an input bin is, for the mesh theory, the inverse FFT of its shell, (1 / N) sum_k; with 'infinite', the top hat
+    #   T_p(s), an integral over the bin: sum_k ~ V int d^3k / (2 pi)^3 makes the discrete counterpart of T_p(s) dV T_p(s).
+    tophat_scale = cell_volume
 
     # --- Execution helpers ---
 
@@ -1325,6 +1186,7 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
     # --- Polynomials of the unit vector: {(a, b, c): coefficient} for x^a y^b z^c ---
 
     def poly_mul(*polys):
+        # multiply polynomials
         result = {(0, 0, 0): 1.}
         for poly in polys:
             product = {}
@@ -1336,6 +1198,7 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
         return result
 
     def poly_add(*polys):
+        # add polynomials
         result = {}
         for poly in polys:
             for powers, value in poly.items():
@@ -1343,6 +1206,7 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
         return result
 
     def poly_scale(poly, factor):
+        # scale polynomials
         return {powers: factor * value for powers, value in poly.items()}
 
     def poly_const(value):
@@ -1351,7 +1215,9 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
     def poly_legendre(ell, n):
         # L_ell(unit . n): expand each power (n . unit)^j with the multinomial theorem
         result = {}
+        # L_ell(mu) = sum_j cj mu^j (power-series coefficients of the Legendre polynomial)
         for j, cj in enumerate(np.polynomial.legendre.leg2poly(np.eye(ell + 1)[ell])):
+            # (n . unit)^j = sum_{a + b + c = j} j! / (a! b! c!) (n_x x)^a (n_y y)^b (n_z z)^c
             for a in range(j + 1):
                 for b in range(j + 1 - a):
                     c = j - a - b
@@ -1365,15 +1231,21 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
 
     # Each kernel takes its polynomials as coefficients over a fixed list of monomials, one list per variable:
     # 'x' the position (selection weightings), 's' the separation (accumulators), 'k' the wavevector (shells, outputs)
-    lmax_out = max(output_ells)
-    lmax_theory = max(ell if np.ndim(ell) == 0 else ell[0] for ell in theory_ells)
-    degrees = {'global': (0, lmax_theory, max(lmax_out, lmax_theory)),
-               'firstpoint': (lmax_out + lmax_theory, lmax_theory, max(lmax_out, lmax_theory)),
-               'local': (lmax_out + 2, 4, max(lmax_out, 4))}[theory_los]
+    ellmax_out = max(output_ells)
+    ellmax_theory = max(ell if np.ndim(ell) == 0 else ell[0] for ell in theory_ells)  # 'firstpoint' columns are (ell, wide-angle order)
+    # maximum degree per variable ('x', 's', 'k'):
+    # - global: unweighted selections; s-hat carries L_ell'(s-hat . n) ('infinite'); k-hat the output L_ell and the theory L_ell'
+    # - firstpoint: x-hat carries the output Y_lm times the theory Y_ell'm1; s-hat Y_ell'm1 ('infinite'); k-hat either harmonic
+    # - local: x-hat carries the output Y_lm times a leg harmonic (ell1 <= 2); s-hat and k-hat the product harmonics Y_pmp (p <= 4)
+    degrees = {'global': (0, ellmax_theory, max(ellmax_out, ellmax_theory)),
+               'firstpoint': (ellmax_out + ellmax_theory, ellmax_theory, max(ellmax_out, ellmax_theory)),
+               'local': (ellmax_out + 2, 4, max(ellmax_out, 4))}[theory_los]
+    # all x^a y^b z^c with a + b + c <= degree (a harmonic of degree ell has terms of degree ell, ell - 2, ...)
     monomials = {variable: [(a, b, c) for a in range(degree + 1) for b in range(degree + 1 - a) for c in range(degree + 1 - a - b)]
                  for variable, degree in zip('xsk', degrees)}
 
     def poly_coefficients(poly, variable):
+        # dense coefficient vector over monomials[variable], 0 for absent monomials; poly may be a dict or its poly_key
         return jnp.asarray([dict(poly).get(powers, 0.) for powers in monomials[variable]], dtype=rdtype)
 
     def poly_evaluate(coefficients, variable, vec):
@@ -1381,26 +1253,31 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
         norm = jnp.sqrt(sum(xx**2 for xx in vec))
         unit = [jnp.where(norm == 0., 0., xx / jnp.where(norm == 0., 1., norm)) for xx in vec]
         maxdegree = max(map(sum, monomials[variable]))
+        # powers[axis][a] = unit[axis]^a, a = 0..maxdegree (sparse arrays: broadcast only in the final sum)
         powers = []
         for xx in unit:
             powers.append([jnp.ones_like(xx)])
             for _ in range(maxdegree):
                 powers[-1].append(powers[-1][-1] * xx)
+        # sum_i coefficients[i] x^a y^b z^c
         return sum(coefficients[i] * powers[0][a] * powers[1][b] * powers[2][c] for i, (a, b, c) in enumerate(monomials[variable]))
 
     # --- Radial tables: with the same spacing along all axes, |s| and |k| depend only on the integer i^2 + j^2 + k^2 ---
     # (the output binning goes through such a table too, inside ``bin``)
 
     if same_spacing:
+        # number of possible i^2 + j^2 + k^2: indices run over -n/2 .. n/2 along each axis
         nsquared = int(sum((np.asarray(mattrs.meshsize) // 2)**2)) + 1
         s_table = np.sqrt(np.arange(nsquared, dtype='f8')).astype(rdtype) * cellsize[0]  # |s| of each i^2 + j^2 + k^2
         k_table = np.sqrt(np.arange(nsquared, dtype='f8')).astype(rdtype) * kfun[0]  # |k| of each i^2 + j^2 + k^2
 
         def squared_index(variable, shape):
             # i^2 + j^2 + k^2 on the separation ('s') or wavevector ('k') mesh
-            return constrain(jnp.broadcast_to(_get_squared_index(mattrs, 'real' if variable == 's' else 'complex'), shape))
+            vec = mattrs.kcoords(kind='index', sparse=True) if variable == 'k' else mattrs.xcoords(kind='sepindex', sparse=True)
+            index = sum(jnp.rint(xx).astype('i4')**2 for xx in vec)  # rint: the signed indices are computed in floating point
+            return constrain(jnp.broadcast_to(index, shape))  # broadcast in the jitted kernel, laid out like the meshes
 
-        # table[index] on each block
+        # table[index] on each block (the table is replicated, the index sharded)
         table_lookup = per_shard(lambda index, table: table[index], (P(*shard_axes), P()), P(*shard_axes))
 
         def tables_dot_meshes(index, tables, *meshes):
@@ -1408,23 +1285,20 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
             f = lambda index, tables, *meshes: sum(table[index] * mesh for table, mesh in zip(tables, meshes))
             return per_shard(f, (P(*shard_axes), P()) + (P(*shard_axes),) * len(meshes), P(*shard_axes))(index, tables, *meshes)
 
-
     # --- Outputs: groups of output multipoles read from one FFT ---
     # each entry: index of the output multipole, its k-hat polynomial, parity (imaginary part for odd ell),
     # and whether to drop k = 0
 
     if theory_los == 'global':
-        n = np.asarray(los_vector, dtype='f8')
+        n = np.asarray(los_vector, dtype='f8')  # line-of-sight unit vector
 
-        def output_poly(ell):
-            # (2 ell + 1) L_ell(mu), symmetrized as the estimator does for odd ell: [L(mu) + L(-mu)] / 2
-            legendre = poly_add(poly_legendre(ell, n), poly_legendre(ell, -n)) if ell % 2 else poly_legendre(ell, n)
-            return poly_scale(legendre, (2 * ell + 1) / (1 + ell % 2))
-
-        output_groups = [[dict(ill=ill, kpoly=output_poly(ell), odd=ell % 2, remove_zero=True) for ill, ell in enumerate(output_ells)]]
+        # global line of sight: the selections carry no output weighting, so all output multipoles read the same field (one group);
+        # (2 ell + 1) L_ell(mu), as the estimator bins it (odd ell: the imaginary part)
+        output_groups = [[dict(ill=ill, kpoly=poly_scale(poly_legendre(ell, n), 2 * ell + 1), odd=ell % 2, remove_zero=True) for ill, ell in enumerate(output_ells)]]
     else:
-        # local line of sight: one group per output harmonic Y_lm, 4 pi Y_lm(k-hat) Y_lm(x-hat) summing to (2 ell + 1) L_ell
-        output_groups = [[dict(ill=ill, kpoly=poly_scale(get_real_Ylm_poly(ell, m), four_pi), odd=ell % 2, remove_zero=ell == 0)]
+        # local line of sight: one group per output harmonic Y_lm, 4 pi Y_lm(k-hat) Y_lm(x-hat) summing to (2 ell + 1) L_ell;
+        # Y_lm(x-hat) weights the first selection, so each harmonic has its own accumulators
+        output_groups = [[dict(ill=ill, kpoly=poly_scale(get_Ylm(ell, m, real=True, as_poly=True), four_pi), odd=ell % 2, remove_zero=ell == 0)]
                          for ill, ell in enumerate(output_ells) for m in range(-ell, ell + 1)]
 
     # --- Local theory line of sight: the theory P(k, mu1, mu2) = sum_{ell1, ell2} coeff L_ell1(mu1) L_ell2(mu2) ---
@@ -1437,52 +1311,65 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
         for theory_ell in theory_ells:
             leg_pairs.append({})
             for (ell1, ell2), coefficients in cholesky_coefficients.items():
-                coeff = sum(c for ell, c in coefficients if ell == theory_ell)
+                coeff = sum(c for ell, c in coefficients if ell == theory_ell)  # weight of this leg pair in the theory column
                 for p in (0, 2, 4):
+                    # keep p only where L_ell1 L_ell2 has a component (triangle rule and parity, through the m = 0 Gaunt coefficient)
                     if coeff and real_gaunt((p, 0), (ell1, 0), (ell2, 0)):
                         leg_pairs[-1].setdefault(p, []).append((ell1, ell2, coeff))
 
     # --- Bases, per theory column ---
     # order: top-hat order p ('infinite'); s_power: power of s in the accumulator (wide angle);
-    # mesh theory only: the shell's k-hat polynomial (harmonic (p, mp) for the local line of sight), scale, and edges
-    # among 'open' [k0, k1), 'closed' [k0, k1], 'nonzero' (closed, without k = 0), 'zero' (k = 0 only)
+    # mesh theory only: the shell's k-hat polynomial (harmonic (p, mp) for the local line of sight), and modes
+    # among 'all', 'nonzero' (without k = 0), 'zero' (k = 0 only). Shells are half-open, [k0, k1): each mode is in one input bin
 
     bases = []
     for icol, theory_ell in enumerate(theory_ells):
         if theory_los == 'global':
-            bases.append([dict(order=theory_ell, s_power=0, kpoly=poly_legendre(theory_ell, n), kscale=ncells, edges='open')])
+            # one basis: L_ell'(k-hat . n) on the shell (with 'infinite', L_ell'(s-hat . n) is in the accumulator instead)
+            bases.append([dict(order=theory_ell, s_power=0, kpoly=poly_legendre(theory_ell, n), modes='all')])
         elif theory_los == 'firstpoint':
             theory_ell, wide_angle = theory_ell
-            if infinite:
+            if infinite:  # one top hat of order ell'; the harmonics Y_ell'm1(s-hat) all go into a single accumulator
                 bases.append([dict(order=theory_ell, s_power=wide_angle)])
             else:  # one per harmonic of the theory multipole
-                bases.append([dict(order=theory_ell, s_power=wide_angle, kpoly=get_real_Ylm_poly(theory_ell, m), kscale=1., edges='closed')
+                bases.append([dict(order=theory_ell, s_power=wide_angle, kpoly=get_Ylm(theory_ell, m, real=True, as_poly=True), modes='all')
                               for m in range(-theory_ell, theory_ell + 1)])
-        elif infinite:  # one per p
+        elif infinite:  # one top hat per p (its harmonics Y_pmp(s-hat) summed in the accumulator)
             bases.append([dict(order=p, s_power=0) for p in sorted(leg_pairs[icol])])
         else:
             # one per harmonic Y_pmp; plus the k = 0 mode, where k-hat is undefined: the harmonics reduce to constants,
             # whose product is not the Gaunt sum
-            bases.append([dict(order=p, s_power=0, harmonic=(p, mp), kpoly=get_real_Ylm_poly(p, mp), kscale=1., edges='nonzero')
+            bases.append([dict(order=p, s_power=0, harmonic=(p, mp), kpoly=get_Ylm(p, mp, real=True, as_poly=True), modes='nonzero')
                           for p in sorted(leg_pairs[icol]) for mp in range(-p, p + 1)]
-                         + [dict(order=0, s_power=0, kpoly=poly_const(1.), kscale=1., edges='zero')])
+                         + [dict(order=0, s_power=0, kpoly=poly_const(1.), modes='zero')])
 
     # --- Q stage: the accumulators of one output group, theory column and subset of bases ---
 
     def get_q_terms(group, icol, basis_indices):
-        # Q_b(s) = sum over terms of P_b(s-hat) IFFT[conj(FFT(W1 w1)) FFT(W2 w2)](s), as
-        # {weighting w1: {weighting w2: {position of b in basis_indices: P_b}}}. A weighting is
-        # (x-hat polynomial key, power of 1/|x|); None for the bare second selection (its FFT is cached)
+        # The accumulator of basis b is a sum of terms, one per pair of selection weightings (w1, w2):
+        #   Q_b(s) = sum_{w1, w2} S_b^{w1 w2}(s-hat) |s|^s_power IFFT[conj(FFT(W1 w1)) FFT(W2 w2)](s)
+        # - W1, W2: the two selections; w1, w2: their weightings, each a polynomial of x-hat (harmonics of the output multipole,
+        #   and of the theory line of sight for 'firstpoint' and 'local') times |x|^(-power) (wide angle).
+        # - S_b^{w1 w2}(s-hat): the angular factor of the term in separation, a polynomial of s-hat ('spoly' below), which
+        #   multiplies the correlation of the two weighted selections:
+        #     mesh theory: a constant (the angular dependence on k-hat sits in the basis): 1 (global), 4 pi / (2 ell' + 1)
+        #       (firstpoint), the normalized Gaunt coefficient of the basis harmonic Y_pmp (local);
+        #     'infinite': the harmonic of s-hat the radial top hat T_p(s) cannot carry: L_ell'(s-hat . n) (global),
+        #       4 pi / (2 ell' + 1) Y_ell'm1(s-hat) (firstpoint), the normalized Gaunt sum over Y_pmp(s-hat) (local).
+        #   No factor of N, V or dV: those are in the normalizations above.
+        # Returned as {w1: {w2: {position of b in basis_indices: S_b^{w1 w2}}}}, each weighting as (x-hat polynomial key, power of 1/|x|);
+        # w2 = None for the bare second selection, whose FFT is cached.
         terms = {}
 
         def add_term(weight1, weight2, position, spoly):
+            # terms with the same pair of weightings share one correlation: their s-hat polynomials add up
             spolys = terms.setdefault(weight1, {}).setdefault(weight2, {})
             spolys[position] = poly_add(spolys.get(position, {}), spoly)
 
-        unit_weight = (poly_key(poly_const(1.)), 0)
+        unit_weight = (poly_key(poly_const(1.)), 0)  # the selection itself, no weighting
         if theory_los == 'global':
-            # one term: the cross-correlation of the selections, times V L_ell'(s-hat . n) with 'infinite'
-            spoly = poly_scale(poly_legendre(theory_ells[icol], n), float(np.prod(np.asarray(mattrs.boxsize)))) if infinite else poly_const(1.)
+            # one term: the cross-correlation of the selections, times L_ell'(s-hat . n) with 'infinite'
+            spoly = poly_legendre(theory_ells[icol], n) if infinite else poly_const(1.)
             add_term(unit_weight, unit_weight, 0, spoly)
             return terms
 
@@ -1492,9 +1379,10 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
             theory_ell, wide_angle = theory_ells[icol]
             norm = four_pi / (2 * theory_ell + 1)
             for m1 in range(-theory_ell, theory_ell + 1):
-                weight1 = (poly_key(poly_mul(output_ylm, get_real_Ylm_poly(theory_ell, m1))), wide_angle)
+                # first selection weighted by Y_lm(x1-hat) Y_ell'm1(x1-hat) / |x1|^wide_angle; the second one bare
+                weight1 = (poly_key(poly_mul(output_ylm, get_Ylm(theory_ell, m1, real=True, as_poly=True))), wide_angle)
                 if infinite:  # one accumulator, with Y_ell'm1(s-hat) folded in
-                    add_term(weight1, None, 0, poly_scale(get_real_Ylm_poly(theory_ell, m1), norm * cell_volume))
+                    add_term(weight1, None, 0, poly_scale(get_Ylm(theory_ell, m1, real=True, as_poly=True), norm))
                 elif m1 + theory_ell in basis_indices:  # one accumulator per harmonic, Y_ell'm1(k-hat) in its basis
                     add_term(weight1, None, basis_indices.index(m1 + theory_ell), poly_const(norm))
             return terms
@@ -1502,26 +1390,28 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
         # local: L_ell1(k-hat . x1-hat) L_ell2(k-hat . x2-hat) with both expanded in harmonics, each with its selection
         for position, basis_index in enumerate(basis_indices):
             basis = bases[icol][basis_index]
-            if infinite or basis['edges'] != 'zero':
-                pairs = leg_pairs[icol][basis['order']]
+            if infinite or basis['modes'] != 'zero':
+                pairs = leg_pairs[icol][basis['order']]  # the leg pairs whose product has a component of order p
             else:  # the k = 0 mode takes every pair of the theory column
                 pairs = sorted({pair for p in leg_pairs[icol] for pair in leg_pairs[icol][p]})
             for ell1, ell2, coeff in pairs:
-                norm = coeff * four_pi**2 / ((2 * ell1 + 1) * (2 * ell2 + 1)) * (cell_volume if infinite else 1.)
+                # addition theorem on each leg: L_ell(k-hat . x-hat) = 4 pi / (2 ell + 1) sum_m Y_ellm(k-hat) Y_ellm(x-hat)
+                norm = coeff * four_pi**2 / ((2 * ell1 + 1) * (2 * ell2 + 1))
                 for m1, m2 in itertools.product(range(-ell1, ell1 + 1), range(-ell2, ell2 + 1)):
                     if infinite:
                         # Y_ell1m1(k-hat) Y_ell2m2(k-hat) = sum_mp gaunt Y_pmp(k-hat), carried by Y_pmp(s-hat) in the accumulator
                         p = basis['order']
-                        spoly = poly_add(*[poly_scale(get_real_Ylm_poly(p, mp), norm * real_gaunt((p, mp), (ell1, m1), (ell2, m2))) for mp in range(-p, p + 1)])
-                    elif basis['edges'] == 'zero':
+                        spoly = poly_add(*[poly_scale(get_Ylm(p, mp, real=True, as_poly=True), norm * real_gaunt((p, mp), (ell1, m1), (ell2, m2))) for mp in range(-p, p + 1)])
+                    elif basis['modes'] == 'zero':
                         # at k = 0: the product of the two harmonics' constant terms
-                        spoly = poly_const(norm * get_real_Ylm_poly(ell1, m1).get((0, 0, 0), 0.) * get_real_Ylm_poly(ell2, m2).get((0, 0, 0), 0.))
+                        spoly = poly_const(norm * get_Ylm(ell1, m1, real=True, as_poly=True).get((0, 0, 0), 0.) * get_Ylm(ell2, m2, real=True, as_poly=True).get((0, 0, 0), 0.))
                     else:
                         # the Gaunt coefficient of this basis harmonic Y_pmp(k-hat)
                         spoly = poly_const(norm * real_gaunt(basis['harmonic'], (ell1, m1), (ell2, m2)))
-                    if any(spoly.values()):
-                        weight1 = (poly_key(poly_mul(output_ylm, get_real_Ylm_poly(ell1, m1))), 0)
-                        weight2 = (poly_key(get_real_Ylm_poly(ell2, m2)), 0)
+                    if any(spoly.values()):  # skip vanishing Gaunt coefficients
+                        # first selection weighted by Y_lm(x1-hat) Y_ell1m1(x1-hat), second by Y_ell2m2(x2-hat)
+                        weight1 = (poly_key(poly_mul(output_ylm, get_Ylm(ell1, m1, real=True, as_poly=True))), 0)
+                        weight2 = (poly_key(get_Ylm(ell2, m2, real=True, as_poly=True)), 0)
                         add_term(weight1, weight2, position, spoly)
         return terms
 
@@ -1536,37 +1426,39 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
 
     @partial(jax.jit, static_argnames=('s_powers',), donate_argnums=(0,))
     def accumulate(accumulators, fft1, fft2, scoefficients, s_powers=()):
-        # Q_b += P_b(s-hat) s^power IFFT[conj(fft1) fft2] (global: the estimator's convention, fft1 conj(fft2) / N)
-        if theory_los == 'global':
-            correlation = mattrs.c2r(fft1 * fft2.conj()) / ncells
-        else:
-            correlation = mattrs.c2r(fft1.conj() * fft2)
-        svec = mattrs.xcoords(kind='separation', sparse=True)
+        # Q_b += S_b(s-hat) |s|^s_power IFFT[conj(fft1) fft2], for one term (w1, w2) (see get_q_terms); the estimator's conj(delta1) delta2:
+        # the mirrored correlation, IFFT[fft1 conj(fft2)], would flip the sign of odd multipoles in a cross-correlation
+        correlation = mattrs.c2r(fft1.conj() * fft2)
+        svec = mattrs.xcoords(kind='separation', sparse=True)  # separation coordinates, wrapped around 0
         snorm = jnp.sqrt(sum(xx**2 for xx in svec))
+        # the input accumulators are donated: updated in place
         return tuple(accumulator + poly_evaluate(scoefficients[i], 's', svec) * snorm**s_power * correlation
                      for i, (accumulator, s_power) in enumerate(zip(accumulators, s_powers)))
 
     @partial(jax.jit, static_argnames=('s_powers',))
     def periodic_accumulators(scoefficients, s_powers=()):
-        # periodic box: no selection, the accumulators are the s-hat polynomials themselves
+        # periodic box: no selection, the accumulators are the s-hat polynomials times the correlation of unit selections
         svec = mattrs.xcoords(kind='separation', sparse=True)
         snorm = jnp.sqrt(sum(xx**2 for xx in svec))
-        return tuple(constrain(jnp.broadcast_to(poly_evaluate(scoefficients[i], 's', svec) * snorm**s_power, real_shape).astype(rdtype))
+        return tuple(constrain(jnp.broadcast_to(periodic_correlation * poly_evaluate(scoefficients[i], 's', svec) * snorm**s_power, real_shape).astype(rdtype))
                      for i, s_power in enumerate(s_powers))
 
     def selection_fft(iselection, weight):
+        # FFT of selection iselection (0: first, 1: second) with the weighting (x-hat polynomial key, power of 1/|x|)
         if weight is None: return selection2_fft  # cached
         xpoly_key, xpower = weight
         return sync(fft_weighted_selection(selections[iselection], poly_coefficients(xpoly_key, 'x'), xpower=xpower))
 
     def get_accumulators(group, icol, basis_indices):
+        # the accumulators Q_b(s), one real mesh per basis in basis_indices
         s_powers = tuple(bases[icol][basis_index]['s_power'] for basis_index in basis_indices)
         terms = get_q_terms(group, icol, basis_indices)
         if periodic:  # a single term, with no selection
-            spolys = next(iter(next(iter(terms.values())).values()))
+            spolys = next(iter(next(iter(terms.values())).values()))  # {position: s-hat polynomial} of that term
             scoefficients = jnp.stack([poly_coefficients(spolys.get(position, {}), 's') for position in range(len(basis_indices))])
             return periodic_accumulators(scoefficients, s_powers=s_powers)
         accumulators = tuple(zero_mesh() for _ in basis_indices)
+        # loop over first-selection weightings outside: one FFT of each, reused by all its second-selection weightings
         for weight1, terms1 in terms.items():
             fft1 = selection_fft(0, weight1)
             for weight2, spolys in terms1.items():
@@ -1575,43 +1467,57 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
                 updated = sync(accumulate(tuple(accumulators[position] for position in fed), fft1, selection_fft(1, weight2),
                                           jnp.stack([poly_coefficients(spolys[position], 's') for position in fed]),
                                           s_powers=tuple(s_powers[position] for position in fed)))
+                # put the updated accumulators back in place, the others unchanged
                 accumulators = tuple(updated[fed.index(position)] if position in fed else accumulator for position, accumulator in enumerate(accumulators))
         return accumulators
 
     # --- Per input bin: one jitted call each (inside a scan, XLA hoists the loop-invariant gathers and materializes them) ---
 
     def tophat(order, edge, s):
-        # top hat of the input bin in configuration space, the exact Bessel integral over the bin
-        return BesselIntegral(edge, s, ell=order, edges=True, method='exact', mode='backward').w[..., 0]
+        # top hat of the input bin in configuration space, the exact Bessel integral over the bin, times tophat_scale; for a theory
+        # constant in bins, edge = (bin edges (n, 2), values (n,)): the sum of the top hats of its bins weighted by its values (one bin at a time)
+        if isinstance(edge, tuple):
+            # scan over (edges, value) of each theory bin: one bin's Bessel temporaries at a time
+            def add(total, bin_value):
+                return total + bin_value[1] * BesselIntegral(bin_value[0], s, ell=order, edges=True, method='exact', mode='backward').w[..., 0], None
+            return tophat_scale * jax.lax.scan(add, jnp.zeros_like(s), edge)[0]
+        return tophat_scale * BesselIntegral(edge, s, ell=order, edges=True, method='exact', mode='backward').w[..., 0]
 
     @partial(jax.jit, static_argnames=('orders',))
     def apply_tophats(accumulators, edge, orders=()):
         # 'infinite': sum_b T_p(s) Q_b(s)
         if same_spacing:
+            # top hats evaluated on the |s| table only, shape (len(orders), nsquared), then gathered per cell
             tables = jnp.stack([tophat(order, edge, s_table).astype(rdtype) for order in orders])
             return tables_dot_meshes(squared_index('s', real_shape), tables, *accumulators)
         # not the same spacing along all axes: slab by slab, as the exact top hat is not fused and takes ~50 meshes of temporaries at once
         snorm = jnp.broadcast_to(jnp.sqrt(sum(xx**2 for xx in mattrs.xcoords(kind='separation', sparse=True))), real_shape)
+        # lax.map over the first axis: args = (|s| slab, accumulator slabs...)
         return jax.lax.map(lambda args: sum(tophat(order, edge, args[0]) * accumulator for order, accumulator in zip(orders, args[1:])),
                            (snorm,) + tuple(accumulators))
 
-    def in_shell(knorm, edge, edges):
-        # whether |k| is in the input bin, with the given edge convention
-        inside = (knorm >= edge[0]) & ((knorm < edge[1]) if edges == 'open' else (knorm <= edge[1]))
-        if edges == 'nonzero': inside &= knorm > 0.
-        if edges == 'zero': inside &= knorm == 0.
-        return inside
+    def select_modes(knorm, modes):
+        # the modes a basis covers: k = 0 only ('zero'), all but k = 0 ('nonzero'), else all
+        if modes == 'zero': return knorm == 0.
+        if modes == 'nonzero': return knorm > 0.
+        return jnp.ones_like(knorm, dtype=bool)
 
-    @partial(jax.jit, static_argnames=('edges',))
-    def shell_mesh(kcoefficients, kscale, edge, edges='closed'):
-        # mesh theory: the Fourier modes in the input bin, times a k-hat polynomial
-        if same_spacing:
-            inside = table_lookup(squared_index('k', complex_shape), in_shell(k_table, edge, edges).astype(rdtype))
+    @partial(jax.jit, static_argnames=('modes',))
+    def basis_mesh(kcoefficients, kedges, values, modes='all'):
+        # mesh theory: the Fourier modes of a basis, each carrying the value of the bin [k0, k1) of kedges (nbins, 2) containing |k|
+        # (0 outside all bins), i.e. sum_bins value x shell, times a k-hat polynomial: an input bin is one bin of value 1, the theory
+        # (theory_values) its bins and values. kedges, values are arguments, so that one compilation serves every input bin
+        def radial(knorm):
+            index = jnp.clip(jnp.searchsorted(kedges[:, 0], knorm, side='right') - 1, 0, len(kedges) - 1)  # last bin starting at or below |k|
+            inside = (knorm >= kedges[index, 0]) & (knorm < kedges[index, 1]) & select_modes(knorm, modes)
+            return jnp.where(inside, values[index], 0.).astype(rdtype)
+        if same_spacing:  # on the table of i^2 + j^2 + k^2, gathered per mode
+            radial_values = table_lookup(squared_index('k', complex_shape), radial(k_table))
         else:
-            inside = in_shell(jnp.sqrt(sum(kk**2 for kk in mattrs.kcoords(sparse=True))), edge, edges).astype(rdtype)
-        return (inside * poly_evaluate(kcoefficients, 'k', mattrs.kcoords(sparse=True)) * kscale).astype(mattrs.cdtype)
+            radial_values = radial(jnp.sqrt(sum(kk**2 for kk in mattrs.kcoords(sparse=True))))
+        return (radial_values * poly_evaluate(kcoefficients, 'k', mattrs.kcoords(sparse=True))).astype(mattrs.cdtype)
 
-    inverse_fft = jax.jit(mattrs.c2r)
+
     apply_bases = jax.jit(lambda basis_meshes, accumulators: sum(basis * accumulator for basis, accumulator in zip(basis_meshes, accumulators)))  # sum_b B_b(s) Q_b(s)
 
     @partial(jax.jit, static_argnames=('odds', 'remove_zeros', 'transform'))
@@ -1621,6 +1527,7 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
         fourier = mattrs.r2c(field) if transform else field
         results = []
         for kc, scale, odd, remove_zero in zip(kcoefficients, scales, odds, remove_zeros):
+            # scale: the output normalization rnorm of this multipole; odd multipoles are imaginary
             value = poly_evaluate(kc, 'k', mattrs.kcoords(sparse=True)) * fourier
             results.append(scale * bin(value.imag if odd else value.real, remove_zero=remove_zero))
         return jnp.stack(results)
@@ -1632,18 +1539,23 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
 
     complex_cost = 1 if mattrs.is_hermitian else 2  # a complex mesh on jaxdecomp's full layout is two real ones
     fixed_cost = (complex_cost if theory_los == 'firstpoint' else 0)  # the cached FFT of the second selection
+    # peak of one stage: the Q stage (two selection FFTs + correlation) or the per-bin stage (top hats; or a basis IFFT and the output FFT)
     fixed_cost += max(3 * complex_cost + 1, 1 + 2 * complex_cost if infinite else 2 + 3 * complex_cost)
+    # start from the most that could share a pass, then shrink to what fits
     groups_per_pass = 1 if infinite else len(output_groups)
+    if max_groups_per_pass is not None: groups_per_pass = min(groups_per_pass, max_groups_per_pass)
     bases_per_pass = max(len(column_bases) for column_bases in bases)
     device = jax.local_devices()[0]
-    stats = device.memory_stats() if device.platform != 'cpu' else None
+    stats = device.memory_stats() if device.platform != 'cpu' else None  # no plan on CPU: everything in one pass
     if stats and stats.get('bytes_limit', 0):
-        mesh_bytes = ncells * jnp.dtype(rdtype).itemsize / max(mattrs.sharding_mesh.devices.size, 1)
-        free_meshes = (stats['bytes_limit'] - stats['bytes_in_use']) / mesh_bytes - 1.
+        mesh_bytes = ncells * jnp.dtype(rdtype).itemsize / max(mattrs.sharding_mesh.devices.size, 1)  # one real mesh, per device
+        free_meshes = memory_margin * (stats['bytes_limit'] - stats['bytes_in_use']) / mesh_bytes - 1.  # minus one mesh of margin
 
         def fits(groups_per_pass, bases_per_pass):
+            # accumulators (groups x bases) + bases of one input bin (mesh theory) + fixed cost
             return groups_per_pass * bases_per_pass + (0 if infinite else bases_per_pass) + fixed_cost <= free_meshes
 
+        # shrink groups first (fewer groups per pass only repeats the bases), then bases (more passes, more Q stages)
         while groups_per_pass > 1 and not fits(groups_per_pass, bases_per_pass): groups_per_pass -= 1
         while bases_per_pass > 1 and not fits(groups_per_pass, bases_per_pass): bases_per_pass -= 1
         if jax.process_count() > 1:  # all processes must take the same plan, or the collectives deadlock
@@ -1656,14 +1568,46 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
 
     # --- Run: theory column by theory column, pass by pass, input bin by input bin ---
 
+    # 'firstpoint': the second selection is never weighted, its FFT is computed once
     selection2_fft = sync(fft_weighted_selection(selections[1], poly_coefficients(poly_const(1.), 'x'))) if theory_los == 'firstpoint' else None
-    input_edges = [jnp.asarray(edge, dtype=rdtype) for edge in np.asarray(theory_edges)]
-    wmat = np.zeros((len(theory_ells), len(input_edges), len(output_ells) * nbins_out), dtype=np.complex128)
-    direct = periodic and not infinite  # periodic box with the mesh theory: the shell is the Fourier field itself, no FFT
+    if theory_values is not None:
+        # the theory itself: one "input bin" per theory column, whose basis carries the column's values in the bins of theory_edges
+        input_edges = [None]  # a single pseudo input bin; the result is one column per theory column
+        theory_bins = np.asarray(theory_edges)
+        ptheory = [np.asarray(values) for values in theory_values]
+        if theory_bins.ndim != 2 or theory_bins.shape[1] != 2 or any(values.shape != theory_bins.shape[:1] for values in ptheory):
+            raise ValueError('theory_values: one value per bin of theory_edges, of shape (nbins, 2)')
+        order = np.argsort(theory_bins[:, 0], kind='stable')  # sorted by left edge, for the bin search in basis_mesh
+        theory_bins = jnp.asarray(theory_bins[order], dtype=rdtype)
+        ptheory = [jnp.asarray(values[order], dtype=rdtype) for values in ptheory]
+    else:
+        input_edges = [jnp.asarray(edge, dtype=rdtype) for edge in np.asarray(theory_edges)]  # (k0, k1) of each input bin
+    ninputs = len(input_edges)
+
+    unit_value = jnp.ones(1, dtype=rdtype)  # the value of an input bin
+
+    # periodic box with the mesh theory: FFT[Q B] = FFT[periodic_correlation IFFT(shell)] = periodic_correlation shell, binned with no FFT
+    direct = periodic and not infinite
+    # direct, with input bins on the output bins: each input bin feeds only its own output bin (the window is diagonal),
+    # so all input bins go in one basis mesh, each with value 1, and output bin j fills the row of its input bin
+    diagonal = None
+    if direct and theory_values is None:
+        edgesin, edgesout = np.asarray(theory_edges), np.asarray(bin.edges)
+        mask_in = np.all(edgesin >= edgesout[0], axis=-1) & np.all(edgesin <= edgesout[-1], axis=-1)
+        mask_out = np.all(edgesout >= edgesin[0], axis=-1) & np.all(edgesout <= edgesin[-1], axis=-1)
+        if mask_out.sum() == mask_in.sum() and np.allclose(edgesin[mask_in], edgesout[mask_out]):
+            diagonal = (np.flatnonzero(mask_in), np.flatnonzero(mask_out))  # matching input and output bin indices
+            input_edges = [None]  # one pass over all input bins
+            diagonal_bins = jnp.asarray(edgesout[mask_out], dtype=rdtype)  # the output edges: modes fall where the output binning puts them
+            diagonal_values = jnp.ones(len(diagonal_bins), dtype=rdtype)
+
+    # (theory columns, input bins, output multipoles x output bins), on the host; complex to hold odd multipoles as imaginary parts
+    wmat = np.zeros((len(theory_ells), ninputs, len(output_ells) * nbins_out), dtype=np.complex128)
 
     def split(n, size):  # 0, ..., n - 1 in ceil(n / size) chunks
         return [list(chunk) for chunk in np.array_split(np.arange(n), -(-n // size))]
 
+    # a pass: one theory column, a chunk of its bases, a chunk of output groups (their accumulators fit in memory together)
     passes = [(icol, basis_indices, group_indices) for icol in range(len(theory_ells))
               for basis_indices in split(len(bases[icol]), bases_per_pass) for group_indices in split(len(output_groups), groups_per_pass)]
     if pbar:
@@ -1672,7 +1616,9 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
 
     for icol, basis_indices, group_indices in passes:
         pass_bases = [bases[icol][basis_index] for basis_index in basis_indices]
+        # Q stage, once per pass: the accumulators do not depend on the input bin
         accumulators = {} if direct else {igroup: get_accumulators(output_groups[igroup], icol, basis_indices) for igroup in group_indices}
+        # arguments of bin_outputs per group, prepared once per pass
         output_args = {}
         for igroup in group_indices:
             group = output_groups[igroup]
@@ -1682,27 +1628,37 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
             output_args[igroup] = (kcoefficients, scales, options)
 
         for iedge, edge in enumerate(input_edges):
-            if direct:
-                basis = pass_bases[0]
-                fourier = sync(shell_mesh(poly_coefficients(basis['kpoly'], 'k'), basis['kscale'], edge, edges=basis['edges']))
+            # the bins the bases carry, and their values: the theory of column icol, all input bins (diagonal), or the input bin, with value 1
+            if theory_values is not None: kedges, values = theory_bins, ptheory[icol]
+            elif diagonal is not None: kedges, values = diagonal_bins, diagonal_values
+            else: kedges, values = edge[None], unit_value
+            if direct:  # one basis (global line of sight), the shell itself
+                fourier = sync(basis_mesh(poly_coefficients(pass_bases[0]['kpoly'], 'k'), kedges, values, modes=pass_bases[0]['modes']))
             elif not infinite:  # the bases of this input bin, shared by the output groups of the pass
-                basis_meshes = [sync(inverse_fft(shell_mesh(poly_coefficients(basis['kpoly'], 'k'), basis['kscale'], edge, edges=basis['edges'])))
+                basis_meshes = [sync(mattrs.c2r(basis_mesh(poly_coefficients(basis['kpoly'], 'k'), kedges, values, modes=basis['modes'])))
                                 for basis in pass_bases]
             for igroup in group_indices:
                 kcoefficients, scales, options = output_args[igroup]
                 if direct:
-                    result = bin_outputs(fourier, kcoefficients, scales, bin, transform=False, **options)
-                elif infinite:
-                    field = sync(apply_tophats(accumulators[igroup], edge, orders=tuple(basis['order'] for basis in pass_bases)))
+                    result = bin_outputs(fourier, kcoefficients, periodic_correlation * scales, bin, transform=False, **options)
+                elif infinite:  # sum_b T_p(s) Q_b(s), then its FFT binned
+                    # mean: the theory's bins weighted by its values; window: the input bin
+                    tophat_edge = (kedges, values) if theory_values is not None else edge
+                    field = sync(apply_tophats(accumulators[igroup], tophat_edge, orders=tuple(basis['order'] for basis in pass_bases)))
                     result = bin_outputs(field, kcoefficients, scales, bin, **options)
-                else:
+                else:  # sum_b B_b(s) Q_b(s), then its FFT binned
                     field = sync(apply_bases(basis_meshes, accumulators[igroup]))
                     result = bin_outputs(field, kcoefficients, scales, bin, **options)
-                result = np.asarray(sync(result))
+                result = np.asarray(sync(result))  # (multipoles in the group, output bins), to the host
                 # bases and passes add up: odd multipoles are kept as imaginary parts (selected by the caller)
                 for entry, value in zip(output_groups[igroup], result):
-                    columns = slice(entry['ill'] * nbins_out, (entry['ill'] + 1) * nbins_out)
-                    wmat[icol, iedge, columns] += 1j * value if entry['odd'] else value
+                    value = 1j * value if entry['odd'] else value
+                    if diagonal is not None:  # output bin j to the row of its input bin
+                        rows_in, bins_out = diagonal
+                        wmat[icol, rows_in, entry['ill'] * nbins_out + bins_out] += value[bins_out]
+                    else:
+                        wmat[icol, iedge, entry['ill'] * nbins_out:(entry['ill'] + 1) * nbins_out] += value
+    # (output multipoles x output bins, theory columns x input bins)
     return wmat.reshape(-1, wmat.shape[-1]).T
 
 
@@ -1716,22 +1672,23 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
     meshes : RealMeshField, ComplexMeshField, MeshAttrs
         Input mesh(es).
         A :class:`MeshAttrs` instance can be directly provided, in case the selection function is trivial (constant).
-    edgesin : np.ndarray
-        Input bin edges.
+    edgesin : np.ndarray, ObservableTree
+        Input bin edges, of shape (nbins + 1,) or (nbins, 2); or a theory :class:`ObservableTree`, whose edges and multipoles are used.
     ellsin : tuple, list
         Input multipole orders. For a local line of sight (``los`` 'firstpoint', 'local' or 'endpoint'), the theory
         line of sight defaults to the first point, with optional wide-angle orders ``(ell, n)``;
         pass ``(ellsin, 'local')`` for the local (end point) theory line of sight.
     bin : BinMesh2SpectrumPoles
         Output binning.
-    los : str, array, default=None
+    los : str, array, default='z'
         If ``los`` is 'firstpoint' or 'local' (resp. 'endpoint'), use local (varying) first point (resp. end point) line-of-sight.
         Else, may be 'x', 'y' or 'z', for one of the Cartesian axes.
         Else, a 3-vector.
     pbar : bool, optional
         Whether to show a progress bar.
-    norm : float, optional
-        Normalization factor.
+    norm : float, array, optional
+        Normalization of the spectrum (one value, or one per output multipole); default: that of the mesh,
+        ``meshsize.prod() / cellsize.prod()``.
     flags : tuple, optional
         - "infinite": each input bin is the exact top hat of the theory, transformed analytically to configuration
           space ("infinite" resolution); the output binning stays exact over the mesh modes.
@@ -1753,12 +1710,12 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
     mattrs = meshes[0] if periodic else meshes[0].attrs
     rdtype = mattrs.rdtype
 
-    _norm = mattrs.meshsize.prod(dtype=rdtype) / mattrs.cellsize.prod()
-    if norm is None: norm = _norm
+    mesh_norm = mattrs.meshsize.prod(dtype=rdtype) / mattrs.cellsize.prod()
+    if norm is None: norm = mesh_norm
     norm = jnp.array(norm)
     if norm.ndim <= 1:
         norm = norm * jnp.ones(len(bin.ells), dtype=rdtype)
-    rnorm = _norm / norm / mattrs.meshsize.prod(dtype=rdtype)
+    rnorm = mesh_norm / norm / mattrs.meshsize.prod(dtype=rdtype)
 
     los, vlos, swap = _format_los(los, ndim=mattrs.ndim)
     ells = bin.ells
@@ -1793,36 +1750,7 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
         selections = selections * (2 // len(selections))  # the same array twice for an auto-correlation
     del meshes
 
-    # Periodic box, theory on the output bins: the window is diagonal
-    common = False
-    if periodic and theory_los == 'global' and not infinite:
-        mask_in = np.all(edgesin >= bin.edges[0], axis=-1) & np.all(edgesin <= bin.edges[-1], axis=-1)
-        mask_edges = np.all(bin.edges >= edgesin[0], axis=-1) & np.all(bin.edges <= edgesin[-1], axis=-1)
-        common = mask_edges.sum() == mask_in.sum() and np.allclose(edgesin[mask_in], bin.edges[mask_edges])
-    if common:
-        kvec = mattrs.kcoords(sparse=True)
-        knorm = jnp.sqrt(sum(kk**2 for kk in kvec))
-        mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.where(knorm == 0., 1., knorm)
-        wmat = []
-        for ellin in ellsin:
-            Aell = mattrs.create(kind='complex', fill=get_legendre(ellin)(mu) * mattrs.meshsize.prod(dtype=rdtype))
-            spectrum = []
-            for ill, ell in enumerate(ells):
-                leg = get_legendre(ell)(mu)
-                odd = ell % 2
-                if odd: leg += get_legendre(ell)(-mu)
-                spectrum.append((2 * ell + 1) / (1 + odd) * bin(Aell * leg, remove_zero=True) * rnorm[ill])
-            spectrum = np.asarray(jnp.concatenate(spectrum))
-            # the i-th selected input bin is the i-th selected output bin, in each output multipole
-            rows = np.tile(np.flatnonzero(mask_in), len(bin.ells))
-            cols = np.flatnonzero(np.tile(mask_edges, len(bin.ells)))
-            wmat_ellin = np.zeros((edgesin.shape[0], spectrum.size), dtype=spectrum.dtype)
-            wmat_ellin[rows, cols] = spectrum[cols]
-            wmat.append(wmat_ellin)
-        wmat = np.concatenate(wmat, axis=0).T
-    else:
-        wmat = _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, ellsin, edgesin, rnorm, los_vector=vlos, infinite=infinite, pbar=pbar)
-
+    wmat = _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, ellsin, edgesin, rnorm, los_vector=vlos, infinite=infinite, pbar=pbar)
     wmat = np.array(wmat)
     observable, start = [], 0
     for ill, ell in enumerate(ells):
@@ -1833,10 +1761,8 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
     wmat = wmat.real
     observable = Mesh2SpectrumPoles(observable)
 
-    theory = []
-    kin, edgesin = jnp.mean(edgesin, axis=-1), edgesin
-    for ill, ell in enumerate(ellsin):
-        theory.append(Mesh2SpectrumPole(k=kin, k_edges=edgesin, num_raw=jnp.zeros_like(kin)))
+    kin = jnp.mean(edgesin, axis=-1)
+    theory = [Mesh2SpectrumPole(k=kin, k_edges=edgesin, num_raw=jnp.zeros_like(kin)) for _ in ellsin]
     kw = dict(ells=list(ellsin))
     if isinstance(ellsin[0], tuple):  # ell, wide-angle order
         kw = dict(ells=[ell[0] for ell in ellsin], wa_orders=[ell[1] for ell in ellsin])
@@ -1844,197 +1770,114 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
     return WindowMatrix(observable=observable, theory=theory, value=wmat)
 
 
-def compute_mesh2_spectrum_mean(*meshes: RealMeshField | ComplexMeshField | MeshAttrs, theory: Callable | dict[Callable],
-                                bin: BinMesh2SpectrumPoles=None, los: str | np.ndarray='z') -> Mesh2SpectrumPoles:
+def compute_mesh2_spectrum_mean(*meshes: RealMeshField | ComplexMeshField | MeshAttrs, theory: tuple | ObservableTree,
+                                bin: BinMesh2SpectrumPoles=None, los: str | np.ndarray='z', flags: tuple=tuple()) -> Mesh2SpectrumPoles:
     r"""
-    Compute the mean power spectrum from mesh and theory.
+    Compute the mean power spectrum from mesh and theory, with the window engine of :func:`compute_mesh2_spectrum_window` (mesh
+    theory) contracted with the theory: each theory multipole is one "input bin" whose basis carries the theory itself.
+    Memory stays bounded at any mesh size; the computation runs eagerly, kernel by kernel, so it can be neither jitted nor
+    differentiated.
 
     Parameters
     ----------
-    meshes : RealMeshField, ComplexMeshField, ComplexMeshField, MeshAttrs
+    meshes : RealMeshField, ComplexMeshField, MeshAttrs
         Input mesh(es).
         A :class:`MeshAttrs` instance can be directly provided, in case the selection function is trivial (constant).
-    theory : Callable, dict[Callable], ObservableTree, Mesh2SpectrumPoles
-        Mean theory power spectrum. Either a callable (if ``los`` is an axis),
-        or a dictionary of callables, with keys the multipole orders :math:`\ell`.
-        Also possible to add wide-angle order :math:`n`, such that the key is the tuple :math:`(\ell, n)`.
-        One can also directly provided a :class:`ObservableTree` or :class:`Mesh2SpectrumPoles` instance.
+    theory : tuple, ObservableTree, Mesh2SpectrumPoles
+        Mean theory power spectrum, in bins: each multipole is constant in each bin [k0, k1), zero outside the bins (the convention
+        of the window matrix: the mean is the window contracted with the theory); for a smooth theory, use fine bins.
+
+        - ``(edges, poles)``: ``edges`` the bin edges, of shape (nbins, 2) or (nbins + 1,); ``poles`` a dictionary of arrays of
+          values in the bins, keyed by :math:`\ell` (or :math:`(\ell, n)` with wide-angle order :math:`n`, for the first-point
+          theory line of sight), or a list of them, for :math:`\ell = 0, 2, 4`;
+        - an :class:`ObservableTree` or :class:`Mesh2SpectrumPoles`.
+
+        For a local line of sight, append the theory line of sight, ``(theory, 'firstpoint')`` (default) or
+        ``(theory, 'local')``.
     bin : BinMesh2SpectrumPoles
         Output binning.
-    los : str, array, default=None
+    los : str, array, default='z'
         If ``los`` is 'firstpoint' or 'local' (resp. 'endpoint'), use local (varying) first point (resp. end point) line-of-sight.
         Else, may be 'x', 'y' or 'z', for one of the Cartesian axes.
         Else, a 3-vector.
+    flags : tuple, optional
+        - "infinite": each bin of the theory is transformed analytically to configuration space
+          ("infinite" resolution), as :func:`compute_mesh2_spectrum_window` with this flag.
+        - else (default): the theory is evaluated on the mesh modes.
 
     Returns
     -------
     spectrum : Mesh2SpectrumPoles
     """
+    unknown = set(flags) - {'infinite'}
+    if unknown:
+        raise ValueError(f'unknown flags {unknown}; the only one is "infinite"')
+    infinite = 'infinite' in flags
     meshes, fields = _format_meshes(*meshes)
     periodic = isinstance(meshes[0], MeshAttrs)
-    if periodic:
-        assert fields[1] == fields[0]
-        rdtype = float
-        mattrs = meshes[0]
-    else:
-        rdtype = meshes[0].real.dtype
-        mattrs = meshes[0].attrs
+    if periodic: assert fields[1] == fields[0]
+    mattrs = meshes[0] if periodic else meshes[0].attrs
+    rdtype = mattrs.rdtype
     norm = mattrs.meshsize.prod(dtype=rdtype) / mattrs.cellsize.prod()
-    rnorm = norm / mattrs.meshsize.prod(dtype=rdtype)
-
     los, vlos, swap = _format_los(los, ndim=mattrs.ndim)
     attrs = dict(los=vlos if vlos is not None else los)
     ells = bin.ells
 
-    def _2r(mesh):
-        if not isinstance(mesh, RealMeshField):
-            mesh = mesh.c2r()
-        return mesh
-
-    def _2c(mesh):
-        if not isinstance(mesh, ComplexMeshField):
-            mesh = mesh.r2c()
-        return mesh
-
-    poles = theory
-    kin = None
-    theory_los = 'firstpoint'
+    poles, theory_edges, theory_los = theory, None, 'firstpoint'
     if isinstance(poles, tuple) and isinstance(poles[-1], str):
         theory_los = poles[-1]
-        if len(poles) == 2: poles = poles[0]
-        else: poles = poles[:-1]
+        poles = poles[0] if len(poles) == 2 else poles[:-1]
     if isinstance(poles, tuple):
-        kin, poles = poles
+        theory_edges, poles = poles
     if isinstance(poles, ObservableTree):
-        edges = next(iter(poles)).edges('k')
-        kin = jnp.append(edges[..., 0], edges[-1, 1])
+        theory_edges = next(iter(poles)).edges('k')
         poles = {ell: poles.get(ell).value() for ell in poles.ells}
     if isinstance(poles, list):
         poles = {ell: pole for ell, pole in zip((0, 2, 4), poles)}
-    kvec = mattrs.kcoords(sparse=True)
-    knorm = jnp.sqrt(sum(kk**2 for kk in kvec))
-    is_poles = not callable(poles)
-    if is_poles:
-        is_callable = all(callable(pole) for pole in poles.values())
-        if not is_callable:
-            from .utils import Interpolator1D
-            interp = Interpolator1D(kin, knorm, edges=len(kin) == len(poles[0]) + 1)
-
-    def get_theory(ell=None, pole=None):
-        if pole is None:
-            pole = poles[ell]
-        if is_callable:
-            return pole(knorm)
-        else:
-            return interp(pole)
-
     if vlos is not None:
+        theory_los = 'global'
+    elif theory_los not in ['firstpoint', 'local']:
+        raise NotImplementedError(f'theory los {theory_los} not implemented')
 
-        if not periodic:
-
-            for imesh, mesh in enumerate(meshes[:1 if fields[1] == fields[0] else 2]):
-                meshes[imesh] = _2c(mesh)
-            if fields[1] == fields[0]:
-                meshes[1] = meshes[0]
-
-            Q = _2r(meshes[0] * meshes[1].conj())
+    # the theory columns of the engine: one per multipole, its values in the bins
+    if not isinstance(poles, dict) or theory_edges is None or any(callable(pole) for pole in poles.values()):
+        raise ValueError('the theory is given in bins: (edges, poles), or an ObservableTree / Mesh2SpectrumPoles')
+    theory_ells, columns = [], []
+    for ell, pole in poles.items():
+        if theory_los == 'firstpoint':
+            theory_ells.append(ell if isinstance(ell, tuple) else (ell, 0))
         else:
-            Q = None
+            if isinstance(ell, tuple):
+                if ell[1]: raise ValueError(f'wide-angle order {ell[1]} requires the first-point theory line of sight')
+                ell = ell[0]
+            theory_ells.append(ell)
+        columns.append(np.asarray(pole))
+    # bin edges (nbins, 2), or (nbins + 1,) for contiguous bins; nodes (as many as the values) are not supported
+    theory_edges = np.asarray(theory_edges)
+    if theory_edges.ndim == 1 and theory_edges.size == columns[0].size + 1:
+        theory_edges = np.column_stack([theory_edges[:-1], theory_edges[1:]])
+    if theory_edges.shape != (columns[0].size, 2):
+        raise ValueError(f'theory bin edges of shape {theory_edges.shape}, for {columns[0].size} values: expected (nbins, 2) or (nbins + 1,)')
 
-        mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.where(knorm == 0., 1., knorm)
-
-        pkvec = theory
-
-        if is_poles:
-            def pkvec(*args):
-                return sum(get_theory(ell) * get_legendre(ell)(mu) for ell in poles)
-
-        Aell = mattrs.create(kind='complex').apply(lambda value, kvec: pkvec(kvec) * rnorm, kind='wavenumber')
-        if Q is not None: Aell = _2c(Q * _2r(Aell))
-        else: Aell *= mattrs.meshsize.prod(dtype=rdtype)
-
-        num = []
-        for ell in ells:
-            leg = get_legendre(ell)(mu)
-            odd = ell % 2
-            if odd: leg += get_legendre(ell)(-mu)
-            num.append((2 * ell + 1) / (1 + odd) * bin(Aell * leg))
-
-        num = [num.real if ell % 2 == 0 else num.imag for ell, num in zip(ells, num)]
-        spectrum = []
-        for ill, ell in enumerate(ells):
-            spectrum.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, num_raw=num[ill], nmodes=bin.nmodes, norm=jnp.ones_like(bin.xavg) * norm,
-                                              volume=mattrs.kfun.prod() * bin.nmodes, ell=ell, attrs=attrs))
-        return Mesh2SpectrumPoles(spectrum)
-
+    # selections as real meshes, line-of-sight leg first; a periodic box has none (constant for a local line of sight)
+    if periodic:
+        selections = None if theory_los == 'global' else [mattrs.create(kind='real', fill=1.).value] * 2
     else:
-        poles = {ell if isinstance(ell, tuple) else (ell, 0): pole for ell, pole in poles.items()} # wide-angle = 0 as a default
-
-        ellsin = [mode[0] for mode in poles]
-
         if swap: meshes = meshes[::-1]
+        selections = [mesh.value if isinstance(mesh, RealMeshField) else mesh.c2r().value for mesh in meshes[:1 if fields[1] == fields[0] else 2]]
+        selections = selections * (2 // len(selections))  # the same array twice for an auto-correlation
+    del meshes
 
-        if periodic:
-            meshes = [mattrs.create(kind='real', fill=1.)]
-
-        rmesh1 = _2r(meshes[0])
-        rmesh2 = rmesh1 if fields[1] == fields[0] else _2r(meshes[1])
-        A0 = _2c(meshes[0] if fields[1] == fields[0] else meshes[1])
-        del meshes
-
-        # The real-space grid
-        xhat = mattrs.xcoords(sparse=True)
-        xnorm = jnp.sqrt(sum(xx**2 for xx in xhat))
-
-        shat = mattrs.xcoords(kind='separation', sparse=True)
-        snorm = jnp.sqrt(sum(xx**2 for xx in shat))
-
-        # The Fourier-space grid
-        khat = A0.coords(sparse=True)
-
-        Ylms = {ell: [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)] for ell in set(ells) | set(ellsin)}
-
-        num = []
-        for ell in ells:
-            Aell = 0.
-            for Ylm in Ylms[ell]:
-                Q = 0.
-                if theory_los == 'firstpoint':
-                    for ell1, wain in poles:
-                        kernel_ell1 = get_theory((ell1, wain)) * rnorm
-                        for Yl1m1 in Ylms[ell1]:
-                            xi = mattrs.create(kind='complex', fill=kernel_ell1 * Yl1m1(*khat)).c2r() * snorm**wain
-                            Q += (4. * np.pi) / (2 * ell1 + 1) * xi * _2r(_2c(rmesh1 * xnorm**(-wain) * Ylm(*xhat) * Yl1m1(*xhat)).conj() * A0)
-
-                elif theory_los == 'local':
-                    coeff2 = {(0, 0): [(0, 1), (4, -7. / 18.)],
-                              (0, 2): [(2, 1. / 2.), (4, -5. / 18.)],
-                              (2, 2): [(4, 35. / 18.)]}
-                    coeff2[2, 0] = coeff2[0, 2]
-                    for ell1, ell2 in itertools.product((0, 2), (0, 2)):
-                        if is_callable:
-                            kernel_ell2 = sum(coeff * get_theory((ell, 0)) for ell, coeff in coeff2[ell1, ell2])
-                        else:
-                            pole = sum(coeff * poles[ell, 0] for ell, coeff in coeff2[ell1, ell2])
-                            kernel_ell2 = get_theory(pole=pole)
-                        kernel_ell2 = kernel_ell2 * rnorm
-                        for Yl1m1, Yl2m2 in itertools.product(Ylms[ell1], Ylms[ell2]):
-                            xi = mattrs.create(kind='complex', fill=kernel_ell2 * Yl1m1(*khat) * Yl2m2(*[-kk for kk in khat])).c2r()
-                            Q += (4. * np.pi)**2 / ((2 * ell1 + 1) * (2 * ell2 + 1)) * xi * _2r(_2c(rmesh1 * Ylm(*xhat) * Yl1m1(*xhat)).conj() * _2c(rmesh2 * Yl2m2(*xhat)))
-
-                else:
-                    raise NotImplementedError(f'theory los {theory_los} not implemented')
-
-                Aell += _2c(Q) * Ylm(*khat)
-            # Project on to 1d k-basis (averaging over mu=[-1, 1])
-            num.append(4. * jnp.pi * bin(Aell))
-
-        # jax-mesh convention is F(k) = \sum_{r} e^{-ikr} F(r); let us correct it here
-        if swap: num = list(map(jnp.conj, num))
-        num = [num.real if ell % 2 == 0 else num.imag for ell, num in zip(ells, num)]
-        # Format the spectrum results into :class:`Mesh2SpectrumPoles` instance
-        spectrum = []
-        for ill, ell in enumerate(ells):
-            spectrum.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=num[ill], num_shotnoise=jnp.zeros_like(num[ill]), norm=jnp.ones_like(bin.xavg) * norm,
-                                              volume=mattrs.kfun.prod() * bin.nmodes, ell=ell, attrs=attrs))
-        return Mesh2SpectrumPoles(spectrum)
+    # normalization of the window with norm = the mesh norm: the window applied to the theory is the spectrum value
+    unit_rnorm = jnp.ones(len(ells), dtype=rdtype) / mattrs.meshsize.prod(dtype=rdtype)
+    wmat = _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, theory_ells, theory_edges, unit_rnorm,
+                                               los_vector=vlos, infinite=infinite, theory_values=columns, memory_margin=0.7, max_groups_per_pass=1)
+    value = np.asarray(wmat).sum(axis=-1)  # the contributions of the theory multipoles add up
+    spectrum, start = [], 0
+    for ell in ells:
+        stop = start + len(bin.xavg)
+        num = (value[start:stop].real if ell % 2 == 0 else value[start:stop].imag) * norm
+        spectrum.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=num, num_shotnoise=jnp.zeros_like(num),
+                                          norm=jnp.ones_like(bin.xavg) * norm, volume=mattrs.kfun.prod() * bin.nmodes, ell=ell, attrs=attrs))
+        start = stop
+    return Mesh2SpectrumPoles(spectrum)

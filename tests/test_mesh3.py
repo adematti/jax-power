@@ -163,7 +163,7 @@ def test_bin_timing():
         meshs = []
 
         def f2(axis, ibin):
-            return bin.mattrs.c2r(values[axis].value * (bin.ibin1d[axis] == ibin))
+            return bin.mattrs.c2r(values[axis].value * bin.shell(axis, ibin))
 
         for axis in range(3):
             meshs.append(jax.lax.map(partial(f2, axis), xs=jnp.arange(len(bin.nmodes1d[axis]))))

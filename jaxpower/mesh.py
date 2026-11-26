@@ -1580,7 +1580,9 @@ class MeshAttrs(object):
         Parameters
         ----------
         kind : str, default='position'.
-            Either 'index' (index on mesh) or 'position' (spatial coordinates).
+            Either 'index' (index on mesh), 'position' (spatial coordinates), 'separation' (separations, the coordinates of the
+            correlation function on the mesh) or 'sepindex' (separations in units of the cell size, i.e. the signed indices
+            0, 1, ..., -1; as floats).
 
         sparse : bool, default=None
             If ``None``, return a tuple of 1D-arrays.
@@ -1600,6 +1602,9 @@ class MeshAttrs(object):
             spacing = 1
             kind = 'position'
             dtype = jnp.int32
+        if kind == 'sepindex':
+            spacing = 1
+            kind = 'separation'
         toret = fftfreq(self.meshsize, kind=kind, sparse=sparse, hermitian=False, spacing=spacing, sharding_mesh=self.sharding_mesh, dtype=dtype)
         if offset is not None:
             toret = tuple(tmp + off for off, tmp in zip(offset, toret))
@@ -2794,8 +2799,19 @@ def paint(mesh: ParticleField, *args, **kwargs) -> RealMeshField | ComplexMeshFi
     return mesh.paint(*args, **kwargs)
 
 
+
+def _is_same_spacing(mattrs, kind='complex'):
+    """
+    Whether the spacing of the wavevectors ('complex': the box size) or separations ('real': the cell size) is the same along all axes,
+    so that their norm depends only on the integer i^2 + j^2 + k^2.
+    """
+    spacing = np.asarray(mattrs.kfun if kind == 'complex' else mattrs.cellsize)
+    return np.allclose(spacing, spacing[0], rtol=1e-12, atol=0.)
+
+
 @default_sharding_mesh
 def _find_unique_edges(xvec, x0, xmin=0., xmax=np.inf, sharding_mesh=None):
+    """Edges around each distinct norm of the vectors ``xvec`` (spacing ``x0``) between ``xmin`` and ``xmax``."""
     x2 = sum(xx**2 for xx in xvec).ravel()
 
     def get_x(x2):
@@ -2818,37 +2834,18 @@ def _find_unique_edges(xvec, x0, xmin=0., xmax=np.inf, sharding_mesh=None):
     return edges
 
 
-@default_sharding_mesh
-@partial(jax.jit, static_argnames=('meshsize', 'sharding_mesh'))
-def _get_hermitian_weights(coords, meshsize, sharding_mesh=None):
+def _get_hermitian_weights(mattrs):
     r"""
-    Weight of each mode of the Hermitian (rfft) layout in a sum over the full Fourier grid.
+    Weight of each mode of the Hermitian (rfft) layout in a sum over the full Fourier grid, as an integer array varying along the
+    last axis only (broadcastable against the complex mesh, whatever its sharding).
 
-    The rfft stores the last axis for :math:`0 \leq k_z \leq N/2` only. A plane
-    :math:`0 < k_z < N/2` stands for itself and its conjugate, so has weight 2. The plane
-    :math:`k_z = 0`, and for even :math:`N` the Nyquist plane :math:`k_z = N/2`, are their own
-    conjugates up to a permutation of :math:`(k_x, k_y)`, so every one of their modes is already
-    stored once and has weight 1. ``meshsize`` is needed because, from the coordinates alone, the last
-    stored plane of an even grid (Nyquist) cannot be told from the last positive plane of an odd one.
+    The rfft stores the last axis for :math:`0 \leq k_z \leq N/2` only. A plane :math:`0 < k_z < N/2` stands for itself and its
+    conjugate, so has weight 2. The plane :math:`k_z = 0`, and for even :math:`N` the Nyquist plane :math:`k_z = N/2`, are their own
+    conjugates up to a permutation of :math:`(k_x, k_y)`, so every one of their modes is already stored once and has weight 1.
     """
-    shape = np.broadcast_shapes(*[xx.shape for xx in coords])
-    nyquist_plane = int(np.asarray(meshsize)[-1]) % 2 == 0
-
-    def get_nonsingular(zvec):
-        nonsingular = jnp.ones(shape, dtype='i4')
-        # Positive frequencies along the symmetry axis (-1) count twice, except the self-conjugate Nyquist plane
-        doubled = zvec > 0.
-        if nyquist_plane:
-            doubled &= zvec < jnp.max(zvec)
-        nonsingular += doubled
-        return nonsingular.ravel()
-
-    if sharding_mesh.axis_names:
-        shape = jax.sharding.NamedSharding(sharding_mesh, spec=P(*sharding_mesh.axis_names)).shard_shape(shape)
-        get_nonsingular = shard_map(get_nonsingular, mesh=sharding_mesh,
-                                    in_specs=P(*[axis if coords[-1].shape[iaxis] else None for iaxis, axis in enumerate(sharding_mesh.axis_names)]),
-                                    out_specs=P(sharding_mesh.axis_names))
-    return get_nonsingular(coords[-1])
+    kz = jnp.rint(mattrs.kcoords(kind='separation', sparse=True)[-1] / mattrs.kfun[-1]).astype('i4')
+    n = int(mattrs.meshsize[-1])
+    return jnp.where((kz > 0) & ((kz < n // 2) if n % 2 == 0 else True), 2, 1)
 
 
 def _slab_bincount(ibin, weights, length, nslabs=1):
@@ -2876,60 +2873,20 @@ def _slab_bincount(ibin, weights, length, nslabs=1):
 
 
 @default_sharding_mesh
-@partial(jax.jit, static_argnames=('sharding_mesh', 'ravel'))  # if we want to save some memory, consider linear binning
-def _get_bin_attrs(coords, edges: jax.Array, weights: None | jax.Array=None, sharding_mesh=None, ravel=True):
-
-    def _get_attrs(coords, edges, weights):
-        r"""Return bin index, binned number of modes and coordinates."""
-        shape = coords.shape
-        coords = coords.ravel()
-
-        ibin = jnp.digitize(coords, edges, right=False)
-        x = _slab_bincount(ibin, coords if weights is None else coords * weights, length=len(edges) + 1, nslabs=shape[0])[1:-1]
-        del coords
-        nmodes = _slab_bincount(ibin, weights, length=len(edges) + 1, nslabs=shape[0])[1:-1]
-        if not ravel:
-            ibin = ibin.reshape(shape)
-        return ibin, nmodes, x
-
-    get_attrs = _get_attrs
-
-    if sharding_mesh.axis_names and sharding_mesh.devices.size > 1:  # sharding_mesh.devices.size > 1, otherwise, obscure error...
-
-        def get_attrs(coords, edges, weights):
-            r"""Return bin index, binned number of modes and coordinates."""
-            ibin, nmodes, x = _get_attrs(coords, edges, weights)
-            nmodes = jax.lax.psum(nmodes, sharding_mesh.axis_names)
-            x = jax.lax.psum(x, sharding_mesh.axis_names)
-            return ibin, nmodes, x
-
-        get_attrs = shard_map(get_attrs, mesh=sharding_mesh,
-                    in_specs=(P(*sharding_mesh.axis_names), P(None), P(sharding_mesh.axis_names)),
-                    out_specs=(P(sharding_mesh.axis_names) if ravel else P(*sharding_mesh.axis_names), P(None), P(None)))
-
-    return get_attrs(coords, edges, weights)
-
-
-@default_sharding_mesh
-def _get_bin_attrs_edges2d(coords, edges: jax.Array, weights: None | jax.Array=None, sharding_mesh=None, ravel=True):
-    edges_1d = jnp.unique(edges.ravel())
-    battrs = _get_bin_attrs(coords, edges_1d, weights=weights, sharding_mesh=sharding_mesh, ravel=ravel)
-    M = ((edges_1d[:-1] >= edges[:, [0]]) & (edges_1d[1:] <= edges[:, [1]])).astype(int)  # rebinning matrix
-    return battrs, edges_1d, M
-
-
-@default_sharding_mesh
 @partial(jax.jit, static_argnames=('length', 'sharding_mesh'))
 def _bincount(ibin, value, weights=None, length=None, sharding_mesh=None):
-
+    """
+    Sum of ``value`` (times the broadcastable ``weights``) over the modes of each of the ``length`` bins, ``ibin`` the bin index of each
+    mode (from 1; a list averages over several).
+    """
     if not isinstance(ibin, (tuple, list)):
         ibin = [ibin]
 
-    def _count(value, *ibin):
+    def _count(value, weights, *ibin):
         nslabs = value.shape[0] if value.ndim > 1 else 1
+        if weights is not None:  # broadcastable weights (e.g. _get_hermitian_weights), on this block
+            value = value * weights
         value = value.ravel()
-        if weights is not None:
-            value *= weights
 
         def count(ib):
             return _slab_bincount(ib, value, length=length + 2, nslabs=nslabs)
@@ -2946,16 +2903,176 @@ def _bincount(ibin, value, weights=None, length=None, sharding_mesh=None):
 
     if sharding_mesh.axis_names:
 
-        def count(value, *ibin):
-            value = _count(value, *ibin)
+        def count(value, weights, *ibin):
+            value = _count(value, weights, *ibin)
             return jax.lax.psum(value, sharding_mesh.axis_names)
 
-        in_specs = (P(*sharding_mesh.axis_names),)
+        # weights broadcast against the meshes: sharded along the axes where they are not broadcast
+        in_specs = (P(*sharding_mesh.axis_names), P(*[axis if weights.shape[iaxis] > 1 else None for iaxis, axis in enumerate(sharding_mesh.axis_names)]) if weights is not None else P())
         for ib in ibin:
             in_specs += (P(sharding_mesh.axis_names) if ib.ndim <= 1 else P(*sharding_mesh.axis_names),)
         count = shard_map(count, mesh=sharding_mesh, in_specs=in_specs, out_specs=P(None))
 
-    return count(value, *ibin)
+    return count(value, weights, *ibin)
+
+
+@partial(jax.jit, static_argnames=('length', 'kind'))
+def _bincount_same_spacing(ibin, value, weights=None, length=None, mattrs=None, kind='complex'):
+    """
+    Sum of ``value`` (times the broadcastable ``weights``) over the modes of each of the ``length`` bins, ``ibin`` the bin of each integer
+    i^2 + j^2 + k^2 of the wavevectors ('complex') or separations ('real') of the mesh (see :class:`BinMeshNorm`): sum per i^2 + j^2 + k^2
+    (each device its own block, floats in the widest float available), then per bin.
+    """
+    sharding_mesh = mattrs.sharding_mesh
+    if weights is not None: value = value * weights
+    # i^2 + j^2 + k^2 from the integer frequencies (rint: they come out of fftfreq as floats)
+    vec = mattrs.kcoords(kind='index', sparse=True) if kind == 'complex' else mattrs.xcoords(kind='sepindex', sparse=True)
+    index = sum(jnp.rint(xx).astype('i4')**2 for xx in vec)
+    # value may be broadcastable (e.g. a scalar): broadcast inside the jit, under the sharding constraint, so that each device
+    # only forms its own block
+    shape = jnp.broadcast_shapes(index.shape, value.shape)
+    index, value = jnp.broadcast_to(index, shape), jnp.broadcast_to(value, shape)
+    axes = tuple(sharding_mesh.axis_names)
+    if axes:
+        sharding = jax.sharding.NamedSharding(sharding_mesh, P(*axes))
+        index, value = jax.lax.with_sharding_constraint(index, sharding), jax.lax.with_sharding_constraint(value, sharding)
+
+    def per_block(index, value):
+        def add(values):
+            dtype = values.dtype
+            if jnp.issubdtype(dtype, jnp.floating): dtype = jnp.promote_types(dtype, jax.dtypes.canonicalize_dtype(np.float64))
+            return jnp.zeros(ibin.size, dtype=dtype).at[index.ravel()].add(values.ravel())
+        toret = add(value.real) + 1j * add(value.imag) if jnp.iscomplexobj(value) else add(value)  # complex scatters are slow
+        return jax.lax.psum(toret, axes) if axes else toret
+
+    if axes: per_block = shard_map(per_block, mesh=sharding_mesh, in_specs=(P(*axes), P(*axes)), out_specs=P())
+    per_index = per_block(index, value)
+    return jnp.zeros(length + 2, dtype=per_index.dtype).at[ibin].add(per_index)[1:-1].astype(value.dtype)
+
+
+@partial(utils.register_pytree_dataclass, meta_fields=['kind'])
+@dataclass(init=False, frozen=True)
+class BinMeshNorm(object):
+    """
+    Binning of the modes of a mesh by the norm of their wavevector (``kind='complex'``) or separation (``kind='real'``), counting the
+    conjugate modes the rfft does not store.
+
+    If the spacing is the same along all axes (and no ``shift`` is given), the norm only depends on the integer i^2 + j^2 + k^2, and the
+    binning is a table of the bin of each i^2 + j^2 + k^2 (~ 3/4 meshsize^2 entries): nothing mesh-sized is stored, and sums are faster
+    (x ~25 for the power spectrum binning at 512^3 - 750^3, compilation x ~10 - 35). Else, the bin index of each mode is stored.
+
+    Parameters
+    ----------
+    mattrs : MeshAttrs or BaseMeshField
+        Mesh attributes.
+    edges : array-like, dict, or None, optional
+        ``edges`` may be:
+        - an array of edges, of shape (nbins + 1,), or (nbins, 2) for contiguous bins;
+        - a dictionary, with keys 'min' (minimum norm, defaults to 0), 'max' (maximum norm, defaults to the Nyquist frequency, resp. half
+          the box size), 'step' (if not provided, edges around each distinct norm between 'min' and 'max');
+        - ``None``, defaults to empty dictionary.
+    kind : str, default='complex'
+        'complex' for the wavevectors, 'real' for the separations.
+    shift : tuple, optional
+        Offset of the coordinates of each mode (in their units) before taking the norm, for mode oversampling (per-mode binning).
+    """
+    edges: jax.Array = None  # (nbins + 1,)
+    nmodes: jax.Array = None  # (nbins,)
+    xavg: jax.Array = None  # (nbins,)
+    ibin: jax.Array = None  # bin (from 1, as np.digitize) of each i^2 + j^2 + k^2, (nsquared,); or of each mode, of the mesh shape
+    weights: jax.Array = None  # hermitian weights (broadcastable), or None
+    mattrs: MeshAttrs = None
+    kind: str = 'complex'
+
+    def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, kind: str='complex', shift: tuple=None):
+        if not isinstance(mattrs, MeshAttrs):
+            mattrs = mattrs.attrs
+        vec = mattrs.kcoords(kind='separation', sparse=True) if kind == 'complex' else mattrs.xcoords(kind='separation', sparse=True)
+        vec0 = (mattrs.kfun if kind == 'complex' else mattrs.cellsize).min()
+        weights = _get_hermitian_weights(mattrs) if kind == 'complex' and mattrs.is_hermitian else None
+        table = shift is None and _is_same_spacing(mattrs, kind)
+        if table:
+            # norm and number of modes of each i^2 + j^2 + k^2: the sum of ones per i^2 + j^2 + k^2, through the identity table
+            nsquared = int(np.sum((np.asarray(mattrs.meshsize) // 2)**2)) + 1  # number of possible i^2 + j^2 + k^2 (static)
+            norms = jnp.sqrt(jnp.arange(nsquared)) * (mattrs.kfun if kind == 'complex' else mattrs.cellsize)[0]  # (nsquared,)
+            ones = jnp.ones((), dtype='i8')  # (), broadcast to the mesh block by block
+            counts = _bincount_same_spacing(jnp.arange(1, nsquared + 1), ones, weights=weights, length=nsquared, mattrs=mattrs, kind=kind)  # (nsquared,)
+
+        if edges is None:
+            edges = {}
+        if isinstance(edges, dict):
+            step = edges.get('step', None)
+            if step is None:
+                xmin, xmax = edges.get('min', 0.), edges.get('max', np.inf)
+                if table:  # around the norms of the i^2 + j^2 + k^2 that have modes
+                    x = norms[(counts > 0) & (norms**2 >= xmin**2) & (norms**2 <= xmax**2)]  # (n,)
+                    mid = (x[:-1] + x[1:]) / 2.  # (n - 1,)
+                    edges = jnp.concatenate([mid[:1] - (x[1] - x[0]), mid, mid[-1:] + (x[-1] - x[-2])])  # (n + 1,)
+                else:
+                    edges = _find_unique_edges(vec, vec0, xmin=xmin, xmax=xmax)
+            else:
+                edges = jnp.arange(edges.get('min', 0.), edges.get('max', vec0 * np.min(mattrs.meshsize) / 2.), step)
+        edges = jnp.asarray(edges)
+        if edges.ndim == 2:  # contiguous bins, e.g. coming from ObservableTree
+            assert np.allclose(edges[1:, 0], edges[:-1, 1])
+            edges = jnp.append(edges[:, 0], edges[-1, 1])
+
+        if table:
+            ibin = jnp.digitize(norms, edges, right=False).astype('i4')  # (nsquared,), 0 below the first edge
+            nmodes = jnp.bincount(ibin, weights=counts, length=len(edges) + 1)[1:len(edges)].astype('i8')  # (nbins,)
+            xsum = jnp.bincount(ibin, weights=counts * norms, length=len(edges) + 1)[1:len(edges)]  # (nbins,)
+        else:
+            if shift is None: coords = jnp.sqrt(sum(xx**2 for xx in vec))
+            else: coords = jnp.sqrt(sum((xx + ss)**2 for xx, ss in zip(vec, shift)))
+            sharding_mesh = mattrs.sharding_mesh
+            axes = tuple(sharding_mesh.axis_names) if sharding_mesh.devices.size > 1 else ()  # with a single device, shard_map gives obscure errors
+
+            def get_attrs(coords, edges, weights):
+                # on each block: the bin index of each mode, and the number of modes and sum of the norms per bin (over all blocks)
+                shape = coords.shape
+                coords = coords.ravel()
+                if weights is not None: weights = jnp.broadcast_to(weights, shape).ravel()  # broadcastable weights, on this block
+                ibin = jnp.digitize(coords, edges, right=False)
+                xsum = _slab_bincount(ibin, coords if weights is None else coords * weights, length=len(edges) + 1, nslabs=shape[0])[1:-1]
+                nmodes = _slab_bincount(ibin, weights, length=len(edges) + 1, nslabs=shape[0])[1:-1]
+                if axes: nmodes, xsum = jax.lax.psum(nmodes, axes), jax.lax.psum(xsum, axes)
+                return ibin.reshape(shape), nmodes, xsum
+
+            if axes:
+                # weights broadcast against the meshes: sharded along the axes where they are not broadcast
+                weights_spec = P(*[axis if weights.shape[iaxis] > 1 else None for iaxis, axis in enumerate(axes)]) if weights is not None else P()
+                get_attrs = shard_map(get_attrs, mesh=sharding_mesh, in_specs=(P(*axes), P(None), weights_spec), out_specs=(P(*axes), P(None), P(None)))
+            ibin, nmodes, xsum = jax.jit(get_attrs)(coords, edges, weights)
+        self.__dict__.update(edges=edges, nmodes=nmodes, xavg=xsum / nmodes, ibin=ibin, weights=weights, mattrs=mattrs, kind=kind)
+
+    def sum(self, mesh):
+        """
+        Sum the mesh over the modes of each bin, counting the conjugate modes the rfft does not store; not divided by the number of modes.
+
+        Parameters
+        ----------
+        mesh : array-like or BaseMeshField
+            Input mesh.
+
+        Returns
+        -------
+        summed : array-like, (nbins,)
+        """
+        value = mesh.value if isinstance(mesh, BaseMeshField) else mesh
+        if self.ibin.ndim == 1:
+            return _bincount_same_spacing(self.ibin, value, weights=self.weights, length=len(self.nmodes), mattrs=self.mattrs, kind=self.kind)
+        return _bincount(self.ibin, value, weights=self.weights, length=len(self.nmodes))
+
+    def shell(self, ibin):
+        """Mask of the modes of bin ``ibin`` (from 0)."""
+        if self.ibin.ndim > 1: return self.ibin == ibin + 1
+        # the table is sorted (the norm increases with i^2 + j^2 + k^2), so the bin is a range [start, stop) of i^2 + j^2 + k^2
+        start, stop = jnp.searchsorted(self.ibin, jnp.stack([ibin + 1, ibin + 2]), side='left')
+        mattrs = self.mattrs
+        vec = mattrs.kcoords(kind='index', sparse=True) if self.kind == 'complex' else mattrs.xcoords(kind='sepindex', sparse=True)
+        index = sum(jnp.rint(xx).astype('i4')**2 for xx in vec)  # i^2 + j^2 + k^2
+        return (index >= start) & (index < stop)
+
 
 
 @partial(jax.tree_util.register_dataclass, data_fields=['data', 'randoms'], meta_fields=[])
