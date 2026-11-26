@@ -155,6 +155,23 @@ def test_radial_shells():
     assert np.isclose(measured.norm, norm, rtol=1e-12, atol=0.)
 
 
+def test_theta_quadrature():
+    from jaxpower import ic
+    # weights dtheta sin(theta): exact for low-degree polynomials of cos(theta) on the default grids, never negative, also on a grid
+    # whose spacing jumps (the former default: trapezoid on the interval across the jump)
+    grids = [ic._theta_grid(np.arange(1000., 1302., 2.)), ic._theta_grid(np.linspace(100., 200., 11)), ic._theta_grid(np.array([1000., 1100., 1200.])),
+             np.unique(np.concatenate([np.linspace(0., 0.05, 2000), np.linspace(0.05, np.pi, 2000)]))]
+    for theta in grids:
+        assert np.isclose(theta[0], 0.) and np.isclose(theta[-1], np.pi) and np.all(np.diff(theta) > 0.)
+        weights = ic._theta_measure(theta)
+        assert np.all(weights >= 0.)
+        for power, expected in [(0, 2.), (2, 2. / 3.), (4, 2. / 5.)]:
+            assert np.isclose(np.sum(weights * np.cos(theta)**power), expected, rtol=1e-8, atol=0.)
+    # Simpson: fourth order on a smooth integrand, int_0^pi exp(cos(theta)) sin(theta) dtheta = e - 1/e
+    errors = [abs(np.sum(ic._theta_measure(theta) * np.exp(np.cos(theta))) - (np.e - 1. / np.e)) for theta in [np.linspace(0., np.pi, 21), np.linspace(0., np.pi, 41)]]
+    assert errors[1] < errors[0] / 12.
+
+
 def test_window_convergence():
     from jaxpower import ic
     model = get_toy_model()
@@ -209,6 +226,35 @@ def test_no_gic():
     pred = apply_window(out, 'total', edges, 2)
     print('without the global integral constraint: prediction', pred[0, :3])
     assert np.all(np.isfinite(pred))
+
+
+def test_model_cache():
+    """IC2Model(cache=): a model built from cached pair-count functions (the same maps, built anew; a smaller lmax than cached) is that built
+    from scratch, and does not recompute them."""
+    import time
+    from jaxpower import ic
+    redges, geometry, mean, norm = get_toy_geometry()
+
+    def build(lmax, cache=None):  # the maps rebuilt each time, as a new model of a pipeline would
+        geometry_copy = [ic.Template(np.array(reg.angular), np.array(reg.radial), redges) for reg in geometry]
+        templates = ic.ric_templates(geometry_copy, [ic.Template(np.array(m), reg.radial, redges) for m, reg in zip(mean, geometry_copy)])
+        t0 = time.time()
+        model = ic.IC2Model(geometry_copy, templates, norm=norm, lmax=lmax, cache=cache)
+        return model, time.time() - t0
+
+    cache = {}
+    first, t_first = build(30, cache=cache)
+    second, t_second = build(30, cache=cache)
+    smaller, _ = build(20, cache=cache)
+    reference, _ = build(20)
+    print(f'model built in {t_first:.1f} s, then {t_second:.1f} s from the cache')
+    for name in ['cross_pairs', 'auto_pairs']:
+        assert np.array_equal(first.pairs['f', 't'][name], second.pairs['f', 't'][name])
+        # relative to the largest value: elements down to 1e-26 of it differ by round-off (the sum over the pixels in another order)
+        assert np.allclose(smaller.pairs['f', 't'][name], reference.pairs['f', 't'][name], rtol=0., atol=1e-12 * np.max(np.abs(reference.pairs['f', 't'][name])))
+    edges, k = np.linspace(0., 0.3, 31), np.linspace(0.005, 0.15, 6)
+    windows = [np.asarray(ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2))['total'].value()) for model in [smaller, reference]]
+    assert np.allclose(*windows, rtol=1e-12, atol=0.)
 
 
 def test_gic():
@@ -945,11 +991,13 @@ if __name__ == '__main__':
     test_amr_templates()
     test_shell_widths()
     test_radial_shells()
+    test_theta_quadrature()
     test_window_convergence()
     test_response_kinds()
     test_theory_multipoles()
     test_no_gic()
     test_gic()
+    test_model_cache()
     test_harmonic()
     test_harmonic_mixed()
     test_cross_identity()

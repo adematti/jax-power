@@ -127,7 +127,7 @@ import jax
 from jax import numpy as jnp
 
 from .types import WindowMatrix, Mesh2SpectrumPole, Mesh2SpectrumPoles, ObservableTree
-from .utils import BesselIntegral, get_S, wigner_3j
+from .utils import BesselIntegral, get_S, wigner_3j, get_peak_memory
 
 
 logger = logging.getLogger('IC')
@@ -136,10 +136,100 @@ logger = logging.getLogger('IC')
 # Special functions at all orders up to L ~ 800 (lax.scan recurrences; utils.get_legendre_recurrence and utils.get_spherical_jn_all unroll
 # the recurrence per order, which is impractical there)
 
-def _peak_memory() -> str:
-    """Peak resident memory of this process (MPI rank), for the logs."""
-    import resource
-    return f'{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6:.1f} GB'  # ru_maxrss in kB on Linux
+def _degree_maps(alm: np.ndarray, lmax_alm: int, degrees, nside: int) -> np.ndarray:
+    r"""
+    Degree maps of a HEALPix map: for each degree :math:`L` of ``degrees``, the map of its degree-:math:`L` part alone,
+
+    .. math::
+
+        f_L(\hat{n}) = \sum_{M=-L}^{L} a_{LM} Y_{LM}(\hat{n}),
+
+    so that the map is :math:`f = \sum_L f_L`. :class:`IC2Model` uses them for the pair counts (``iter=0``): the cross power at degree
+    :math:`l` of two maps is a sum over the pixels of the degree-:math:`l` map of one times the other, so the pair counts of all degrees
+    :math:`L'` of a template pattern and all degrees :math:`l` of a mean window are one matrix product over the pixels of their degree maps.
+
+    Each degree map is one healpy synthesis (``healpy.alm2map``) of the coefficients of that degree alone, with ``lmax = mmax = L``: its
+    Legendre recurrence runs up to :math:`L` only, so the cost grows as :math:`L^2` per ring, :math:`\propto` ``max(degrees)`` :math:`^3` in
+    total (~2.5 s for the 768 degrees of nside 256 with 32 threads, ``OMP_NUM_THREADS``), on the CPU even when the pair counts run on a GPU.
+
+    Parameters
+    ----------
+    alm : array
+        Harmonic coefficients :math:`a_{lm}` of the map, in the healpy layout (:math:`m \geq 0`, ordered by :math:`m` then :math:`l`) up to
+        ``lmax_alm`` (``lmax = mmax = lmax_alm``).
+    lmax_alm : int
+        Largest degree of ``alm``.
+    degrees : iterable of int
+        The degrees :math:`L` to synthesize, each at most ``lmax_alm``.
+    nside : int
+        HEALPix resolution of the output maps.
+
+    Returns
+    -------
+    maps : array (len(degrees), 12 nside^2)
+        The degree maps, ring ordering, in the order of ``degrees``.
+    """
+    import healpy as hp
+    degrees = list(degrees)
+    out = np.empty((len(degrees), 12 * nside**2), dtype='f8')
+    for i, L in enumerate(degrees):
+        m = np.arange(L + 1)
+        alm_L = np.zeros((L + 1) * (L + 2) // 2, dtype='c16')
+        alm_L[m * (2 * L + 1 - m) // 2 + L] = alm[m * (2 * lmax_alm + 1 - m) // 2 + L]  # degree L in the layouts of lmax = L and lmax_alm
+        out[i] = hp.alm2map(alm_L, nside, lmax=L, mmax=L)
+    return out
+
+
+def _theta_grid(redges: np.ndarray, s_near: float=40., ds_near: float=0.25, ds_far: float=2.) -> np.ndarray:
+    r"""
+    Default angular separations of the integrals over pairs of points, in units of the separation at the farthest shell: spacing
+    :math:`\Delta\theta = \Delta s / r_\mathrm{max}`, ``ds_near`` (at most an eighth of the thinnest shell) below :math:`\theta = s_\mathrm{near} / r_\mathrm{min}`,
+    where :math:`\mu` goes from :math:`\pm 1` to 0 over :math:`\theta \sim \Delta r / r` for neighbouring shells, ``ds_far`` above; an even number of
+    intervals in each part (Simpson pairs). With the Simpson weights, ``ds_far = 2`` integrates theory bands to :math:`q = 0.5` to ~2e-5 of the
+    window (DR2-like geometry, r = 1000 - 3300 Mpc/h).
+    """
+    redges = np.asarray(redges, dtype='f8')
+    rmin, rmax = max(redges[0], 1e-3), redges[-1]
+    ds_near = min(ds_near, np.min(np.diff(redges)) / 8.)
+    theta_near = min(s_near / rmin, np.pi)
+    n_near = 2 * max(int(np.ceil(theta_near * rmax / ds_near / 2.)), 1)
+    n_far = 2 * int(np.ceil((np.pi - theta_near) * rmax / ds_far / 2.))
+    theta = np.linspace(0., theta_near, n_near + 1)
+    if n_far: theta = np.concatenate([theta, np.linspace(theta_near, np.pi, n_far + 1)[1:]])
+    return theta
+
+
+def _theta_measure(theta: np.ndarray) -> np.ndarray:
+    r"""
+    Quadrature weights :math:`d\theta \sin\theta` of the integrals over the angular separation on the grid ``theta``: composite Simpson on
+    pairs of neighbouring intervals of similar widths (ratio within 1/2 - 2), the trapezoid on the other intervals.
+
+    On the default grid (:func:`_theta_grid`: an even number of uniform intervals in each part) every interval is in a Simpson pair. The
+    trapezoid only serves grids given by the user: the interval left over when their number is odd, and the intervals across an abrupt
+    change of spacing, where the end weight of a non-uniform Simpson pair, :math:`(h_0 + h_1) (2 - h_1 / h_0) / 6`, is negative for
+    :math:`h_1 > 2 h_0`: across the jump 2.5e-5 -> 1.55e-3 rad of a grid with 2000 points below and 2000 above 0.05 rad, the weights
+    would be -0.0157, 0.0168, 0.0005 for an interval of 0.0016, the integral then a near-cancellation of two neighbouring samples.
+    """
+    widths = np.diff(theta)
+    ratio = widths[1:] / widths[:-1]
+    # runs of neighbouring intervals of similar widths, each paired from its start: (0, 1), (2, 3), ...; the last interval of a run of odd
+    # length alone (trapezoid); no pair across two runs, where the widths are not similar
+    breaks = np.concatenate([[True], (ratio < 0.5) | (ratio > 2.)])
+    run = np.cumsum(breaks) - 1
+    starts = np.flatnonzero(breaks)
+    lengths = np.diff(np.append(starts, widths.size))[run]
+    position = np.arange(widths.size) - starts[run]
+    single = (lengths % 2 == 1) & (position == lengths - 1)
+    first = np.flatnonzero(~single & (position % 2 == 0))  # the first interval of each Simpson pair
+    h0, h1 = widths[first], widths[first + 1]
+    weights = np.zeros_like(theta)
+    np.add.at(weights, first, (h0 + h1) / 6. * (2. - h1 / h0))
+    np.add.at(weights, first + 1, (h0 + h1)**3 / (6. * h0 * h1))
+    np.add.at(weights, first + 2, (h0 + h1) / 6. * (2. - h0 / h1))
+    single = np.flatnonzero(single)
+    np.add.at(weights, single, widths[single] / 2.)
+    np.add.at(weights, single + 1, widths[single] / 2.)
+    return weights * np.sin(theta)
 
 
 def _legendre_matrix(lmax: int, x) -> jax.Array:
@@ -978,8 +1068,8 @@ class IC2Model(object):
     deconvolve : bool, default=True
         Remove the HEALPix pixel window from the maps.
     theta : array, optional
-        Angular separations (rad) at which correlations between two points on the sky are integrated; default 2000 points below 0.05 rad,
-        2000 above.
+        Angular separations (rad) at which correlations between two points on the sky are integrated (Simpson weights), from 0 to pi; default
+        spaced by 0.25 Mpc/h (at most an eighth of the thinnest shell) at the farthest shell below 40 Mpc/h at the nearest one, by 2 Mpc/h above.
     ds : float, default=0.25
         Spacing of the separations at which the theory correlation function is tabulated.
     splits : tuple, default=(0, 1, 2)
@@ -993,6 +1083,11 @@ class IC2Model(object):
     mpicomm : MPI communicator, optional
         Split the costly loops (over the template patterns, and over the mean windows for the harmonic x regular coupling) over the MPI
         ranks, the results summed over them; all ranks get the same model.
+    cache : dict, optional
+        Shared by several models (e.g. those of the power spectrum and bispectrum windows of one measurement, or of the templates of the
+        imaging weights alone): the field x template pair-count functions, the dominant cost, keyed by the content of the three maps (field
+        footprint, template pattern, mean window) and the options that change them (``splits``, ``deconvolve``, ``iter``, ``nside``), each
+        computed once, for the largest ``lmax`` asked (a smaller one takes its first degrees). The same on all MPI ranks.
 
     Attributes
     ----------
@@ -1048,7 +1143,9 @@ class IC2Model(object):
     cross: bool = False
 
     def __init__(self, geometry: list, ic: list, norm: float, lmax: int, wsum: float=None, gic: bool=True,
-                 deconvolve: bool=True, theta: np.ndarray=None, ds: float=0.25, splits: tuple=(0, 1, 2), iter: int=0, mpicomm=None):
+                 deconvolve: bool=True, theta: np.ndarray=None, ds: float=0.25, splits: tuple=(0, 1, 2), iter: int=0, mpicomm=None,
+                 cache: dict=None):
+        import hashlib
         import healpy as hp
         t0 = time.time()
         # One leg (auto power spectrum), or two legs A and B (cross power spectrum, e.g. two tracers, or two weightings of one catalog), given
@@ -1099,9 +1196,9 @@ class IC2Model(object):
             split = split if split < len(alms) else 0
             return alms[split], ms[split]
 
-        if theta is None: theta = np.unique(np.concatenate([np.linspace(0., 0.05, 2000), np.linspace(0.05, np.pi, 2000)]))
+        if theta is None: theta = _theta_grid(redges)
         theta = np.asarray(theta, dtype='f8')
-        # the integrals over the pair separations run over theta, with weights dtheta sin(theta) (np.gradient): it must span [0, pi], increasing
+        # the integrals over the pair separations run over theta, with weights dtheta sin(theta) (_theta_measure): it must span [0, pi], increasing
         if not (np.isclose(theta[0], 0.) and np.isclose(theta[-1], np.pi) and np.all(np.diff(theta) > 0.)):
             raise ValueError('theta must increase from 0 to pi')
         nside = hp.npix2nside(get(legs_geometry[0][0].angular, 0)[1].size)
@@ -1160,7 +1257,7 @@ class IC2Model(object):
         # (the pair-count function: with maps of randoms, the weighted number of random pairs at that separation). It follows from the cross
         # angular power of the two maps, C^{phi psi}_l (pair_counts below). The theory enters later, in compute_smooth2_ic_window:
         # xi^{phi psi}(r, s) = int dtheta Pi^{phi psi}(theta) xi(r, s, theta).
-        wtheta = jnp.asarray(np.gradient(theta) * np.sin(theta))  # dtheta sin(theta): the measure of the integrals over theta
+        wtheta = jnp.asarray(_theta_measure(theta))  # dtheta sin(theta): the measure of the integrals over theta
 
         # Pi^{phi psi}(theta) dtheta sin(theta): the number of phi--psi pairs at angle theta, 2 pi sum_l (2l + 1) C^{phi psi}_l L_l(cos theta), with
         # which the shell kernels xi^{phi psi}(r, s) are one integral over theta (Eq. 131; Sec. V E, "Numerical evaluation", shell kernels)
@@ -1168,6 +1265,8 @@ class IC2Model(object):
             cls = jnp.asarray(cls)
             ell = jnp.arange(cls.shape[-1])
             return np.asarray(wtheta * (2. * np.pi * ((2 * ell + 1) * cls) @ _legendre_matrix(cls.shape[-1] - 1, np.cos(theta))))
+
+        contents = {}  # {id(array): hash of its content}, for the cache keys
 
         def field_template_pairs(geometry, templates):
             # Field x removed (Eq. 132 [eq:ric_field_removed]). The field in region b correlates with template a through the points of the mean
@@ -1184,13 +1283,48 @@ class IC2Model(object):
             for t in templates:
                 entry = needed.setdefault(id(t.angular), (t.angular, {}))
                 for ib in range(len(geometry)): entry[1][ib, mean_key(t.mean)] = t.mean
-            cls = {}  # {(b, id(Theta_a), mean key): (C^{phi psi}_l for each L' (lmax + 1, lm + 1), int phi psi for each L' (lmax + 1,))}
-            for ipat, (pattern, region_means) in enumerate(needed.values()):  # one template pattern Theta_a at a time
+            # cache keys: the content of the maps (the same maps of another model, built anew, share them) and the options that change them
+            def content(arr):
+                if id(arr) not in contents: contents[id(arr)] = hashlib.sha1(np.ascontiguousarray(arr, dtype='f8').tobytes()).hexdigest()
+                return contents[id(arr)]
+
+            options_key = (tuple(splits), bool(deconvolve), iter, nside)
+            cache_key = lambda ib, pattern, spec: ('K', content(geometry[ib].angular), content(pattern), tuple((content(m), c) for m, c in spec), options_key)
+            shared = cache if cache is not None else {}
+            # {(b, id(Theta_a), mean key): (C^{phi psi}_l for each L' (lmax + 1, lm + 1), int phi psi for each L' (lmax + 1,))}
+            cls = {}
+            missing = [(pattern, region_means) for pattern, region_means in needed.values()
+                       if any(cache_key(ib, pattern, spec) not in shared or shared[cache_key(ib, pattern, spec)][1].size < lmax + 1
+                              for (ib, mk), spec in region_means.items())]
+            computed = {}  # this rank's patterns: {cache key: (cl, auto)}
+            for ipat, (pattern, region_means) in enumerate(missing):  # one template pattern Theta_a at a time
                 if mpicomm is not None and ipat % mpicomm.size != mpicomm.rank: continue  # another rank's pattern
                 alm_a = get(pattern, s0)[0]  # its harmonic coefficients Theta_{a, LM}, from random subset s0
-                # output for each (region b, mean window) this pattern is used with: C^{phi psi}_l per L' and the zero-separation term per L'
-                for ib, mk in region_means: cls[ib, id(pattern), mk] = (np.zeros((lmax + 1, lm + 1)), np.zeros(lmax + 1))
-                for Lp in range(lmax + 1):  # degree L' of S_{L'}(r, r') (Eq. 130), angular factor only; lmax set by the largest k r
+                # output for each (region b, mean window) this pattern is used with: C^{phi psi}_l per L', the zero-separation term per L'
+                out = {(ib, mk): (np.zeros((lmax + 1, lm + 1)), np.zeros(lmax + 1)) for ib, mk in region_means}
+                if iter == 0:
+                    # the analysis of phi = Theta_b Theta_{a, L'} is then the pixel sum, so that sum_m phi_lm psi*_lm = pixarea sum_n Theta_b(n)
+                    # Theta_{a, L'}(n) psi_l(n), psi_l the degree-l part of psi = U_a: one matrix product over the pixels, for all L' and l at once
+                    # (on the GPU if there is one), of the degree maps of the pattern (L' <= lmax) and of the mean windows (l <= lm), each
+                    # computed once for all regions b, instead of one analysis of phi per L' and region
+                    # the product with JAX on a GPU; numpy (BLAS) on CPU (3x faster than JAX's CPU product) or if JAX is in 32-bit mode.
+                    # The degree maps with healpy on the CPU (~2.5 s for the lm + 1 = 768 of a mean window at nside 256, the dominant cost)
+                    xp = jnp if jax.config.jax_enable_x64 and jax.default_backend() == 'gpu' else np
+                    pattern_degrees = xp.asarray(_degree_maps(alm_a, lm, range(lmax + 1), nside))  # Theta_{a, L'}(n), (lmax + 1, npix)
+                    for mk, spec in {mk: spec for (_, mk), spec in region_means.items()}.items():
+                        alm_U, map_U = get_mean(spec, s2)
+                        # psi_l(n) for l <= lm, and psi itself last (the zero-separation pairs)
+                        mean_degrees = xp.asarray(np.concatenate([_degree_maps(alm_U, lm, range(lm + 1), nside), map_U[None]], axis=0))
+                        for ib in sorted(set(ib for ib, jk in region_means if jk == mk)):
+                            footprint = xp.asarray(get(geometry[ib].angular, s1)[1] * pixarea)
+                            # (lmax + 1, lm + 2), in blocks of degrees L' (the product Theta_b Theta_{a, L'} of a block at a time)
+                            products = np.concatenate([np.asarray((pattern_degrees[start:start + 64] * footprint) @ mean_degrees.T)
+                                                       for start in range(0, lmax + 1, 64)], axis=0)
+                            out[ib, mk][0][...] = products[:, :lm + 1] / (2 * np.arange(lm + 1) + 1)
+                            out[ib, mk][1][...] = products[:, lm + 1]
+                        del mean_degrees
+                    del pattern_degrees
+                for Lp in (range(lmax + 1) if iter != 0 else []):  # degree L' of S_{L'}(r, r') (Eq. 130), angular factor only; lmax set by the largest k r
                     # sum_M' Theta_{a, L'M'} Y_{L'M'}: the degree-L' part of the pattern, as a map; synthesized up to degree L' only (the same
                     # map, the cost of the synthesis growing with the degree)
                     alm_Lp = hp.almxfl(hp.resize_alm(alm_a, lm, lm, Lp, Lp), np.eye(Lp + 1)[Lp])
@@ -1204,11 +1338,21 @@ class IC2Model(object):
                             alm_U, map_U = get_mean(spec, s2)  # psi = U_a, from random subset s2 (a linear combination of maps if merged)
                             # C^{phi psi}_l = sum_m phi_{lm} psi*_{lm} / (2l + 1): turned into the pair-count function of phi and psi at each
                             # angle theta by pair_counts, then into K^{ba}_{L'}(r, s) with the theory xi in compute_smooth2_ic_window
-                            cls[ib, id(pattern), mk][0][Lp] = hp.alm2cl(alm_prod, alm_U)
+                            out[ib, mk][0][Lp] = hp.alm2cl(alm_prod, alm_U)
                             # pairs at zero separation, int d^2n phi psi: the shot noise, which adds N delta_D(r - s) / r^2 int phi psi to
                             # K^{ba}_{L'} (Eq. 137, "Shot noise"; the same galaxy in the field and in the mean)
-                            cls[ib, id(pattern), mk][1][Lp] = np.sum(prod * map_U) * pixarea
-                logger.info(f'pair-count functions: template pattern {ipat + 1} / {len(needed)} ({time.time() - t0:.0f} s)')
+                            out[ib, mk][1][Lp] = np.sum(prod * map_U) * pixarea
+                for (ib, mk), spec in region_means.items(): computed[cache_key(ib, pattern, spec)] = out[ib, mk]
+                logger.info(f'pair-count functions: template pattern {ipat + 1} / {len(missing)} ({time.time() - t0:.0f} s)')
+            if len(missing) < len(needed): logger.info(f'pair-count functions: {len(needed) - len(missing)} / {len(needed)} template patterns from the cache')
+            # every rank gets all patterns' functions (from the other ranks, and the cache)
+            if mpicomm is not None:
+                for part in mpicomm.allgather(computed): computed.update(part)
+            shared.update(computed)
+            for pattern, region_means in needed.values():
+                for (ib, mk), spec in region_means.items():
+                    c, tr = shared[cache_key(ib, pattern, spec)]
+                    cls[ib, id(pattern), mk] = (c[:lmax + 1], tr[:lmax + 1])
             # templates of a group share g_a and Lambda_a: S^ft is linear in K^{ba}, so their cls add
             groups = {}
             for t in templates: groups.setdefault(t.group if t.group is not None else ('_single', id(t)), []).append(t)
@@ -1218,12 +1362,9 @@ class IC2Model(object):
                 for ig, (_, members) in enumerate(groups):
                     for t in members:
                         key = (ib, id(t.angular), mean_key(t.mean))
-                        if key not in cls: continue  # computed by another rank
                         c, tr = cls[key]
                         cl[ib, ig] += c
                         auto[ib, ig] += tr
-            if mpicomm is not None:  # the sums of all ranks' patterns
-                cl, auto = mpicomm.allreduce(cl), mpicomm.allreduce(auto)
             return dict(kind='K', groups=groups, cross_pairs=pair_counts(cl), auto_pairs=auto)
 
         def template_template_pairs(templates1, templates2):
@@ -1585,7 +1726,7 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
             memory = compiled.memory_analysis()
             if memory is not None:
                 logger.info(f'theory columns: XLA plans {memory.temp_size_in_bytes / 1e9:.1f} GB of temporaries, {memory.argument_size_in_bytes / 1e9:.1f} GB '
-                            f'of arguments, {memory.output_size_in_bytes / 1e9:.1f} GB of outputs (peak memory so far {_peak_memory()})')
+                            f'of arguments, {memory.output_size_in_bytes / 1e9:.1f} GB of outputs (peak memory so far {get_peak_memory()})')
             local = np.asarray(compiled(xi[index], noise[index], *args))
         if mpicomm is None: return local
         return np.concatenate([part for part in mpicomm.allgather(local) if part is not None], axis=0)
@@ -1813,7 +1954,7 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         arrays = (stacked_full_columns, stacked_rank_one_columns, radial_weights_array, bessel_table)
         run = jax.jit(lambda xis, noises, arrays: jax.lax.map(lambda args: spectra(args, arrays), (xis, noises), batch_size=batch_size))
         ft, tf, tt = np.moveaxis(map_columns(run, arrays), 1, 0)  # each (ncol, len(ells), nk)
-        logger.info(f'regular templates: {len(xi)} theory columns in {time.time() - t0:.0f} s (including compilation), peak memory {_peak_memory()}')
+        logger.info(f'regular templates: {len(xi)} theory columns in {time.time() - t0:.0f} s (including compilation), peak memory {get_peak_memory()}')
 
     if 'h' in removed_a or 'h' in removed_b:
         rc = (model.redges[1:] + model.redges[:-1]) / 2.
@@ -1824,7 +1965,7 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         harmonic = harmonic_a + harmonic_b if model.cross else harmonic_a
         offset_b = len(harmonic_a) if model.cross else 0
         # Eq. 166 [eq:amr_sysnet]. Columns 2 pi dtheta sin(theta) L_L(cos theta): C^{delta delta}_L(r, s), integrated against lambda_R (Eq. 164)
-        pw = (2. * np.pi * jnp.asarray(np.gradient(model.theta) * np.sin(model.theta))[None, :] * _legendre_matrix(model.lmax, np.cos(model.theta))).T
+        pw = (2. * np.pi * jnp.asarray(_theta_measure(model.theta))[None, :] * _legendre_matrix(model.lmax, np.cos(model.theta))).T
         project, V = _bessel_projector(model.redges, model.lmax, model.norm, k, ells)
         diag = jnp.asarray(1. / (np.diff(np.asarray(model.redges) ** 3) / 3.))
         dense = {'diag': lambda t: np.diag(t.response[1]), 'dense': lambda t: t.response[1], 'outer': lambda t: np.outer(*t.response[1:])}
@@ -1908,7 +2049,7 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         vals = map_columns(jax.jit(lambda xs, ns, arrays: jax.lax.map(lambda args: column(args, arrays), (xs, ns), batch_size=batch_size)), arrays)
         ft, tf, tt = ft + vals[:, 0], tf + vals[:, 1], tt + vals[:, 2]  # (ncol, nell, nk), added to the regular templates'
         additive = np.asarray(jax.jit(lambda x, arrays: column((x, 0.), arrays, with_uncorrelated=True))(jnp.zeros((nin, s.size)), arrays))[2]
-        logger.info(f'{len(xi)} theory columns in {time.time() - t0:.0f} s (including compilation), peak memory {_peak_memory()}')
+        logger.info(f'{len(xi)} theory columns in {time.time() - t0:.0f} s (including compilation), peak memory {get_peak_memory()}')
     allterms = {'ft': ft, 'tf': tf, 'tt': tt, 'total': -ft - tf + tt}  # Eq. 126 [eq:ric_cross_auto]
 
     # observable multipoles at k (unbinned), theory piecewise constant in the bands
