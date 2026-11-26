@@ -316,8 +316,13 @@ def create_sharded_random(func, seed, shape=(), out_specs=None, sharding_mesh=No
                 if start is None:
                     start, stop = 0, shape[axis]
                 indices.append(np.arange(start, stop))
-            intmax = np.iinfo(indices[0].dtype).max
-            assert np.prod(shape, dtype='i8') < intmax, f'array size is larger than int maximum = {intmax:d}'
+            # ids take jax's integer type: int32 unless jax_enable_x64 (not numpy's int64 of ``indices``).
+            # Beyond its range, ids would wrap and repeat (cells n and n + 2**32 share the same random numbers).
+            idtype = jax.dtypes.canonicalize_dtype(np.int64)
+            intmax = np.iinfo(idtype).max
+            if np.prod(shape, dtype='i8') - 1 > intmax:
+                raise ValueError(f'array size {np.prod(shape, dtype="i8"):d} is larger than {idtype} maximum = {intmax:d}; '
+                                 "enable jax_enable_x64 to use seed=(key, 'index')")
             return jnp.ravel_multi_index(np.meshgrid(*indices, indexing='ij'), dims=shape)
 
         if sharding_mesh.axis_names:
@@ -659,7 +664,7 @@ def make_array_from_single_device_arrays(sharding, per_device_arrays, return_sli
                 pad = _get_pad_constant_jax(constant_values)
             elif pad == 'uniform':
                 limits = [_make_array([_safe_min(per_device_array)[None, ...] for per_device_array in per_device_arrays]).min(axis=0),
-                          _make_array([_safe_max(per_device_array)[None, ...] for per_device_array in per_device_arrays]).min(axis=0)]
+                          _make_array([_safe_max(per_device_array)[None, ...] for per_device_array in per_device_arrays]).max(axis=0)]
                 pad = _get_pad_uniform_jax(limits)
             else:
                 raise ValueError('mean or global_mean supported only')
@@ -1424,7 +1429,12 @@ def _load(fn, names, sharding_mesh=None, mpicomm=None, **kwargs):
     elif any(fn.endswith(ext) for ext in ['h5', 'hdf5']):  # h5py
         shapes = {}
         import h5py
-        with h5py.File(fn, 'r', **kwargs) as file:
+        kw = {}
+        if h5py.get_config().mpi and mpicomm is not None:
+            kw.update(driver='mpio', comm=mpicomm)
+        # Open with MPI-IO here too (collective, all processes call _load): with the default driver, multi-node runs on Lustre
+        # read a stale, short size for large files just written with MPI-IO ("truncated file: eof = ..."), even minutes after the write.
+        with h5py.File(fn, 'r', **kw, **kwargs) as file:
             state['attrs'] = dict(file.attrs)
             if names is None:
                 names = [name for name in file.keys()]
@@ -1432,11 +1442,7 @@ def _load(fn, names, sharding_mesh=None, mpicomm=None, **kwargs):
             for name in specs:
                 shapes[name] = file[name].shape
 
-        def callback(name, index, mpicomm=mpicomm):
-            kw = {}
-            if h5py.get_config().mpi:
-                kw.update(driver='mpio', comm=mpicomm)
-
+        def callback(name, index):
             with h5py.File(fn, 'r', **kw, **kwargs) as file:
                 dset = file[name]
                 return np.asarray(dset[index])
@@ -2209,6 +2215,10 @@ def _get_extent(*positions, mpicomm=None):
     if not positions:
         raise ValueError('positions must be provided if boxsize and boxcenter are not specified, or check is True')
     backend, kw = _get_distributed_backend(positions[0], mpicomm=mpicomm)
+    if backend == 'jax' and isinstance(positions[0], np.ndarray) and jax.process_count() > 1:
+        # 'jax' is chosen for numpy arrays when a process has several devices; but numpy arrays are process-local,
+        # so the jnp reductions below would give each process its own extent (and its own mesh): reduce over MPI
+        backend, kw = 'mpi', {'mpicomm': mpicomm if mpicomm is not None else get_mpicomm()}
     # Find bounding coordinates
     nonempty_positions = [pos for pos in positions if pos.size]
     if backend == 'jax':

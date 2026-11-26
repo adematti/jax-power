@@ -1083,9 +1083,35 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
     return WindowMatrix(observable=observable, theory=theory, value=wmat)
 
 
+def _get_local_theory_coefficients(ellsin, swap=False):
+    r"""
+    Coefficients of the local theory line of sight. The theory is :math:`\sum_{\ell_1, \ell_2} A_{\ell_1 \ell_2}(k) \mathcal{L}_{\ell_1}(\hat{k} \cdot \hat{x}_1) \mathcal{L}_{\ell_2}(\hat{k} \cdot \hat{x}_2)`,
+    :math:`\ell_1, \ell_2 \in \{0, 2\}`, with :math:`x_1` (resp. :math:`x_2`) the position of the first (resp. second) mesh.
+    ``ellsin`` lists either:
+
+    - multipoles :math:`\ell \in \{0, 2, 4\}` of the plane-parallel power spectrum, :math:`A_{\ell_1 \ell_2}` following from the Cholesky decomposition
+      of the Gaussian mock (see the notes), with :math:`A_{02} = A_{20}` (exact for an auto-correlation)
+    - pairs :math:`(\ell_1, \ell_2)`, i.e. :math:`A_{\ell_1 \ell_2}` themselves, as needed for a cross-correlation, where :math:`A_{02} \neq A_{20}`.
+
+    Returns a dictionary mapping the legs :math:`(\ell_1, \ell_2)` of the computation (swapped if ``swap``, i.e. the meshes are swapped)
+    to the list of (index in ``ellsin``, coefficient).
+    """
+    cholesky = {0: {(0, 0): 1.}, 2: {(0, 2): 1. / 2., (2, 0): 1. / 2.}, 4: {(0, 0): -7. / 18., (0, 2): -5. / 18., (2, 0): -5. / 18., (2, 2): 35. / 18.}}
+    toret = {(ell1, ell2): [] for ell1, ell2 in itertools.product((0, 2), (0, 2))}
+    for illin, ellin in enumerate(ellsin):
+        if isinstance(ellin, tuple):
+            if ellin not in toret:
+                raise ValueError(f'local theory line of sight: (ell1, ell2) must be in {list(toret)}, found {ellin}')
+            coefficients = {ellin: 1.}
+        else:
+            coefficients = cholesky.get(ellin, {})
+        for (ell1, ell2), coeff in coefficients.items():
+            toret[(ell2, ell1) if swap else (ell1, ell2)].append((illin, coeff))
+    return toret
+
 
 def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, theory_ells, theory_edges, rnorm, los_vector=None, infinite=False, pbar=False,
-                                       theory_values=None, memory_margin=1., max_groups_per_pass=None):
+                                       theory_values=None, memory_margin=1., max_groups_per_pass=None, swap=False):
     r"""
     Window matrix of :func:`compute_mesh2_spectrum_window`, of shape (output multipoles x output bins, theory columns x input bins).
 
@@ -1112,7 +1138,8 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
         ``[W1, W2]``, the real mesh values of the two selections (possibly the same array), the line-of-sight one first;
         ``None`` for a periodic box with a global line of sight.
     theory_ells : list
-        Theory multipoles: integers, or ``(ell, wide-angle order)`` for 'firstpoint'.
+        Theory multipoles: integers, or ``(ell, wide-angle order)`` for 'firstpoint'; for 'local', integers (plane-parallel multipoles)
+        or leg pairs ``(ell1, ell2)``, see :func:`_get_local_theory_coefficients`.
     theory_edges : array
         Input bin edges [k0, k1), shape (nbins, 2): the columns of the window matrix; with ``theory_values``, the bins of the theory.
     bin : BinMesh2SpectrumPoles
@@ -1138,6 +1165,8 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
     max_groups_per_pass : int, optional
         Maximum number of output groups processed in one pass (and sharing its bases). The plan only counts the engine's own meshes,
         so it overestimates what fits when the device holds other arrays: cap it then (e.g. 1).
+    swap : bool, default=False
+        Whether the selections were swapped (end-point line of sight): the legs of the 'local' theory are swapped accordingly.
     """
     import logging
     from math import factorial
@@ -1301,21 +1330,18 @@ def _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, the
         output_groups = [[dict(ill=ill, kpoly=poly_scale(get_Ylm(ell, m, real=True, as_poly=True), four_pi), odd=ell % 2, remove_zero=ell == 0)]
                          for ill, ell in enumerate(output_ells) for m in range(-ell, ell + 1)]
 
-    # --- Local theory line of sight: the theory P(k, mu1, mu2) = sum_{ell1, ell2} coeff L_ell1(mu1) L_ell2(mu2) ---
-    # (the Cholesky decomposition of the Gaussian mock, see the notes); the two legs' harmonics multiply into L_p, p = 0, 2, 4
+    # --- Local theory line of sight: the theory P(k, mu1, mu2) = sum_{ell1, ell2} A_ell1ell2 L_ell1(mu1) L_ell2(mu2) ---
+    # each theory column a plane-parallel multipole (A from the Cholesky decomposition of the Gaussian mock, see the notes) or a leg pair
+    # (ell1, ell2), see _get_local_theory_coefficients (legs swapped with the meshes); the two legs' harmonics multiply into L_p, p = 0, 2, 4
 
     if theory_los == 'local':
-        cholesky_coefficients = {(0, 0): [(0, 1.), (4, -7. / 18.)], (0, 2): [(2, 1. / 2.), (4, -5. / 18.)],
-                                 (2, 0): [(2, 1. / 2.), (4, -5. / 18.)], (2, 2): [(4, 35. / 18.)]}  # (ell1, ell2): [(theory ell, coeff)]
-        leg_pairs = []  # per theory column, {p: [(ell1, ell2, coeff)]}
-        for theory_ell in theory_ells:
-            leg_pairs.append({})
-            for (ell1, ell2), coefficients in cholesky_coefficients.items():
-                coeff = sum(c for ell, c in coefficients if ell == theory_ell)  # weight of this leg pair in the theory column
+        leg_pairs = [{} for _ in theory_ells]  # per theory column, {p: [(ell1, ell2, coeff)]}
+        for (ell1, ell2), coefficients in _get_local_theory_coefficients(theory_ells, swap=swap).items():
+            for icol, coeff in coefficients:  # weight of this leg pair in theory column icol
                 for p in (0, 2, 4):
                     # keep p only where L_ell1 L_ell2 has a component (triangle rule and parity, through the m = 0 Gaunt coefficient)
                     if coeff and real_gaunt((p, 0), (ell1, 0), (ell2, 0)):
-                        leg_pairs[-1].setdefault(p, []).append((ell1, ell2, coeff))
+                        leg_pairs[icol].setdefault(p, []).append((ell1, ell2, coeff))
 
     # --- Bases, per theory column ---
     # order: top-hat order p ('infinite'); s_power: power of s in the accumulator (wide angle);
@@ -1750,13 +1776,14 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
         selections = selections * (2 // len(selections))  # the same array twice for an auto-correlation
     del meshes
 
-    wmat = _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, ellsin, edgesin, rnorm, los_vector=vlos, infinite=infinite, pbar=pbar)
+    wmat = _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, ellsin, edgesin, rnorm, los_vector=vlos, infinite=infinite, pbar=pbar, swap=swap)
     wmat = np.array(wmat)
     observable, start = [], 0
     for ill, ell in enumerate(ells):
         observable.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=jnp.zeros_like(bin.xavg), num_shotnoise=jnp.zeros_like(bin.xavg), norm=jnp.ones_like(bin.xavg) * norm[ill], ell=ell))
         stop = start + observable[-1].size
-        wmat[start:stop] = wmat[start:stop].real if ell % 2 == 0 else wmat[start:stop].imag
+        # meshes swapped (endpoint line of sight): conjugate, as compute_mesh2_spectrum, i.e. flip the sign of odd multipoles
+        wmat[start:stop] = wmat[start:stop].real if ell % 2 == 0 else (-1 if swap else 1) * wmat[start:stop].imag
         start = stop
     wmat = wmat.real
     observable = Mesh2SpectrumPoles(observable)
@@ -1764,7 +1791,9 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
     kin = jnp.mean(edgesin, axis=-1)
     theory = [Mesh2SpectrumPole(k=kin, k_edges=edgesin, num_raw=jnp.zeros_like(kin)) for _ in ellsin]
     kw = dict(ells=list(ellsin))
-    if isinstance(ellsin[0], tuple):  # ell, wide-angle order
+    if vlos is None and theory_los == 'local':  # ell or (ell1, ell2), see _get_local_theory_coefficients
+        pass
+    elif isinstance(ellsin[0], tuple):  # ell, wide-angle order
         kw = dict(ells=[ell[0] for ell in ellsin], wa_orders=[ell[1] for ell in ellsin])
     theory = ObservableTree(theory, **kw)
     return WindowMatrix(observable=observable, theory=theory, value=wmat)
@@ -1793,7 +1822,8 @@ def compute_mesh2_spectrum_mean(*meshes: RealMeshField | ComplexMeshField | Mesh
         - an :class:`ObservableTree` or :class:`Mesh2SpectrumPoles`.
 
         For a local line of sight, append the theory line of sight, ``(theory, 'firstpoint')`` (default) or
-        ``(theory, 'local')``.
+        ``(theory, 'local')``; then keys are either the plane-parallel multipoles :math:`\ell \in \{0, 2, 4\}`, or pairs
+        :math:`(\ell_1, \ell_2)`, see :func:`compute_mesh2_spectrum_window`.
     bin : BinMesh2SpectrumPoles
         Output binning.
     los : str, array, default='z'
@@ -1846,6 +1876,8 @@ def compute_mesh2_spectrum_mean(*meshes: RealMeshField | ComplexMeshField | Mesh
     for ell, pole in poles.items():
         if theory_los == 'firstpoint':
             theory_ells.append(ell if isinstance(ell, tuple) else (ell, 0))
+        elif theory_los == 'local':  # ell or (ell1, ell2), see _get_local_theory_coefficients
+            theory_ells.append(ell)
         else:
             if isinstance(ell, tuple):
                 if ell[1]: raise ValueError(f'wide-angle order {ell[1]} requires the first-point theory line of sight')
@@ -1871,12 +1903,13 @@ def compute_mesh2_spectrum_mean(*meshes: RealMeshField | ComplexMeshField | Mesh
     # normalization of the window with norm = the mesh norm: the window applied to the theory is the spectrum value
     unit_rnorm = jnp.ones(len(ells), dtype=rdtype) / mattrs.meshsize.prod(dtype=rdtype)
     wmat = _compute_mesh2_spectrum_window_mesh(theory_los, mattrs, selections, bin, theory_ells, theory_edges, unit_rnorm,
-                                               los_vector=vlos, infinite=infinite, theory_values=columns, memory_margin=0.7, max_groups_per_pass=1)
+                                               los_vector=vlos, infinite=infinite, theory_values=columns, memory_margin=0.7, max_groups_per_pass=1, swap=swap)
     value = np.asarray(wmat).sum(axis=-1)  # the contributions of the theory multipoles add up
     spectrum, start = [], 0
     for ell in ells:
         stop = start + len(bin.xavg)
-        num = (value[start:stop].real if ell % 2 == 0 else value[start:stop].imag) * norm
+        # meshes swapped (endpoint line of sight): conjugate, as compute_mesh2_spectrum, i.e. flip the sign of odd multipoles
+        num = (value[start:stop].real if ell % 2 == 0 else (-1 if swap else 1) * value[start:stop].imag) * norm
         spectrum.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=num, num_shotnoise=jnp.zeros_like(num),
                                           norm=jnp.ones_like(bin.xavg) * norm, volume=mattrs.kfun.prod() * bin.nmodes, ell=ell, attrs=attrs))
         start = stop
