@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, get_sharding_mesh, BinMeshNorm,
 compute_normalization, compute_box_normalization, split_particles, __format_meshes, _gather_mpi, get_mpicomm)
-from .mesh2 import _get_los_vector
+from .mesh2 import _get_los_vector, _get_window_quadrature_nodes
 from .types import Mesh3SpectrumPole, Mesh3SpectrumPoles, Mesh3CorrelationPole, Mesh3CorrelationPoles, ObservableLeaf, ObservableTree, WindowMatrix
 from .utils import real_gaunt, get_legendre, get_spherical_jn, get_Ylm, get_Ylm_all, wigner_3j, wigner_9j, register_pytree_dataclass
 
@@ -1550,6 +1550,13 @@ def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin:
         and some none at all (with 1024 points per axis, 0.7 nodes per bin of :math:`\\Delta k = 0.0025` at :math:`k = 0.2`): the
         window rows then alternate, and some theory bins get no weight. The top hat is exact at any node density.
         ``'cubic'``: average the FFTlog output onto the output bins with a cubic spline instead of a linear one.
+        ``'quadrature'``: no FFTlog. The window is separable per leg: each element is
+        :math:`\\int ds_1 s_1^2 \\int ds_2 s_2^2\\, \\bar{j}_{\\ell_1, o_1}(s_1) T_{\\ell'_1, i_1}(s_1)\\, Q(s_1, s_2)\\, \\bar{j}_{\\ell_2, o_2}(s_2) T_{\\ell'_2, i_2}(s_2)`,
+        with :math:`T` the theory bin's top hat (as with ``'tophat'``) and :math:`\\bar{j}` the :math:`k^2`-weighted average of :math:`j_\\ell(ks)` over
+        the output bin, both analytic, on Gauss-Legendre nodes per leg (pieces geometric at small :math:`s`, then linear, no longer than half
+        the period of the fastest oscillation, :math:`\\pi / (k_{\\rm max} + k'_{\\rm max})`, up to the largest :math:`s` where the window is
+        non-zero); only :math:`Q(s_1, s_2)` (smooth) is interpolated onto them, by a cubic spline in :math:`\\ln s` along each leg. No FFTlog
+        node density to choose, no aliasing of the top hats at large :math:`s`; ``batch_size`` is then unused.
 
     Returns
     -------
@@ -1747,7 +1754,7 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
     window_has_wa = 'wa_orders' in window.labels(return_type='keys')
     window_labels = window.labels(return_type='flatten')
 
-    def get_w_rect_label(q, wain):
+    def get_w_label(q, wain):
         r"""Label of the window multipole a term reads, and whether it comes in transposed.
 
         :math:`Q^{(n_1, n_2)}_{\ell_1\ell_2L}(r_1, r_2) = Q^{(n_2, n_1)}_{\ell_2\ell_1L}(r_2, r_1)`: a transposed read
@@ -1767,13 +1774,13 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
         if kw_transpose in window_labels: return kw_transpose, True
         return kw, False
 
-    def has_w_rect(q, wain):
+    def has_w(q, wain):
         """Whether ``window`` carries this multipole at all; absent ones contribute exactly zero."""
-        kw, _ = get_w_rect_label(q, wain)
+        kw, _ = get_w_label(q, wain)
         return kw in window_labels
 
-    def get_w_rect(q, wain):
-        kw, transpose = get_w_rect_label(q, wain)
+    def get_w(q, wain):
+        kw, transpose = get_w_label(q, wain)
         if kw in window_labels:
             value = window.get(**kw).value().real
             if transpose:
@@ -1785,7 +1792,7 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
 
     def get_kernel(terms):
         """Window kernel sum coeff Q^{(n1, n2)}_w(r1, r2) r1^n1 r2^n2 of a list of (w, (n1, n2), coeff) terms."""
-        return sum(coeff * get_w_rect(q, n) * s_window[0][:, None]**n[0] * s_window[1][None, :]**n[1] for q, n, coeff in terms)
+        return sum(coeff * get_w(q, n) * s_window[0][:, None]**n[0] * s_window[1][None, :]**n[1] for q, n, coeff in terms)
 
     def axis_basis_matrices(edges, k_axes, kind, nsub=1):
         """Per-axis (separable) replacement for the sharp tophat/read: build,
@@ -1867,6 +1874,35 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
             matrices.append(BesselIntegral(unique_edges, jnp.asarray(s_axes[d]), ell=ells[d], edges=True, method='exact', mode='backward').w)
         return matrices
 
+    if 'quadrature' in flags:
+        from .utils import get_spherical_jn_tophat_integral
+
+        def axis_unique_edges(edges):
+            """Per axis, the distinct bin edges (n_unique, 2) and the index of each bin's (nbins, ndim) among them."""
+            edges = np.asarray(edges)
+            centers = edges.mean(axis=-1)
+            index, unique = np.empty(centers.shape, dtype=np.int64), []
+            for axis in range(centers.shape[-1]):
+                _, first_idx, inverse = np.unique(centers[:, axis], return_index=True, return_inverse=True)
+                index[:, axis] = inverse
+                unique.append(edges[first_idx, axis, :])
+            return index, unique
+
+        quad_index_in, quad_edges_in = axis_unique_edges(edgesin)
+        quad_index_out, quad_edges_out = axis_unique_edges(bin.edges)
+        kmax = max(edges.max() for edges in quad_edges_in) + max(edges.max() for edges in quad_edges_out)
+        window_values = [np.abs(np.asarray(pole.value().real)) for pole in window]
+        quad_nodes, quad_weights, quad_interp = [], [], []
+        for axis in range(2):
+            swindow = np.asarray(s_window[axis])
+            # envelope of the window multipoles along this leg, each relative to its maximum
+            profile = np.max([value.max(axis=1 - axis) / value.max() for value in window_values if value.max() > 0.], axis=0)
+            nodes, weights = _get_window_quadrature_nodes(swindow, profile, kmax)
+            quad_nodes.append(jnp.asarray(nodes))
+            quad_weights.append(jnp.asarray(weights))
+            # Q along this leg onto the nodes: cubic spline in ln s through the window's own s nodes
+            quad_interp.append(matrix_spline_interp(np.log(swindow), np.log(nodes), interp_order=3))
+
     wmat_tmp = {}
 
     def make_pbar(total):
@@ -1911,44 +1947,65 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
             # brute-force, multipole-free convolution (claude_window_b202_ellwmax/brute_window.py).
             sign_out = -1. if ell[0] % 2 else 1.
 
-            def convolve(idx, swap=False, sign_in=1., tophat_axes=None):
-                idx_axes = (index_in_swap if swap else index_in)[idx]
-                if tophat_axes is not None:
-                    # the theory bin's top hat on each leg, analytically, on the window's s grid
-                    correlation = sign_in * tophat_axes[0][:, idx_axes[0]][:, None] * tophat_axes[1][:, idx_axes[1]][None, :]
-                else:
-                    theory = Min_axes[0][:, idx_axes[0]][:, None] * Min_axes[1][:, idx_axes[1]][None, :]
-                    correlation = sign_in * to_correlation(theory)[1]
-                correlation = correlation * Qs
-                # Separable output rebin: Mout_axes[d] is small
-                # (n_unique_axis, n_k_axis), so this never materializes
-                # a (nbins1 x nbins2, n_k1 x n_k2) dense tensor -- only
-                # the same (n_k1, n_k2) grid tophat/read already used.
-                rebinned = Mout_axes[0] @ (sign_out * to_spectrum(correlation)[1]) @ Mout_axes[1].T
-                return rebinned[index_out[:, 0], index_out[:, 1]]
+            if 'quadrature' in flags:
+                # Per leg d: output side, the k^2-weighted average of j_ell_d(k s) over each distinct output bin, with the forward
+                # convention 4 pi (-1)^(ell // 2) of CorrelationToSpectrum, times the quadrature weights (incl. s^2), (nquad_d, n_out_d)
+                jout = [quad_weights[d][:, None] * (-1)**(ell[d] // 2) * get_spherical_jn_tophat_integral(ell[d])(quad_nodes[d], jnp.asarray(quad_edges_out[d]))
+                        / (1. / 3. * (quad_edges_out[d][:, 1]**3 - quad_edges_out[d][:, 0]**3)) for d in range(2)]
+                tmp = jnp.zeros(shape=(len(kout), len(edgesin)))
+                for ellt, swap, wcoeffs in passes[ellin, wain, ell]:
+                    Qs = jnp.broadcast_to(get_kernel(wcoeffs), tuple(len(s) for s in s_window))
+                    Qquad = quad_interp[0] @ Qs @ quad_interp[1].T  # (nquad_0, nquad_1)
+                    # theory side: top hat of each distinct theory bin of leg d, for theory leg multipole ellt[d], (nquad_d, n_in_d);
+                    # with swap, leg d reads the theory bin's other leg (the theory grid is symmetric), as in convolve below
+                    tophat = [BesselIntegral(jnp.asarray(quad_edges_in[d]), quad_nodes[d], ell=ellt[d], edges=True, method='exact', mode='backward').w for d in range(2)]
+                    index_in = quad_index_in[:, ::-1] if swap else quad_index_in
+                    # leg 0 contracted with Q for each distinct output bin of leg 0: (n_out_0, n_in_0, nquad_1)
+                    leg0 = jnp.einsum('no,ni,nm->oim', jout[0], tophat[0], Qquad)
+                    # then leg 1, for each output bin: (nbins_out, n_in_0, n_in_1)
+                    full = jnp.einsum('bim,mb,mj->bij', leg0[quad_index_out[:, 0]], jout[1][:, quad_index_out[:, 1]], tophat[1])
+                    sign_in = -1. if ellt[0] % 2 else 1.
+                    tmp += sign_out * sign_in * full[:, index_in[:, 0], index_in[:, 1]]
+                    progress.update(1)
+            else:
+                def convolve(idx, swap=False, sign_in=1., tophat_axes=None):
+                    idx_axes = (index_in_swap if swap else index_in)[idx]
+                    if tophat_axes is not None:
+                        # the theory bin's top hat on each leg, analytically, on the window's s grid
+                        correlation = sign_in * tophat_axes[0][:, idx_axes[0]][:, None] * tophat_axes[1][:, idx_axes[1]][None, :]
+                    else:
+                        theory = Min_axes[0][:, idx_axes[0]][:, None] * Min_axes[1][:, idx_axes[1]][None, :]
+                        correlation = sign_in * to_correlation(theory)[1]
+                    correlation = correlation * Qs
+                    # Separable output rebin: Mout_axes[d] is small
+                    # (n_unique_axis, n_k_axis), so this never materializes
+                    # a (nbins1 x nbins2, n_k1 x n_k2) dense tensor -- only
+                    # the same (n_k1, n_k2) grid tophat/read already used.
+                    rebinned = Mout_axes[0] @ (sign_out * to_spectrum(correlation)[1]) @ Mout_axes[1].T
+                    return rebinned[index_out[:, 0], index_out[:, 1]]
 
-            tmp = jnp.zeros(shape=(len(kout), len(edgesin)))
-            # fftlog
-            # lowring=False, xy=1: align the transforms' grids exactly. Every ellwmax > 0 coupling
-            # here transforms forward (ellin) and back (ell) at different orders, and with per-kernel low-ringing offsets the
-            # window would be multiplied on a grid shifted by up to one spacing from where
-            # the correlation actually lives.
-            to_spectrum = CorrelationToSpectrum(s=tuple(next(iter(window)).coords().values()), ell=ell, check_level=1, minfolds=0, lowring=False, xy=1.)
-            # Sub-nodes, fixed at their converged values: 16 Gauss-Legendre per theory bin per axis build the theory basis,
-            # 8 refine the output-bin average. The multipoles B_{l1 l2 L}(k1, k2) bin only two legs, and the output measure
-            # k1^2 k2^2 factorizes, so the separable `rebin` already gives the exact 2-D output-bin average.
-            index_in, Min_axes = axis_basis_matrices(edgesin, to_spectrum.k, kind='spline', nsub=16)
-            index_in_swap = index_in[:, ::-1]
-            index_out, Mout_axes = axis_basis_matrices(bin.edges, to_spectrum.k, kind='rebin', nsub=8)
+                tmp = jnp.zeros(shape=(len(kout), len(edgesin)))
+                # fftlog
+                # lowring=False, xy=1: align the transforms' grids exactly. Every ellwmax > 0 coupling
+                # here transforms forward (ellin) and back (ell) at different orders, and with per-kernel low-ringing offsets the
+                # window would be multiplied on a grid shifted by up to one spacing from where
+                # the correlation actually lives.
+                to_spectrum = CorrelationToSpectrum(s=tuple(next(iter(window)).coords().values()), ell=ell, check_level=1, minfolds=0, lowring=False, xy=1.)
+                # Sub-nodes, fixed at their converged values: 16 Gauss-Legendre per theory bin per axis build the theory basis,
+                # 8 refine the output-bin average. The multipoles B_{l1 l2 L}(k1, k2) bin only two legs, and the output measure
+                # k1^2 k2^2 factorizes, so the separable `rebin` already gives the exact 2-D output-bin average.
+                index_in, Min_axes = axis_basis_matrices(edgesin, to_spectrum.k, kind='spline', nsub=16)
+                index_in_swap = index_in[:, ::-1]
+                index_out, Mout_axes = axis_basis_matrices(bin.edges, to_spectrum.k, kind='rebin', nsub=8)
 
-            for ellt, swap, wcoeffs in passes[ellin, wain, ell]:
-                Qs = get_kernel(wcoeffs)
-                to_correlation = SpectrumToCorrelation(k=to_spectrum.k, ell=ellt, minfolds=0, lowring=False, xy=1.)
-                tophat_axes = axis_tophat_matrices(edgesin, s_window, ellt[:2]) if 'tophat' in flags else None
-                term = jax.lax.map(partial(convolve, swap=swap, sign_in=-1. if ellt[0] % 2 else 1., tophat_axes=tophat_axes), jnp.arange(edgesin.shape[0]), batch_size=batch_size).T
-                if pbar: jax.block_until_ready(term)
-                tmp += term
-                progress.update(1)
+                for ellt, swap, wcoeffs in passes[ellin, wain, ell]:
+                    Qs = get_kernel(wcoeffs)
+                    to_correlation = SpectrumToCorrelation(k=to_spectrum.k, ell=ellt, minfolds=0, lowring=False, xy=1.)
+                    tophat_axes = axis_tophat_matrices(edgesin, s_window, ellt[:2]) if 'tophat' in flags else None
+                    term = jax.lax.map(partial(convolve, swap=swap, sign_in=-1. if ellt[0] % 2 else 1., tophat_axes=tophat_axes), jnp.arange(edgesin.shape[0]), batch_size=batch_size).T
+                    if pbar: jax.block_until_ready(term)
+                    tmp += term
+                    progress.update(1)
 
             wmat_tmp[ellin, wain].append(tmp)
 

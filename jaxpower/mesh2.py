@@ -874,8 +874,27 @@ def get_smooth2_window_bin_attrs(ells, ellsin=3, return_ellsin: bool=False, wide
     return ellw
 
 
+def _get_window_quadrature_nodes(s, profile, kmax, nquad=6, dlnsmin=0.05):
+    r"""
+    Gauss-Legendre nodes and weights (with :math:`s^2`) along one separation axis of the ``'quadrature'`` smooth windows
+    (:func:`compute_smooth2_spectrum_window`, :func:`compute_smooth3_spectrum_window`), from ``s[0]`` to the largest :math:`s` where
+    ``profile`` (the window's envelope on the grid ``s``, relative to its maximum) exceeds :math:`10^{-10}`: ``nquad`` nodes per piece,
+    the pieces geometric (:math:`\Delta \ln s =` ``dlnsmin``) while narrower than half the period of the fastest oscillation of the
+    integrand, :math:`\pi / k_{\rm max}` (``kmax``: the largest output plus theory :math:`k`), then linear, no wider than that.
+    """
+    s = np.asarray(s)
+    smax = s[min(np.flatnonzero(profile > 1e-10)[-1] + 1, s.size - 1)]
+    step = np.pi / kmax
+    sswitch = min(step / (np.exp(dlnsmin) - 1.), smax)
+    bounds = np.exp(np.arange(np.log(s[0]), np.log(sswitch), dlnsmin))
+    bounds = np.concatenate([bounds, np.linspace(sswitch, smax, max(int(np.ceil((smax - sswitch) / step)), 1) + 1)])
+    from .pt import integration
+    integ = integration(bounds[:-1, None], bounds[1:, None], size=nquad)  # (npiece, nquad)
+    return integ.x().ravel(), (integ.w * integ.x()**2).ravel()  # s^2 ds of the Hankel transforms
+
+
 def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=None, bin: BinMesh2SpectrumPoles=None, flags=('fftlog',),
-                                    ninsub: int=1, noutsub: int=1, batch_size=None, wide_angle: bool=False) -> WindowMatrix:
+                                    batch_size=None, wide_angle: bool=False, **kwargs) -> WindowMatrix:
     """
     Compute the "smooth" (no binning effect) power spectrum window matrix.
 
@@ -901,21 +920,14 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         :func:`compute_mesh2_spectrum_window`). ``ninsub`` is then ignored.
         ``'cubic'`` (with ``'fftlog'``): average the FFTlog output onto the output bins through a cubic spline instead of a linear one,
         which smooths a peak a few bins wide less when there are only 1 - 2 FFTlog nodes per output bin.
-    ninsub : int, default=1
-        Theory-side sub-binning (ignored with ``'tophat'``).
-        With ``ninsub = 1`` the theory bin is represented by one spline basis function centred on
-        the bin; with ``ninsub > 1`` the spline nodes are refined to ``ninsub`` Gauss-Legendre
-        points per bin and combined with :math:`k^2` weights, i.e. the basis is averaged over the
-        bin rather than sampled at its centre. This matters when the theory binning is comparable to the output binning:
-        the cubic basis functions have negative side lobes, and with few nodes (and a bin close to the range
-        boundary) a sharply peaked theory can drive the prediction negative.
-        Prefer a theory binning finer than the output one, e.g. :math:`\\Delta k_{\\rm th} = 0.001` against :math:`\\Delta k_{\\rm obs} = 0.005` -- and use
-        ``ninsub`` when that is not possible.
-    noutsub : int, default=1
-        Output-side sub-binning: average the prediction over each output bin using
-        ``noutsub`` Gauss-Legendre points weighted by :math:`k^2`, instead of evaluating at the
-        bin's representative :math:`k`. A :math:`k^2`-weighted bin average is already applied
-        through ``matrix_rebin``, so this mainly refines it.
+        ``'quadrature'`` (in place of ``'fftlog'``): no FFTlog. Each window element is the 1D integral
+        :math:`(-1)^{\\ell // 2}\\, 4 \\pi \\int ds\\, s^2\\, \\bar{j}_{\\ell, o}(s)\\, Q(s)\\, T_{\\ell', i}(s)`, with :math:`T_{\\ell', i}` the top hat of
+        theory bin :math:`i` (as with ``'tophat'``) and :math:`\\bar{j}_{\\ell, o}` the :math:`k^2`-weighted average of :math:`j_\\ell(ks)` over
+        output bin :math:`o`, both analytic; only :math:`Q(s)` (smooth) is interpolated, by a cubic spline in :math:`\\ln s` through
+        ``window``'s own :math:`s` grid (any grid, not necessarily log-spaced), onto Gauss-Legendre nodes (geometric pieces at small :math:`s`,
+        then linear ones no longer than half the period of the fastest oscillation of the integrand, :math:`\\pi / (k_{\\rm max} + k'_{\\rm max})`,
+        up to the largest :math:`s` where the window is non-zero). Both sides are then exact top hats: no FFTlog node density to choose, and no
+        aliasing of the top hats at large :math:`s`. The FFTlog options of ``kwargs`` are then ignored.
     batch_size : int, optional
         Size of the batch for each step to execute in parallel.
     wide_angle : bool, default=False
@@ -926,38 +938,37 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         ``window`` must then carry ``wa_orders`` 0 and 1, the latter (odd multipoles) computed with the line-of-sight leg
         weighted by :math:`1 / x` (see :func:`get_smooth2_window_bin_attrs` with ``wide_angle=True``).
         Only the geometric line-of-sight change is included, as in ``pypower``.
+    kwargs : dict
+        Options of the FFTlog path:
+
+        - ``ninsub`` (int, default 1): theory-side sub-binning (ignored with ``'tophat'``).
+          With ``ninsub = 1`` the theory bin is represented by one spline basis function centred on
+          the bin; with ``ninsub > 1`` the spline nodes are refined to ``ninsub`` Gauss-Legendre
+          points per bin and combined with :math:`k^2` weights, i.e. the basis is averaged over the
+          bin rather than sampled at its centre. This matters when the theory binning is comparable to the output binning:
+          the cubic basis functions have negative side lobes, and with few nodes (and a bin close to the range
+          boundary) a sharply peaked theory can drive the prediction negative.
+          Prefer a theory binning finer than the output one, e.g. :math:`\\Delta k_{\\rm th} = 0.001` against :math:`\\Delta k_{\\rm obs} = 0.005` -- and use
+          ``ninsub`` when that is not possible.
+        - ``noutsub`` (int, default 1): output-side sub-binning: average the prediction over each output bin using
+          ``noutsub`` Gauss-Legendre points weighted by :math:`k^2`, instead of evaluating at the
+          bin's representative :math:`k`. A :math:`k^2`-weighted bin average is already applied
+          through ``matrix_rebin``, so this mainly refines it.
 
     Returns
     -------
     wmat : WindowMatrix
     """
     from .utils import BesselIntegral
-
-    def _sub_nodes(edges, nsub, k2=True):
-        """Gauss-Legendre nodes and measure inside each bin: (nbin, nsub) each.
-
-        ``k2`` includes the :math:`k^2` measure. That belongs to the output side alone, where the
-        estimator averages over the modes in a shell and the mode density goes as :math:`k^2`.
-        It has no place on the theory side: there the sub-nodes only refine a basis that must
-        stay a partition of unity, so that a theory constant across the bin is represented
-        exactly. Weighting those by :math:`k^2` would tilt the basis within each bin and break
-        that, biasing wide or steeply varying bins.
-        """
-        edges = np.asarray(edges)
-        if edges.ndim == 1: edges = np.column_stack([edges[:-1], edges[1:]])
-        u, wu = np.polynomial.legendre.leggauss(nsub)
-        lo, hi = edges[:, 0][:, None], edges[:, 1][:, None]
-        k = 0.5 * (hi - lo) * (u[None, :] + 1.) + lo
-        w = 0.5 * (hi - lo) * wu[None, :]
-        if k2: w = w * k**2
-        return k, w
+    ninsub, noutsub = kwargs.pop('ninsub', 1), kwargs.pop('noutsub', 1)
+    if kwargs: raise TypeError(f'unexpected arguments {list(kwargs)}')
     ells = bin.ells
 
     if isinstance(edgesin, ObservableTree):
         ellsin = edgesin.ells
         if 'wa_orders' in edgesin.labels(return_type='keys'):
             ellsin = [(ell, wa) for ell, wa in zip(edgesin.ells, edgesin.wa_orders)]
-        edgesin = next(iter(edgesin)).edges('k')
+        edgesin = jnp.asarray(next(iter(edgesin)).edges('k'))  # jnp: indexed by a traced bin index in the 'tophat' FFTlog path
 
     elif edgesin.ndim != 2:
         edgesin = jnp.column_stack([edgesin[:-1], edgesin[1:]])
@@ -968,6 +979,16 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
 
     wmat_tmp = {}
     interp_order = 1
+
+    if 'quadrature' in flags:
+        from .utils import get_spherical_jn_tophat_integral
+        swindow = np.asarray(next(iter(window)).coords('s'))
+        out_edges = np.asarray(bin.edges)
+        if out_edges.ndim == 1: out_edges = np.column_stack([out_edges[:-1], out_edges[1:]])
+        # envelope of the window multipoles, each relative to its maximum
+        profile = np.max([np.abs(np.asarray(pole.value())) / np.abs(np.asarray(pole.value())).max() for pole in window if np.any(pole.value())], axis=0)
+        squad, wquad = _get_window_quadrature_nodes(swindow, profile, out_edges.max() + float(jnp.max(edgesin)))
+        squad, wquad = jnp.asarray(squad), jnp.asarray(wquad)
 
     for ellin, wain in ellsin:
         wmat_tmp[ellin, wain] = []
@@ -987,72 +1008,87 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
             swindow = next(iter(window)).coords('s')
             Qs = sum(coeff * get_w(q, n) * swindow**n for q, n, coeff in get_window_coeffs(ell, (ellin, wain), wide_angle=wide_angle))
 
-            from .fftlog import SpectrumToCorrelation, CorrelationToSpectrum
-            from .cov2 import matrix_spline_interp, matrix_rebin
-            to_spectrum = CorrelationToSpectrum(s=next(iter(window)).coords('s'), ell=ell, check_level=1, lowring=False)
-            to_correlation = SpectrumToCorrelation(k=to_spectrum.k, ell=ellin, lowring=False)
-
-            # Smooth replacements for the sharp input/output binning:
-            # theory: instead of a raw 0/1 mask sampled at to_spectrum.k
-            # (crude/aliased when to_spectrum.k is coarse relative to an
-            # input bin -- a bin can even catch zero fftlog nodes), use
-            # the same spline-basis-function construction matrix_rebin
-            # uses internally (interpolate a unit spike at each input
-            # bin's center, extended to to_spectrum.k by a linear spline
-            # -- Min[:, idx] is that bin's basis function).
-            # out: instead of jnp.interp at kout's bin centers, properly
-            # bin-average (weighted by k^2) onto kout's actual edges via
-            # matrix_rebin, as done throughout cov2.py/cov3.py.
-            #
-            # interp_order=1, not 3. A cubic spline basis rings.
-            if ninsub > 1:
-                # Refine the spline nodes to ninsub Gauss-Legendre points per input bin: the
-                # basis is then the bin average rather than a single function centred on the
-                # bin. This was introduced to suppress the cubic basis's negative side lobes
-                # for a sharply peaked theory; with the linear basis there are no side lobes
-                # to suppress, so it now only supplies the bin average itself.
-                # k2=False: no k^2 measure on the theory side -- the sub-nodes refine a basis
-                # that has to stay a partition of unity (see _sub_nodes), unlike the output
-                # side where the k^2 mode density is physical.
-                _kin, _ = _sub_nodes(edgesin, ninsub, k2=False)
-                _M = matrix_spline_interp(jnp.asarray(_kin.ravel()), to_spectrum.k, interp_order=interp_order)
-                # Sum the refined basis functions of each bin, rather than averaging them: the
-                # spline basis on the refined node set is a partition of unity over every node
-                # (sum_nodes M = 1) . Summing keeps sum_j Min[:, j] = 1,
-                # and a theory constant across the bin is then represented exactly.
-                Min = jnp.sum(_M.reshape(_M.shape[0], *_kin.shape), axis=-1)
-                kin_centers = jnp.mean(edgesin, axis=-1)
+            if 'quadrature' in flags:
+                from scipy.interpolate import make_interp_spline
+                # Q(s), smooth, onto the quadrature nodes: cubic spline in ln s through the window's own nodes
+                Qs = np.broadcast_to(np.asarray(Qs), swindow.shape)
+                Qquad = jnp.asarray(make_interp_spline(np.log(np.asarray(swindow)), Qs, k=3)(np.log(np.asarray(squad))))
+                # output side: k^2-weighted average of j_ell(k s) over each output bin, (nquad, nout)
+                jout = get_spherical_jn_tophat_integral(ell)(squad, jnp.asarray(out_edges)) / (4. / 3. * np.pi * (out_edges[:, 1]**3 - out_edges[:, 0]**3))
+                # theory side: the theory bin's top hat in configuration space, (nquad, nin), as with 'tophat'
+                tophat = BesselIntegral(edgesin, squad, ell=ellin, edges=True, method='exact', mode='backward').w
+                # forward transform convention of CorrelationToSpectrum, 4 pi (-1)^(ell // 2) int ds s^2 j_ell(k s) xi(s)
+                tmp = (-1)**(ell // 2) * 4. * np.pi * (jout * (wquad * Qquad)[:, None]).T @ tophat
             else:
-                kin_centers = jnp.mean(edgesin, axis=-1)
-                Min = matrix_spline_interp(kin_centers, to_spectrum.k, interp_order=interp_order)
-            # matrix_spline_interp extrapolates via the spline's own
-            # boundary polynomial pieces outside [kin_centers.min(),
-            # kin_centers.max()] -- to_spectrum.k typically spans a much
-            # wider (log-spaced) range than the input bins, and cubic
-            # extrapolation over that gap explodes.
-            in_range = (to_spectrum.k >= edgesin.min()) & (to_spectrum.k <= edgesin.max())
-            Min = Min * in_range[:, None]
-            if noutsub > 1:
-                # explicit k^2-weighted Gauss-Legendre average over each output bin
-                _kout, _wout = _sub_nodes(bin.edges, noutsub)
-                _I = matrix_spline_interp(to_spectrum.k, jnp.asarray(_kout.ravel()), interp_order=3 if 'cubic' in flags else interp_order)
-                _w = jnp.asarray(_wout / _wout.sum(axis=-1, keepdims=True))
-                Mout = jnp.einsum('bs,bsk->bk', _w, _I.reshape(*_kout.shape, _I.shape[-1]))
-            else:
-                Mout = matrix_rebin(bin.edges, to_spectrum.k, wt=to_spectrum.k**2, interp_order=3 if 'cubic' in flags else interp_order)
+                from .fftlog import SpectrumToCorrelation, CorrelationToSpectrum
+                from .cov2 import matrix_spline_interp, matrix_rebin
+                from .pt import integration
+                to_spectrum = CorrelationToSpectrum(s=next(iter(window)).coords('s'), ell=ell, check_level=1, lowring=False)
+                to_correlation = SpectrumToCorrelation(k=to_spectrum.k, ell=ellin, lowring=False)
 
-            def convolve(idx):
-                if 'tophat' in flags:
-                    # the theory bin's top hat in configuration space, analytically, on the window's s grid
-                    correlation = BesselIntegral(edgesin[idx][None, :], swindow, ell=ellin, edges=True, method='exact', mode='backward').w[..., 0]
+                # Smooth replacements for the sharp input/output binning:
+                # theory: instead of a raw 0/1 mask sampled at to_spectrum.k
+                # (crude/aliased when to_spectrum.k is coarse relative to an
+                # input bin -- a bin can even catch zero fftlog nodes), use
+                # the same spline-basis-function construction matrix_rebin
+                # uses internally (interpolate a unit spike at each input
+                # bin's center, extended to to_spectrum.k by a linear spline
+                # -- Min[:, idx] is that bin's basis function).
+                # out: instead of jnp.interp at kout's bin centers, properly
+                # bin-average (weighted by k^2) onto kout's actual edges via
+                # matrix_rebin, as done throughout cov2.py/cov3.py.
+                #
+                # interp_order=1, not 3. A cubic spline basis rings.
+                if ninsub > 1:
+                    # Refine the spline nodes to ninsub Gauss-Legendre points per input bin: the
+                    # basis is then the bin average rather than a single function centred on the
+                    # bin. This was introduced to suppress the cubic basis's negative side lobes
+                    # for a sharply peaked theory; with the linear basis there are no side lobes
+                    # to suppress, so it now only supplies the bin average itself.
+                    # No k^2 measure on the theory side: the sub-nodes refine a basis that has to stay a
+                    # partition of unity, so that a theory constant across the bin is represented exactly
+                    # (k^2 would tilt the basis within each bin), unlike the output side where the k^2 mode
+                    # density is physical.
+                    _kin = integration(edgesin[:, :1], edgesin[:, 1:], size=ninsub).x()  # (nin, ninsub)
+                    _M = matrix_spline_interp(jnp.asarray(_kin.ravel()), to_spectrum.k, interp_order=interp_order)
+                    # Sum the refined basis functions of each bin, rather than averaging them: the
+                    # spline basis on the refined node set is a partition of unity over every node
+                    # (sum_nodes M = 1) . Summing keeps sum_j Min[:, j] = 1,
+                    # and a theory constant across the bin is then represented exactly.
+                    Min = jnp.sum(_M.reshape(_M.shape[0], *_kin.shape), axis=-1)
+                    kin_centers = jnp.mean(edgesin, axis=-1)
                 else:
-                    theory = Min[:, idx]
-                    correlation = to_correlation(theory)[1]
-                #correlation = (ell == ellin) * correlation
-                correlation = correlation * Qs
-                return Mout @ to_spectrum(correlation)[1]
+                    kin_centers = jnp.mean(edgesin, axis=-1)
+                    Min = matrix_spline_interp(kin_centers, to_spectrum.k, interp_order=interp_order)
+                # matrix_spline_interp extrapolates via the spline's own
+                # boundary polynomial pieces outside [kin_centers.min(),
+                # kin_centers.max()] -- to_spectrum.k typically spans a much
+                # wider (log-spaced) range than the input bins, and cubic
+                # extrapolation over that gap explodes.
+                in_range = (to_spectrum.k >= edgesin.min()) & (to_spectrum.k <= edgesin.max())
+                Min = Min * in_range[:, None]
+                if noutsub > 1:
+                    # explicit k^2-weighted Gauss-Legendre average over each output bin
+                    integ = integration(bin.edges[:, :1], bin.edges[:, 1:], size=noutsub)  # (nout, noutsub)
+                    _kout, _wout = integ.x(), integ.w * integ.x()**2
+                    _I = matrix_spline_interp(to_spectrum.k, jnp.asarray(_kout.ravel()), interp_order=3 if 'cubic' in flags else interp_order)
+                    _w = jnp.asarray(_wout / _wout.sum(axis=-1, keepdims=True))
+                    Mout = jnp.einsum('bs,bsk->bk', _w, _I.reshape(*_kout.shape, _I.shape[-1]))
+                else:
+                    Mout = matrix_rebin(bin.edges, to_spectrum.k, wt=to_spectrum.k**2, interp_order=3 if 'cubic' in flags else interp_order)
 
-            tmp = jax.lax.map(convolve, jnp.arange(edgesin.shape[0]), batch_size=batch_size).T
+                def convolve(idx):
+                    if 'tophat' in flags:
+                        # the theory bin's top hat in configuration space, analytically, on the window's s grid
+                        correlation = BesselIntegral(edgesin[idx][None, :], swindow, ell=ellin, edges=True, method='exact', mode='backward').w[..., 0]
+                    else:
+                        theory = Min[:, idx]
+                        correlation = to_correlation(theory)[1]
+                    #correlation = (ell == ellin) * correlation
+                    correlation = correlation * Qs
+                    return Mout @ to_spectrum(correlation)[1]
+
+                tmp = jax.lax.map(convolve, jnp.arange(edgesin.shape[0]), batch_size=batch_size).T
 
             # Odd-multipole phase. The estimator (compute_mesh2_spectrum) stores the imaginary part of
             # sum delta(x1) delta(x2) L_ell(k.x1) e^{-ik.(x2 - x1)}, i.e. of (-i)^ell 4 pi int s^2 j_ell xi_ell,
