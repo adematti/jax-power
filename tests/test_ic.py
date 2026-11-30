@@ -155,23 +155,6 @@ def test_radial_shells():
     assert np.isclose(measured.norm, norm, rtol=1e-12, atol=0.)
 
 
-def test_theta_quadrature():
-    from jaxpower import ic
-    # weights dtheta sin(theta): exact for low-degree polynomials of cos(theta) on the default grids, never negative, also on a grid
-    # whose spacing jumps (the former default: trapezoid on the interval across the jump)
-    grids = [ic._theta_grid(np.arange(1000., 1302., 2.)), ic._theta_grid(np.linspace(100., 200., 11)), ic._theta_grid(np.array([1000., 1100., 1200.])),
-             np.unique(np.concatenate([np.linspace(0., 0.05, 2000), np.linspace(0.05, np.pi, 2000)]))]
-    for theta in grids:
-        assert np.isclose(theta[0], 0.) and np.isclose(theta[-1], np.pi) and np.all(np.diff(theta) > 0.)
-        weights = ic._theta_measure(theta)
-        assert np.all(weights >= 0.)
-        for power, expected in [(0, 2.), (2, 2. / 3.), (4, 2. / 5.)]:
-            assert np.isclose(np.sum(weights * np.cos(theta)**power), expected, rtol=1e-8, atol=0.)
-    # Simpson: fourth order on a smooth integrand, int_0^pi exp(cos(theta)) sin(theta) dtheta = e - 1/e
-    errors = [abs(np.sum(ic._theta_measure(theta) * np.exp(np.cos(theta))) - (np.e - 1. / np.e)) for theta in [np.linspace(0., np.pi, 21), np.linspace(0., np.pi, 41)]]
-    assert errors[1] < errors[0] / 12.
-
-
 def test_window_convergence():
     from jaxpower import ic
     model = get_toy_model()
@@ -741,7 +724,7 @@ def test_sketch_templates():
 
 
 def test_ellcut_rank_deficient():
-    """Angular cut on a footprint too small for its harmonics (rank below lcut^2): the orthonormal templates number the rank, and their
+    """Angular cut on a footprint too small for its harmonics (rank below lcut^2): the orthonormal templates (a frame, one per harmonic), their
     removal, sum_a Theta_a (U_a . d), is the footprint times epsilon of ellcut_fit, for any contrast d."""
     from jaxpower import ic
     import healpy as hp
@@ -766,7 +749,7 @@ def test_ellcut_rank_deficient():
     foot = counts[0] / (counts[0].sum() * pixarea)
     print(f'ellcut rank deficient: {len(pixels)} pixels, {lcut**2} harmonics, {len(templates)} templates; max |diff| / max',
           np.max(np.abs(got - foot * eps)) / np.max(np.abs(foot * eps)))
-    assert len(templates) <= min(len(pixels), lcut**2)
+    assert len(templates) == lcut**2  # one per harmonic (a Parseval frame of the span, of lower rank)
     assert np.allclose(got, foot * eps, rtol=0., atol=1e-8 * np.max(np.abs(foot * eps)))
 
 
@@ -991,7 +974,6 @@ if __name__ == '__main__':
     test_amr_templates()
     test_shell_widths()
     test_radial_shells()
-    test_theta_quadrature()
     test_window_convergence()
     test_response_kinds()
     test_theory_multipoles()

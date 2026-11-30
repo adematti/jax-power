@@ -1081,6 +1081,28 @@ def legendre_product(*ells):
     raise NotImplementedError('product of 3-legendre polynomials only is implemented')
 
 
+def matrix_linear_interp(x, xp):
+    """
+    Return the matrix ``(x.size, xp.size)`` of linear interpolation from the nodes ``xp`` to the points ``x``, so that
+    ``matrix_linear_interp(x, xp) @ fp`` interpolates the values ``fp`` given at ``xp``. The nodes must increase strictly, which is checked
+    when they are concrete. Below ``xp[0]``, the interpolant takes the first value, and above ``xp[-1]`` it is zero. The result is
+    therefore ``np.interp(np.maximum(x, xp[0]), xp, fp, right=0.)``. ``x``, and ``xp`` too, may be traced.
+    """
+    xp = jnp.asarray(xp, dtype='f8')
+    try:
+        nodes = np.asarray(xp)
+    except jax.errors.TracerArrayConversionError:  # traced nodes are not checked
+        nodes = None
+    if nodes is not None and np.any(np.diff(nodes) <= 0.): raise ValueError('the nodes must be strictly increasing')
+    x = jnp.atleast_1d(jnp.asarray(x, dtype='f8'))
+    below_last = x <= xp[-1]
+    if xp.size == 1: return below_last[:, None] * 1.  # a single node takes its value at and below it
+    ileft = jnp.clip(jnp.searchsorted(xp, x) - 1, 0, xp.size - 2)
+    frac = jnp.clip((x - xp[ileft]) / (xp[ileft + 1] - xp[ileft]), 0., 1.)
+    rows = jnp.arange(x.size)
+    return jnp.zeros((x.size, xp.size)).at[rows, ileft].add(below_last * (1. - frac)).at[rows, ileft + 1].add(below_last * frac)
+
+
 def get_S(ells, z3=False):
     r"""
     Return a function computing the Gaunt-coefficient-weighted triple
