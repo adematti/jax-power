@@ -625,6 +625,176 @@ def compute_fkp2_shotnoise(*fkps: FKPField | ParticleField, bin: BinMesh2Spectru
     return shotnoise
 
 
+@functools.lru_cache(maxsize=None)
+def _get_smooth2_local_window_coeffs(ells: tuple, legs: tuple=((0, 0), (0, 2), (2, 0), (2, 2))):
+    r"""
+    Angular coefficients of the smooth window with the local theory line of sight (:func:`compute_mesh2_correlation_window`,
+    :func:`compute_smooth2_spectrum_window` with ``ellsin=(ellsin, 'local')``).
+
+    For the output multipole :math:`\ell` (first-point line of sight), the theory legs :math:`(\ell_1, \ell_2)` and the order :math:`p`
+    of their product :math:`\mathcal{L}_{\ell_1} \mathcal{L}_{\ell_2} = \sum_p`, the window kernel is
+
+    .. math::
+
+        q_{\ell \ell_1 \ell_2 p}(s) = 4 \pi \sum_{m m_1 m_2 m_p} G(p m_p; \ell_1 m_1; \ell_2 m_2)
+        \langle Y_{\ell m}(\hat{s}) Y_{p m_p}(\hat{s}) (W Y_{\ell m} Y_{\ell_1 m_1} \star W Y_{\ell_2 m_2})(\mathbf{s}) \rangle_s,
+
+    with :math:`G` the real Gaunt coefficients (:func:`utils.real_gaunt`) and :math:`\langle \rangle_s` the average over the shell :math:`s`. Expanding
+    :math:`Y_{\ell m} Y_{\ell_1 m_1} = \sum_{j \mu}` (first leg) and :math:`Y_{\ell m} Y_{p m_p} = \sum_{J M}` (separation), the kernel is a
+    sum over blocks :math:`(j, \ell_2, J)`. Each block is a rotational scalar, the Gaunt tensor :math:`G(j \mu; \ell_2 m_2; J M)` (three angular
+    momenta couple to a scalar in one way only), so that
+
+    .. math::
+
+        q_{\ell \ell_1 \ell_2 p}(s) = 4 \pi \sum_{j J} \lambda \sum_{\mu m_2 M} S[\mu, m_2, M] \langle Y_{J M}(\hat{s}) (W Y_{j \mu} \star W Y_{\ell_2 m_2})(\mathbf{s}) \rangle_s,
+        \quad S = G(j \mu; \ell_2 m_2; J M) / |g_{j \ell_2 J}|,
+
+        \lambda = g_{p \ell_1 \ell_2}\, g_{j \ell \ell_1}\, g_{J \ell p}\, \frac{|g_{j \ell_2 J}|}{g_{j \ell_2 J}}
+        \begin{Bmatrix} \ell_1 & \ell_2 & p \\ J & \ell & j \end{Bmatrix},
+        \quad g_{a b c} = \sqrt{\frac{(2a + 1)(2b + 1)(2c + 1)}{4 \pi}} \begin{pmatrix} a & b & c \\ 0 & 0 & 0 \end{pmatrix},
+
+    the sum over the projections of four Gaunt coefficients giving the 6j symbol (all orders even here, so no phase); :math:`|g_{j \ell_2 J}|`
+    is the norm of the Gaunt tensor.
+
+    Returns
+    -------
+    couplings : dict
+        ``{(j, ell2, J): S}``, ``S`` of shape ``(2 j + 1, 2 ell2 + 1, 2 J + 1)``, unit norm.
+    factors : dict
+        ``{(ell, ell1, ell2, p): {(j, ell2, J): factor}}``: :math:`q_{\ell \ell_1 \ell_2 p} = 4 \pi \sum` factor x block.
+    """
+    from .utils import wigner_3j, _wigner_6j
+
+    def amplitude(a, b, c):
+        return np.sqrt((2 * a + 1) * (2 * b + 1) * (2 * c + 1) / (4. * np.pi)) * wigner_3j(a, b, c, 0, 0, 0)
+
+    couplings, factors = {}, {}
+    for ell, (ell1, ell2) in itertools.product(ells, legs):
+        for p in range(abs(ell1 - ell2), ell1 + ell2 + 1, 2):
+            blocks = {}
+            for j, J in itertools.product(range(abs(ell - ell1), ell + ell1 + 1, 2), range(abs(ell - p), ell + p + 1, 2)):
+                norm = amplitude(j, ell2, J)
+                if abs(norm) < 1e-12: continue  # (j, ell2, J) not a triangle
+                factor = amplitude(p, ell1, ell2) * amplitude(j, ell, ell1) * amplitude(J, ell, p) * np.sign(norm) * _wigner_6j(ell1, ell2, p, J, ell, j)
+                if abs(factor) < 1e-12: continue
+                blocks[j, ell2, J] = float(factor)
+                if (j, ell2, J) not in couplings:
+                    couplings[j, ell2, J] = np.array([[[real_gaunt((j, mu), (ell2, m2), (J, M)) for M in range(-J, J + 1)]
+                                                       for m2 in range(-ell2, ell2 + 1)] for mu in range(-j, j + 1)]) / abs(norm)
+            if blocks: factors[ell, ell1, ell2, p] = blocks
+    return couplings, factors
+
+
+def compute_mesh2_correlation_window(*meshes: RealMeshField | ComplexMeshField, bin: BinMesh2CorrelationPoles=None, ells: tuple=(0, 2, 4),
+                                     ellsin: tuple=(0, 2, 4), los: str | np.ndarray='firstpoint') -> Mesh2CorrelationPoles:
+    r"""
+    Window function of the smooth power spectrum window matrix (:func:`compute_smooth2_spectrum_window`): the configuration-space
+    multipoles of the correlation of the selection functions that the window of the output multipoles ``ells`` needs for the theory ``ellsin``.
+
+    - Global line of sight (``los`` an axis or a vector), or a varying one with the theory along the first point (``ellsin`` the theory
+      multipoles): the multipoles :math:`Q_q(s)` of :func:`compute_mesh2_correlation` that :func:`get_smooth2_window_bin_attrs` lists.
+    - Varying line of sight with the local theory line of sight, ``ellsin=(ellsin, 'local')``: the theory
+      :math:`\sum_{\ell_1, \ell_2 \in \{0, 2\}} A_{\ell_1 \ell_2}(k) \mathcal{L}_{\ell_1}(\hat{k} \cdot \hat{x}_1) \mathcal{L}_{\ell_2}(\hat{k} \cdot \hat{x}_2)`
+      (each galaxy along its own line of sight, as the exact window :func:`compute_mesh2_spectrum_window` with ``ellsin=(ellsin, 'local')``),
+      for the first-point estimator: the scalar blocks :math:`(j, \ell_2, J)` of :func:`_get_smooth2_local_window_coeffs`, the correlation of
+      the first selection weighted by :math:`Y_{j \mu}(\hat{x})` with the second weighted by :math:`Y_{\ell_2 m_2}(\hat{x})`, projected on
+      :math:`Y_{J M}(\hat{s})` and contracted to a scalar (even ``ells`` only); for :func:`compute_smooth2_spectrum_window` with the same
+      ``ellsin`` and ``flags=('quadrature',)``.
+
+    Parameters
+    ----------
+    meshes : RealMeshField or ComplexMeshField
+        Input meshes (the selection functions), the line-of-sight one first.
+    bin : BinMesh2CorrelationPoles
+        Separation binning; its ``ells`` are not used. If ``None``, linear bins of width the cell size, up to half the box size.
+    ells : tuple, default=(0, 2, 4)
+        Output multipoles of the power spectrum.
+    ellsin : tuple, default=(0, 2, 4)
+        Theory multipoles; ``(ellsin, 'local')`` for the local theory line of sight.
+    los : str, array, default='firstpoint'
+        Line of sight of the estimator: 'firstpoint' or 'local' (resp. 'endpoint') for the first (resp. end) point, else 'x', 'y', 'z' or
+        a 3-vector for a global one.
+
+    Returns
+    -------
+    result : Mesh2CorrelationPoles
+        The multipoles :math:`Q_q(s)`, labelled ``ells=q``, or with the local theory line of sight one pole per block, labelled
+        ``ells=(j, ell2, J)``; normalized as :func:`compute_mesh2_correlation`.
+    """
+    meshes, fields = _format_meshes(*meshes)
+    rdtype = meshes[0].real.dtype
+    mattrs = meshes[0].attrs
+    if bin is None:
+        bin = BinMesh2CorrelationPoles(mattrs, edges={'step': mattrs.cellsize.min()}, ells=0)
+    theory_los = 'firstpoint'
+    if isinstance(ellsin, tuple) and len(ellsin) == 2 and isinstance(ellsin[1], str):
+        ellsin, theory_los = ellsin
+    if theory_los not in ['firstpoint', 'local']:
+        raise NotImplementedError(f'theory line of sight {theory_los} not implemented')
+    ells = tuple(ells)
+    _, vlos, swap = _format_los(los, ndim=mattrs.ndim)
+
+    if theory_los == 'firstpoint':
+        # the plane-parallel window multipoles, with mu = s-hat . n for a global line of sight, s-hat . x1-hat for the first point
+        qbin = object.__new__(type(bin))
+        qbin.__dict__.update(bin.__dict__)
+        qbin.__dict__['ells'] = tuple(get_smooth2_window_bin_attrs(ells, ellsin=list(ellsin))['ells'])
+        return compute_mesh2_correlation(*meshes, bin=qbin, los=los)
+
+    norm = mattrs.meshsize.prod(dtype=rdtype) / mattrs.cellsize.prod() * jnp.ones_like(bin.xavg)
+    if vlos is not None:
+        raise ValueError('the local theory line of sight needs a varying line of sight of the estimator (firstpoint, local or endpoint)')
+    if any(ell % 2 for ell in ells):
+        raise NotImplementedError('the local theory line of sight: only even output multipoles')
+    if swap: meshes = meshes[::-1]
+    couplings, _ = _get_smooth2_local_window_coeffs(ells)
+
+    def _2r(mesh):
+        return mesh if isinstance(mesh, RealMeshField) else mesh.c2r()
+
+    rmesh1 = _2r(meshes[0])
+    rmesh2 = rmesh1 if fields[1] == fields[0] else _2r(meshes[1])
+    del meshes
+    xvec = mattrs.rcoords(sparse=True)
+    svec = mattrs.rcoords(kind='separation', sparse=True)
+    kvec = mattrs.kcoords(sparse=True)
+
+    def harmonic(ell, m, vec):
+        return get_Ylm(ell, m, reduced=False, real=True)(*vec)
+
+    # FFTs of the second selection weighted by Y_ell2m2(x-hat), kept for all blocks
+    leg2 = {(ell2, m2): (rmesh2 * harmonic(ell2, m2, xvec)).r2c() for ell2 in sorted({key[1] for key in couplings}) for m2 in range(-ell2, ell2 + 1)}
+    num = {}
+    for j in sorted({key[0] for key in couplings}):
+        # FFTs of the first selection weighted by Y_jmu(x-hat), for the blocks of this j
+        leg1 = {mu: (rmesh1 * harmonic(j, mu, xvec)).r2c() for mu in range(-j, j + 1)}
+        for key in sorted(key for key in couplings if key[0] == j):
+            _, ell2, J = key
+            coupling = couplings[key]
+            accumulator = None
+            for M in range(-J, J + 1):
+                # sum_{mu, m2} S conj(FFT(W Y_jmu)) FFT(W Y_ell2m2): the correlation of the weighted selections, contracted
+                combined = None
+                for mu, m2 in itertools.product(range(-j, j + 1), range(-ell2, ell2 + 1)):
+                    coeff = coupling[mu + j, m2 + ell2, M + J]
+                    if abs(coeff) < 1e-12: continue
+                    term = leg1[mu].conj() * leg2[ell2, m2] * coeff
+                    combined = term if combined is None else combined + term
+                if combined is None: continue
+                if bin.basis == 'bessel':  # projected on Y_JM(k-hat), binned with j_J(k s)
+                    term = combined * harmonic(J, M, kvec)
+                else:  # projected on Y_JM(s-hat) in configuration space
+                    term = combined.c2r() * harmonic(J, M, svec)
+                accumulator = term if accumulator is None else accumulator + term
+            num[key] = bin(accumulator, ell=J, remove_zero=J > 0).real
+        del leg1
+
+    attrs = dict(los=_format_los(los, ndim=mattrs.ndim)[0])
+    correlation = [Mesh2CorrelationPole(s=bin.xavg, s_edges=bin.edges, nmodes=bin.nmodes, num_raw=num[key] / mattrs.cellsize.prod(), norm=norm,
+                                        volume=mattrs.cellsize.prod() * bin.nmodes, ell=key, attrs=attrs) for key in sorted(num)]
+    return Mesh2CorrelationPoles(correlation)
+
+
 def get_wide_angle2_theory_coeffs(ellin: int, wa_order: int=1):
     r"""
     First-order wide-angle children of a theory correlation multipole, for the first-point line of sight.
@@ -906,6 +1076,15 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         Input bin edges.
     ellsin : tuple, optional
         Input multipole orders. Optional when ``edgesin`` is provided.
+        ``(ellsin, 'local')``: the local theory line of sight, as :func:`compute_mesh2_spectrum_window`: the theory
+        :math:`\\sum_{\\ell_1, \\ell_2 \\in \\{0, 2\\}} A_{\\ell_1 \\ell_2}(k) \\mathcal{L}_{\\ell_1}(\\hat{k} \\cdot \\hat{x}_1) \\mathcal{L}_{\\ell_2}(\\hat{k} \\cdot \\hat{x}_2)`,
+        each galaxy along its own line of sight, ``ellsin`` the plane-parallel multipoles (0, 2, 4; :math:`A_{\\ell_1 \\ell_2}` as
+        :func:`_get_local_theory_coefficients`) or leg pairs :math:`(\\ell_1, \\ell_2)`. ``window`` is then the output of
+        :func:`compute_mesh2_correlation_window`, and ``flags`` must be ``('quadrature',)``; the theory multipole :math:`\\ell'`
+        reaches the observed multipoles through the orders :math:`p` of :math:`\\mathcal{L}_{\\ell_1} \\mathcal{L}_{\\ell_2}`, each with its top hat
+        of order :math:`p`. The first-point theory gives the plane-parallel multipoles all to the first galaxy, which lowers the
+        :math:`\\ell > 0` peaks of the window less than the two lines of sight do at the separations of the survey (LRG 0.4 < z < 0.6 NGC:
+        2 -> 2 by 7%, 4 -> 4 by 17%, Kaiser P4 by 1.6% at k = 0.1).
     bin : BinMesh2SpectrumPoles
         Output binning.
     flags : tuple, default=('fftlog',)
@@ -964,16 +1143,31 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
     if kwargs: raise TypeError(f'unexpected arguments {list(kwargs)}')
     ells = bin.ells
 
+    # theory line of sight: the first point, or 'local' with ellsin=(ellsin, 'local'), as compute_mesh2_spectrum_window
+    theory_los = 'firstpoint'
+    if isinstance(ellsin, tuple) and len(ellsin) == 2 and isinstance(ellsin[1], str):
+        ellsin, theory_los = ellsin
+        if theory_los not in ['firstpoint', 'local']:
+            raise NotImplementedError(f'theory line of sight {theory_los} not implemented')
+
     if isinstance(edgesin, ObservableTree):
-        ellsin = edgesin.ells
-        if 'wa_orders' in edgesin.labels(return_type='keys'):
-            ellsin = [(ell, wa) for ell, wa in zip(edgesin.ells, edgesin.wa_orders)]
+        if ellsin is None or theory_los == 'firstpoint':
+            ellsin = edgesin.ells
+            if 'wa_orders' in edgesin.labels(return_type='keys'):
+                ellsin = [(ell, wa) for ell, wa in zip(edgesin.ells, edgesin.wa_orders)]
         edgesin = jnp.asarray(next(iter(edgesin)).edges('k'))  # jnp: indexed by a traced bin index in the 'tophat' FFTlog path
 
     elif edgesin.ndim != 2:
         edgesin = jnp.column_stack([edgesin[:-1], edgesin[1:]])
 
-    ellsin = [ellin if isinstance(ellin, tuple) else (ellin, 0) for ellin in ellsin]
+    if theory_los == 'local':
+        if 'quadrature' not in flags:
+            raise NotImplementedError("the local theory line of sight needs flags=('quadrature',)")
+        if wide_angle:
+            raise ValueError('wide_angle is for the first-point theory line of sight; the local one has the two lines of sight')
+        ellsin = list(ellsin)
+    else:
+        ellsin = [ellin if isinstance(ellin, tuple) else (ellin, 0) for ellin in ellsin]
     #kout = jnp.where(bin.nmodes == 0, 0., bin.xavg)
     kout = bin.xavg
 
@@ -990,7 +1184,44 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         squad, wquad = _get_window_quadrature_nodes(swindow, profile, out_edges.max() + float(jnp.max(edgesin)))
         squad, wquad = jnp.asarray(squad), jnp.asarray(wquad)
 
-    for ellin, wain in ellsin:
+    if theory_los == 'local':
+        from scipy.interpolate import make_interp_spline
+        if any(ell % 2 for ell in ells):
+            raise NotImplementedError('the local theory line of sight: only even output multipoles')
+        _, factors = _get_smooth2_local_window_coeffs(tuple(ells))
+        legs = _get_local_theory_coefficients(ellsin)  # {(ell1, ell2): [(theory column, coefficient)]}
+        blocks = {tuple(label['ells']): np.asarray(window.get(**label).value().real) for label in window.labels()}
+        lnswindow, lnsquad = np.log(swindow), np.log(np.asarray(squad))
+        tophats = {}
+        rows = []
+        for ell in ells:
+            jout = get_spherical_jn_tophat_integral(ell)(squad, jnp.asarray(out_edges)) / (4. / 3. * np.pi * (out_edges[:, 1]**3 - out_edges[:, 0]**3))
+            row = []
+            for icol in range(len(ellsin)):
+                # the kernel of this theory column, per order p of the product of the two legs' Legendre polynomials
+                kernels = {}
+                for (ell1, ell2), columns in legs.items():
+                    for jcol, coeff in columns:
+                        if jcol != icol: continue
+                        for p in range(abs(ell1 - ell2), ell1 + ell2 + 1, 2):
+                            if (ell, ell1, ell2, p) not in factors: continue
+                            missing = [key for key in factors[ell, ell1, ell2, p] if key not in blocks]
+                            if missing:
+                                raise ValueError(f'window has no blocks {missing}: compute it with compute_mesh2_correlation_window(ells={tuple(ells)}, ellsin=(ellsin, \'local\'))')
+                            q = 4. * np.pi * sum(factor * blocks[key] for key, factor in factors[ell, ell1, ell2, p].items())
+                            kernels[p] = kernels.get(p, 0.) + coeff * (4. * np.pi)**2 / ((2 * ell1 + 1) * (2 * ell2 + 1)) * q
+                tmp = jnp.zeros((out_edges.shape[0], edgesin.shape[0]))
+                for p, kernel in kernels.items():
+                    if p not in tophats:
+                        tophats[p] = BesselIntegral(edgesin, squad, ell=p, edges=True, method='exact', mode='backward').w
+                    kquad = jnp.asarray(make_interp_spline(lnswindow, kernel, k=3)(lnsquad))
+                    # as the first-point quadrature below, with the theory top hat of order p
+                    tmp = tmp + (-1)**(ell // 2) * 4. * np.pi * (jout * (wquad * kquad)[:, None]).T @ tophats[p]
+                row.append(tmp)
+            rows.append(jnp.concatenate(row, axis=1))
+        wmat = jnp.concatenate(rows, axis=0)
+
+    for ellin, wain in (ellsin if theory_los == 'firstpoint' else []):
         wmat_tmp[ellin, wain] = []
         for ill, ell in enumerate(ells):
 
@@ -1098,7 +1329,8 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
             wmat_tmp[ellin, wain].append(tmp)
         wmat_tmp[ellin, wain] = jnp.concatenate(wmat_tmp[ellin, wain], axis=0)
 
-    wmat = jnp.concatenate(list(wmat_tmp.values()), axis=1)
+    if theory_los == 'firstpoint':
+        wmat = jnp.concatenate(list(wmat_tmp.values()), axis=1)
 
     observable = []
     for ill, ell in enumerate(ells):
@@ -1112,7 +1344,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         theory.append(Mesh2SpectrumPole(k=kin, k_edges=edgesin, num_raw=jnp.zeros_like(kin)))
     #theory = Mesh2SpectrumPoles(theory, ells=ellsin)
     kw = dict(ells=list(ellsin))
-    if isinstance(ellsin[0], tuple):  # ell, wide-angle order
+    if theory_los == 'firstpoint' and isinstance(ellsin[0], tuple):  # ell, wide-angle order
         kw = dict(ells=[ell[0] for ell in ellsin], wa_orders=[ell[1] for ell in ellsin])
     theory = ObservableTree(theory, **kw)
 

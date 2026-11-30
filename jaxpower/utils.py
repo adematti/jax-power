@@ -1002,8 +1002,46 @@ _real_gaunt = {((0, 0), (0, 0), (0, 0)): 0.28209479177387814, ((0, 0), (2, -2), 
             ((4, 4), (2, -2), (2, -2)): -0.23841361350444804, ((4, 4), (2, 2), (2, 2)): 0.23841361350444806}
 
 
+@lru_cache(maxsize=None)
+def _real_gaunt_quadrature_grid(degree: int):
+    # nodes and weights on the sphere, exact for polynomials of the unit vector up to this degree: Gauss-Legendre in mu, uniform in phi
+    mu, wmu = np.polynomial.legendre.leggauss(degree // 2 + 2)
+    nphi = degree + 2
+    phi = np.linspace(0., 2. * np.pi, nphi, endpoint=False)
+    mu, phi = [array.ravel() for array in np.meshgrid(mu, phi, indexing='ij')]
+    sin = np.sqrt(1. - mu**2)
+    return (sin * np.cos(phi), sin * np.sin(phi), mu), np.repeat(wmu, nphi) * 2. * np.pi / nphi
+
+
+@lru_cache(maxsize=None)
+def _real_gaunt_quadrature_harmonic(degree: int, ell: int, m: int):
+    # the real harmonic on the quadrature grid of this degree, times the square root of the weights
+    # from the polynomial form of the harmonic, in numpy: the jax function would cost one dispatch per (grid, ell, m)
+    xyz, weights = _real_gaunt_quadrature_grid(degree)
+    value = sum(coeff * xyz[0]**a * xyz[1]**b * xyz[2]**c for (a, b, c), coeff in get_Ylm(ell, m, real=True, as_poly=True).items())
+    return np.broadcast_to(value, weights.shape) * weights**(1. / 3.)
+
+
+@lru_cache(maxsize=None)
+def _real_gaunt_quadrature(*ellms):
+    degree = sum(ell for ell, _ in ellms)
+    (ell1, m1), (ell2, m2), (ell3, m3) = ellms
+    value = float(np.sum(_real_gaunt_quadrature_harmonic(degree, ell1, m1) * _real_gaunt_quadrature_harmonic(degree, ell2, m2)
+                         * _real_gaunt_quadrature_harmonic(degree, ell3, m3)))
+    return value if abs(value) > 1e-12 else 0.
+
+
 def real_gaunt(*ellms):
-    return _real_gaunt.get(ellms, 0)
+    r"""
+    Real Gaunt coefficient :math:`\int d\Omega\, Y_{\ell_1 m_1} Y_{\ell_2 m_2} Y_{\ell_3 m_3}` of the real spherical harmonics of
+    :func:`get_Ylm` (``real=True``), for ``ellms`` three ``(ell, m)``. From the table of :func:`export_real_gaunt` (the first order in
+    (0, 2, 4), the others in (0, 2), non-zero entries only); other orders by an exact quadrature on the sphere, cached, values below
+    1e-12 returned as 0.
+    """
+    if ellms in _real_gaunt: return _real_gaunt[ellms]
+    (ell1, _), (ell2, _), (ell3, _) = ellms
+    if ell1 in (0, 2, 4) and ell2 in (0, 2) and ell3 in (0, 2): return 0
+    return _real_gaunt_quadrature(*ellms)
 
 
 _legendre_product3 = {(0, 0, 0): 1, (0, 1, 1): 1/3, (0, 2, 2): 1/5, (0, 3, 3): 1/7, (0, 4, 4): 1/9, (0, 5, 5): 1/11, (0, 6, 6): 1/13, (0, 7, 7): 1/15, (0, 8, 8): 1/17, (1, 1, 2): 2/15, (1, 2, 3): 3/35, (1, 3, 4): 4/63,
