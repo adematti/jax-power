@@ -14,7 +14,7 @@ from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, Pa
 compute_normalization, compute_box_normalization, split_particles, __format_meshes, _gather_mpi, get_mpicomm)
 from .mesh2 import _get_los_vector, _get_window_quadrature_nodes
 from .types import Mesh3SpectrumPole, Mesh3SpectrumPoles, Mesh3CorrelationPole, Mesh3CorrelationPoles, ObservableLeaf, ObservableTree, WindowMatrix
-from .utils import real_gaunt, get_legendre, get_spherical_jn, get_Ylm, get_Ylm_all, wigner_3j, wigner_9j, register_pytree_dataclass
+from .utils import real_gaunt, get_legendre, get_spherical_jn, get_Ylm, get_Ylm_all, wigner_3j, wigner_9j, register_pytree_dataclass, matrix_linear_interp
 
 
 prod = partial(functools.reduce, operator.mul)
@@ -2237,27 +2237,18 @@ def _get_scoccimarro_window_rows(parts, s, qgrid, ells, columns, basis, rules, q
     sgrid = np.arange(0., s.max() + ds / 2., ds)
     wgrid = np.full(len(sgrid), ds); wgrid[[0, -1]] = ds / 2.
 
-    def interp_matrix(x, xp):  # (len(x), len(xp)) linear interpolation weights, x clipped to xp's range
-        x = np.clip(x, xp[0], xp[-1])
-        j = np.clip(np.searchsorted(xp, x) - 1, 0, len(xp) - 2)
-        frac = (x - xp[j]) / (xp[j + 1] - xp[j])
-        toret = np.zeros((len(x), len(xp)))
-        toret[np.arange(len(x)), j] = 1. - frac
-        toret[np.arange(len(x)), j + 1] = frac
-        return toret
-
     # bilinear interpolation of Q as R Q R^T: a 2D interpolator on the (nsgrid, nsgrid) grid needs ~20 GB
-    R = interp_matrix(np.log(np.maximum(sgrid, s[0])), np.log(s)) * (sgrid <= s[-1])[:, None]
+    R = np.asarray(matrix_linear_interp(np.log(np.maximum(sgrid, s[0])), np.log(s)))  # first value below s[0], zero above s[-1]
     ellmax = max(max(part[:2]) for part in parts)
     hankel = {ell: jnp.asarray(spherical_jn(ell, qmid[:, None] * sgrid) * sgrid**2 * wgrid) @ jnp.asarray(R) for ell in range(ellmax + 1)}
     interp = {}
     for ell in range(ellmax + 1):
-        P = interp_matrix(qmid**2, qnodes**2)
+        P = np.array(matrix_linear_interp(qmid**2, qnodes**2))  # a writable copy; zero above the last node
         if ell:
             P[:, 1] += P[:, 0]  # A / q^ell constant below the first non-zero node
             P[:, 0] = 0.
             P[:, 1:] *= (qmid[:, None] / qnodes[1:])**ell
-        interp[ell] = P * (qmid <= qnodes[-1])[:, None]
+        interp[ell] = P
     volume = 4. * np.pi * qmid**2 * np.diff(qedges)
     toret = []
     for l1, l2, L, Q in parts:
