@@ -10,7 +10,7 @@ import jax
 from jax import numpy as jnp
 from dataclasses import dataclass
 
-from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, get_sharding_mesh, BinMeshNorm,
+from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, get_sharding_mesh, BinMeshNorm, _is_same_spacing,
 compute_normalization, compute_box_normalization, split_particles, __format_meshes, _gather_mpi, get_mpicomm)
 from .mesh2 import _get_los_vector, _get_window_quadrature_nodes
 from .types import Mesh3SpectrumPole, Mesh3SpectrumPoles, Mesh3CorrelationPole, Mesh3CorrelationPoles, ObservableLeaf, ObservableTree, WindowMatrix
@@ -548,12 +548,18 @@ def compute_mesh3_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
                 carry += _2c(meshes[2] * jax.lax.switch(im, Ylm, *xvec)) * jax.lax.switch(im, Ylm, *kvec)
                 return carry, im
 
+            init = meshes[0].clone(value=jnp.zeros_like(meshes[0].value))
             for ill3, ell3 in enumerate(ells):
                 Ylms = [get_Ylm(ell3, m, reduced=False, real=True) for m in range(-ell3, ell3 + 1)]
                 xs = np.arange(len(Ylms))
-                tmp = tuple(meshes[i] for i in range(2)) + (jax.lax.scan(partial(f, Ylms), init=meshes[0].clone(value=jnp.zeros_like(meshes[0].value)), xs=xs)[0],)
-                tmp = (4. * np.pi) * bin(*tmp) / bin.nmodes[ill3]
+                accumulator = jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0]
+                tmp = (4. * np.pi) * bin(*meshes[:2], accumulator) / bin.nmodes[ill3]
                 num.append(tmp)
+                # The next multipole's accumulator is this one times zero (not folded by XLA, NaN semantics): a data dependency, so that
+                # it is allocated, in place, after this one is binned. Independent zero initialisations are fused by XLA into one
+                # multi-output broadcast at the start of the program, keeping every multipole's mesh-sized accumulator alive at once
+                # (see compute_mesh2_correlation: 22 real meshes for ells 0-16 against 12 with the chaining)
+                init = accumulator * 0.
 
         else:
 
@@ -808,7 +814,7 @@ def _compute_scoccimarro_S(cmeshw, cmeshw2, sumw3, bin=None, los='z'):
         mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.sqrt(sum(kk**2 for kk in kvec)).at[(0,) * mattrs.ndim].set(1.)
         return get_legendre(ell)(mu) * cmesh
 
-    def apply_fourier_harmonics(ell, rmesh):
+    def apply_fourier_harmonics(ell, rmesh, init):
         Ylms = [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)]
 
         @partial(jax.checkpoint, static_argnums=(0, 1))
@@ -819,8 +825,11 @@ def _compute_scoccimarro_S(cmeshw, cmeshw2, sumw3, bin=None, los='z'):
             return carry, im
 
         xs = np.arange(len(Ylms))
-        return (4. * jnp.pi) / (2 * ell + 1) * jax.lax.scan(partial(f, Ylms), init=mattrs.create(fill=0., kind='complex'), xs=xs)[0]
+        return (4. * jnp.pi) / (2 * ell + 1) * jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0]
 
+    # The accumulator of the local line-of-sight harmonics is chained from one call to the next, as in the multipole loop of
+    # compute_mesh3_spectrum, so that XLA does not allocate all of them at once
+    init = mattrs.create(fill=0., kind='complex') if vlos is None else None
     for ill, ell in enumerate(ells):
         if ell == 0:
             cmeshw3_ell = cmeshw * cmeshw2.conj()
@@ -830,7 +839,8 @@ def _compute_scoccimarro_S(cmeshw, cmeshw2, sumw3, bin=None, los='z'):
             if vlos is not None:
                 cmeshw_ell = apply_fourier_legendre(ell, cmeshw)
             else:
-                cmeshw_ell = apply_fourier_harmonics(ell, cmeshw.c2r())
+                cmeshw_ell = apply_fourier_harmonics(ell, cmeshw.c2r(), init)
+                init = cmeshw_ell * 0.
             sn_ell = bin_mesh2(cmeshw_ell * cmeshw2.conj(), axis=mattrs.ndim - 1)[bin._iedges[..., mattrs.ndim - 1]]
             del cmeshw_ell
 
@@ -845,7 +855,10 @@ def _compute_scoccimarro_S(cmeshw, cmeshw2, sumw3, bin=None, los='z'):
             if vlos is not None:
                 cmeshw3_ell = cmeshw * apply_fourier_legendre(ell, cmeshw2).conj()
             else:
-                cmeshw3_ell = cmeshw * apply_fourier_harmonics(ell, cmeshw2.c2r()).conj()
+                harmonics = apply_fourier_harmonics(ell, cmeshw2.c2r(), init)
+                cmeshw3_ell = cmeshw * harmonics.conj()
+                init = harmonics * 0.
+                del harmonics
             lmu = _scoccimarro_bin_legendre_mu(bin.edges, ell)
             sn_ell = sn_ell + sum(bin_mesh2(cmeshw3_ell, axis=axis)[bin._iedges[..., axis]] * lmu[:, axis] for axis in range(mattrs.ndim - 1))
             shotnoise[ill] = (2 * ell + 1) * sn_ell
@@ -878,15 +891,20 @@ def _compute_sugiyama_spectrum_S122(rmesh, cmesh, s111=dict(), cmesh_s111=1., bi
         return carry, im
 
     s122 = []
+    # The accumulator is chained from one multipole to the next, as in compute_mesh3_spectrum, so that XLA does not allocate all of them at once
+    init = cmesh.clone(value=jnp.zeros_like(cmesh.value))
     for ell in ells:
         Ylms = [get_Ylm(ell, m, reduced=True, real=False) for m in range(-ell, ell + 1)]
         xs = (jnp.arange(len(Ylms)), jnp.array([s111[ell, m] for m in range(-ell, ell + 1)]))
-        s122.append((2 * ell + 1) * bin_mesh2(bin, jax.lax.scan(partial(f, Ylms), init=cmesh.clone(value=jnp.zeros_like(cmesh.value)), xs=xs)[0], axis))
+        accumulator = jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0]
+        s122.append((2 * ell + 1) * bin_mesh2(bin, accumulator, axis))
+        init = accumulator * 0.
     return s122
 
 
 @partial(jax.jit, donate_argnums=[0, 1, 2], static_argnames=['ells', 'los'])
-def _compute_sugiyama_spectrum_S113(rmesh, cmesh, s111=dict(), cmesh_s111=1., bin=None, ells=tuple(), los='z'):
+def _compute_sugiyama_spectrum_S113(rmesh, cmesh, s111=dict(), cmesh_s111=1., bin=None, sbin=None, ells=tuple(), los='z'):
+    # sbin: BinMeshNorm with one bin per distinct |s| (built out of jit, see compute_fkp3_shotnoise), or None to sum mode by mode
 
     mattrs = rmesh.attrs
     los, vlos = _format_los(los, ndim=mattrs.ndim)
@@ -895,6 +913,7 @@ def _compute_sugiyama_spectrum_S113(rmesh, cmesh, s111=dict(), cmesh_s111=1., bi
     cmesh = cmesh.clone(value=cmesh.value.at[(0,) * cmesh.ndim].set(0.))  # remove zero-mode
     xvec = mattrs.rcoords(sparse=True)
     svec = mattrs.rcoords(kind='separation', sparse=True)
+    snorm = jnp.sqrt(sum(xx**2 for xx in svec)) if sbin is None else sbin.xavg  # the norm of each mode, or of each distinct |s|
 
     @partial(jax.checkpoint, static_argnums=(0, 1))
     def f(Ylms, jl, carry, im):
@@ -902,11 +921,13 @@ def _compute_sugiyama_spectrum_S113(rmesh, cmesh, s111=dict(), cmesh_s111=1., bi
         s111, coeff, sym, im = im[-1], im[3], im[4], im[:3]
         # Fourth line
         tmp = coeff * ((rmesh * jax.lax.switch(im[2], Ylms[2], *los).conj()).r2c() * cmesh.conj() - s111 * cmesh_s111)
-        snorm = jnp.sqrt(sum(xx**2 for xx in svec))
         tmp = tmp.c2r() * (jax.lax.switch(im[0], Ylms[0], *svec) * jax.lax.switch(im[1], Ylms[1], *svec)).conj()
+        # j_ell1(|s| k1) j_ell2(|s| k2) depends on the separation only through |s|: sum the mesh over each distinct |s| in one pass, then
+        # over the norms for each (k1, k2) bin -- the same sum, reordered, instead of one mesh-sized reduction per bin
+        per_norm = tmp.value if sbin is None else sbin.sum(tmp.value)
 
         def fk(k):
-            return jnp.sum(tmp.value * jl[0](snorm * k[0]) * jl[1](snorm * k[1]))
+            return jnp.sum(per_norm * jl[0](snorm * k[0]) * jl[1](snorm * k[1]))
 
         tmp = jax.lax.map(fk, bin.xavg)
         # Cast to the carry dtype: with x64 enabled (e.g. flipped globally by
@@ -954,10 +975,14 @@ def _compute_sugiyama_correlation_S122(rmesh, cmesh, s111=dict(), cmesh_s111=1.,
         return carry, im
 
     s122 = []
+    # The accumulator is chained from one multipole to the next, as in compute_mesh3_spectrum, so that XLA does not allocate all of them at once
+    init = rmesh.clone(value=jnp.zeros_like(rmesh.value, dtype=mattrs.cdtype))
     for ell in ells:
         Ylms = [get_Ylm(ell, m, reduced=True, real=False) for m in range(-ell, ell + 1)]
         xs = (jnp.arange(len(Ylms)), jnp.array([s111[ell, m] for m in range(-ell, ell + 1)]))
-        s122.append((2 * ell + 1) * bin_mesh2(jax.lax.scan(partial(f, Ylms), init=rmesh.clone(value=jnp.zeros_like(rmesh.value, dtype=mattrs.cdtype)), xs=xs)[0], axis))
+        accumulator = jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0]
+        s122.append((2 * ell + 1) * bin_mesh2(accumulator, axis))
+        init = accumulator * 0.
     return s122
 
 
@@ -1141,7 +1166,10 @@ def compute_fkp3_shotnoise(*fkps, bin=None, los: str | np.ndarray='z', resampler
                 s113 = _compute_sugiyama_correlation_S113(rmeshw, cmeshw2, s111_ellm, cmesh_s111=compensate_shotnoise(), bin=bin, inter_bin=inter_bin, ells=tuple(ells), los=los)
                 mask = 1. / mattrs.cellsize.prod()**2
             else:
-                s113 = _compute_sugiyama_spectrum_S113(rmeshw, cmeshw2, s111_ellm, cmesh_s111=compensate_shotnoise(), bin=bin, ells=tuple(ells), los=los)
+                # one bin per distinct |s|, all of them, from the table of i^2 + j^2 + k^2 (built here, out of jit): the S113 projection sums
+                # the mesh per bin. Not with different cell sizes: the distinct norms are then grouped within half the smallest cell size
+                sbin = BinMeshNorm(mattrs, edges={'max': np.inf}, kind='real') if _is_same_spacing(mattrs, 'real') else None
+                s113 = _compute_sugiyama_spectrum_S113(rmeshw, cmeshw2, s111_ellm, cmesh_s111=compensate_shotnoise(), bin=bin, sbin=sbin, ells=tuple(ells), los=los)
                 mask = 1.
             return [s * mask for s in s113]
 

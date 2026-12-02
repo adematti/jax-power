@@ -519,6 +519,10 @@ _registered_bessel_tophat_integral[2] = lambda x: (x*jnp.cos(x) - 4*jnp.sin(x) +
 _registered_bessel_tophat_integral[3] = lambda x: 8/x**3 + (x**2*jnp.sin(x) + 7*x*jnp.cos(x) - 15*jnp.sin(x))/x**4
 _registered_bessel_tophat_integral[4] = lambda x: (-x**3*jnp.cos(x) + 11*x**2*jnp.sin(x) + 15*x**2*Si(x)/2 + 105*x*jnp.cos(x)/2 - 105*jnp.sin(x)/2)/x**5
 _registered_bessel_tophat_integral[5] = lambda x: 16/x**3 + (-x**4*jnp.sin(x) - 16*x**3*jnp.cos(x) + 105*x**2*jnp.sin(x) + 315*x*jnp.cos(x) - 315*jnp.sin(x))/x**6
+# ell = 6 - 8 (the window multipoles of the P covariance up to ell = 4), from sympy, 3e-14 from mpmath quadrature at x >= 0.7 ell
+_registered_bessel_tophat_integral[6] = lambda x: (-22/x**3 + 8505/(8*x**5) - 10395/(4*x**7))*jnp.sin(x) + (x**(-2) - 1575/(8*x**4) + 10395/(4*x**6))*jnp.cos(x) + 105*Si(x)/(8*x**3)
+_registered_bessel_tophat_integral[7] = lambda x: (29/x**3 - 2772/x**5 + 27027/x**7)*jnp.cos(x) + (x**(-2) - 378/x**4 + 11781/x**6 - 27027/x**8)*jnp.sin(x) + 128/(5*x**3)
+_registered_bessel_tophat_integral[8] = lambda x: (37/x**3 - 100485/(16*x**5) + 1216215/(8*x**7) - 675675/(2*x**9))*jnp.sin(x) + (-1/x**2 + 10395/(16*x**4) - 315315/(8*x**6) + 675675/(2*x**8))*jnp.cos(x) + 315*Si(x)/(16*x**3)
 
 
 _registered_bessel = {}
@@ -533,6 +537,14 @@ _registered_bessel[7] = lambda x: (-28/x**2 + 3150/x**4 - 62370/x**6 + 135135/x*
 _registered_bessel[8] = lambda x: (36/x**2 - 6930/x**4 + 270270/x**6 - 2027025/x**8)*jnp.cos(x) + (1/x - 630/x**3 + 51975/x**5 - 945945/x**7 + 2027025/x**9)*jnp.sin(x)
 _registered_bessel[9] = lambda x: (45/x**2 - 13860/x**4 + 945945/x**6 - 16216200/x**8 + 34459425/x**10)*jnp.sin(x) + (-1/x + 990/x**3 - 135135/x**5 + 4729725/x**7 - 34459425/x**9)*jnp.cos(x)
 _registered_bessel[10] = lambda x: (-55/x**2 + 25740/x**4 - 2837835/x**6 + 91891800/x**8 - 654729075/x**10)*jnp.cos(x) + (-1/x + 1485/x**3 - 315315/x**5 + 18918900/x**7 - 310134825/x**9 + 654729075/x**11)*jnp.sin(x)
+# ell = 11 - 16 (window multipoles to 16 of the P covariance), from sympy: without them get_spherical_jn falls back to get_spherical_jn_all,
+# which stacks every order 0..ell on the input array (17 mesh-sized arrays at ell = 16: out of memory on an 80 GB GPU at 1152^3)
+_registered_bessel[11] = lambda x: (-66/x**2 + 45045/x**4 - 7567560/x**6 + 413513100/x**8 - 6547290750/x**10 + 13749310575/x**12)*jnp.sin(x) + (1/x - 2145/x**3 + 675675/x**5 - 64324260/x**7 + 1964187225/x**9 - 13749310575/x**11)*jnp.cos(x)
+_registered_bessel[12] = lambda x: (78/x**2 - 75075/x**4 + 18378360/x**6 - 1571349780/x**8 + 45831035250/x**10 - 316234143225/x**12)*jnp.cos(x) + (1/x - 3003/x**3 + 1351350/x**5 - 192972780/x**7 + 9820936125/x**9 - 151242416325/x**11 + 316234143225/x**13)*jnp.sin(x)
+_registered_bessel[13] = lambda x: (91/x**2 - 120120/x**4 + 41351310/x**6 - 5237832600/x**8 + 252070693875/x**10 - 3794809718700/x**12 + 7905853580625/x**14)*jnp.sin(x) + (-1/x + 4095/x**3 - 2552550/x**5 + 523783260/x**7 - 41247931725/x**9 + 1159525191825/x**11 - 7905853580625/x**13)*jnp.cos(x)
+_registered_bessel[14] = lambda x: (-105/x**2 + 185640/x**4 - 87297210/x**6 + 15713497800/x**8 - 1159525191825/x**10 + 31623414322500/x**12 - 213458046676875/x**14)*jnp.cos(x) + (-1/x + 5460/x**3 - 4594590/x**5 + 1309458150/x**7 - 151242416325/x**9 + 6957151150950/x**11 - 102776096548125/x**13 + 213458046676875/x**15)*jnp.sin(x)
+_registered_bessel[15] = lambda x: (-120/x**2 + 278460/x**4 - 174594420/x**6 + 43212118950/x**8 - 4638100767300/x**10 + 205552193096250/x**12 - 2988412653476250/x**14 + 6190283353629375/x**16)*jnp.sin(x) + (1/x - 7140/x**3 + 7936110/x**5 - 3055402350/x**7 + 496939367925/x**9 - 34785755754750/x**11 + 924984868933125/x**13 - 6190283353629375/x**15)*jnp.cos(x)
+_registered_bessel[16] = lambda x: (136/x**2 - 406980/x**4 + 333316620/x**6 - 110430970650/x**8 + 16564645597500/x**10 - 1109981842719750/x**12 + 28887988983603750/x**14 - 191898783962510625/x**16)*jnp.cos(x) + (1/x - 9180/x**3 + 13226850/x**5 - 6721885170/x**7 + 1490818103775/x**9 - 150738274937250/x**11 + 6474894082531875/x**13 - 92854250304440625/x**15 + 191898783962510625/x**17)*jnp.sin(x)
 
 
 def _spherical_jn_series(ell, nterms=32):
@@ -1078,10 +1090,23 @@ def wigner_9j(*ells):
 
 
 def legendre_product(*ells):
+    r"""
+    Return :math:`\frac{1}{2} \int_{-1}^{1} d\mu\, L_{\ell_1}(\mu) L_{\ell_2}(\mu) L_{\ell_3}(\mu) = (\ell_1\, \ell_2\, \ell_3; 0\, 0\, 0)^2`,
+    tabulated up to :math:`\ell = 8` and from the closed form of the Wigner 3j symbol beyond (it used to return 0 there, which silently dropped
+    the window multipoles above 8 that the covariance couplings of theory and output multipoles up to 4 need).
+    """
     ells = tuple(sorted(ells))
-    if len(ells) == 3:
-        return _legendre_product3.get(ells, 0.)
-    raise NotImplementedError('product of 3-legendre polynomials only is implemented')
+    if len(ells) != 3:
+        raise NotImplementedError('product of 3-legendre polynomials only is implemented')
+    if ells in _legendre_product3:
+        return _legendre_product3[ells]
+    from math import factorial
+    total = sum(ells)
+    if total % 2 or ells[2] > ells[0] + ells[1]:  # odd sum or triangle inequality violated (ells sorted)
+        return 0.
+    half = total // 2
+    return (factorial(total - 2 * ells[0]) * factorial(total - 2 * ells[1]) * factorial(total - 2 * ells[2]) / factorial(total + 1)
+            * (factorial(half) / (factorial(half - ells[0]) * factorial(half - ells[1]) * factorial(half - ells[2])))**2)
 
 
 def get_S(ells, z3=False):
