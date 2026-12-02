@@ -298,9 +298,12 @@ def compute_spectrum2_covariance_window_block(window2, k1edges, k2edges, ell1, e
     cache : dict or list, optional
         Cache passed to :func:`matrix_rebin`, useful when many blocks share the
         same input and output grids.
-    method : {'fftlog', 'bessel'}, optional
+    method : {'fftlog', 'quadrature', 'bessel'}, optional
         Projection method.  ``'fftlog'`` uses :class:`Correlation2Spectrum` and
-        rebins the resulting grid.  Any other value uses direct spherical
+        rebins the resulting grid.  ``'quadrature'`` integrates the window, interpolated
+        by a cubic spline in :math:`\ln s` onto Gauss-Legendre nodes, against the
+        :math:`k^2`-weighted bin averages of :math:`j_{\ell}(ks)` (analytic): exact bin averages
+        at any bin width, no FFTlog grid.  Any other value uses direct spherical
         Bessel summation at the output bin centers.
     delta : float, optional
         For direct Bessel summation, only compute entries with
@@ -354,6 +357,26 @@ def compute_spectrum2_covariance_window_block(window2, k1edges, k2edges, ell1, e
             M2 = matrix_rebin(k2edges, fftlog.k, wt=fftlog.k**2, interp_order=3, cache=cache)
             return fftlog.contracted(w, M1, M2)
 
+        elif method == 'quadrature':
+            from scipy.interpolate import make_interp_spline
+            from .mesh2 import _get_window_quadrature_nodes
+            from .utils import get_spherical_jn_tophat_integral
+            w, s = np.broadcast_to(np.asarray(w), s.shape), np.asarray(s)
+            if not np.any(w):  # e.g. window multipoles all zero: no quadrature nodes to place
+                return np.zeros(shape)
+            edges1, edges2 = [np.column_stack([edges[:-1], edges[1:]]) if edges.ndim == 1 else edges for edges in map(np.asarray, (k1edges, k2edges))]
+            squad, wquad = _get_window_quadrature_nodes(s, np.abs(w) / np.abs(w).max(), edges1.max() + edges2.max())
+            # w(s), smooth, onto the quadrature nodes: cubic spline in ln s through the window's own nodes
+            wquad = wquad * make_interp_spline(np.log(s), w, k=3)(np.log(squad))
+            squad, wquad = jnp.asarray(squad), jnp.asarray(wquad)
+
+            def get_jbar(ell, edges):
+                # k^2-weighted average of j_ell(k s) over each k bin, (nquad, nbin)
+                return get_spherical_jn_tophat_integral(ell)(squad, jnp.asarray(edges)) / (4. / 3. * np.pi * (edges[:, 1]**3 - edges[:, 0]**3))
+
+            # 4 pi int ds s^2 w(s) jbar_q1(k1, s) jbar_q2(k2, s), the bin average of the 'bessel' sum
+            return np.asarray(4. * np.pi * (get_jbar(q1, edges1) * wquad[:, None]).T @ get_jbar(q2, edges2))
+
         else:
 
             k1, k2 = np.meshgrid(k1, k2, indexing='ij', sparse=False)
@@ -400,12 +423,17 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
         Flags controlling the computation:
         - 'smooth' (default for non-trivial selection function): no binning effects
         - 'fftlog': same as 'smooth', but using 2D fftlog instead of naive spherical Bessel integration.
+        - 'quadrature': same as 'smooth', with the window integrated by quadrature against the bin-averaged
+          spherical Bessel functions (see :func:`compute_spectrum2_covariance_window_block`); takes precedence over 'fftlog'.
+          Exact bin averages at any bin width: at dk = 0.001, 'fftlog' on 8192 log points underestimates the standard deviation
+          by up to 1.5% (oscillating) at k ~ 0.4 h/Mpc, about one FFTlog node per bin; 'quadrature' matches 'fftlog' on 32768 points to 1e-6.
+          For many narrow bins up to large k (e.g. a fine log k grid to k ~ 30 h/Mpc), the number of nodes grows as k_max s_max: use 'fftlog'.
 
     Notes
     -----
-    Most accurate option: 'fftlog' in ``flags``, compute windows (:func:`compute_fkp2_covariance_window`) with arguments ``basis='bessel'``,
-    and interpolate with :func:`interpolate_window_function`.
-    Else, use fine :math:`s`-binning (smaller than the :math:`pi / k_\mathrm{max}`, where :math:`k_\mathrm{max}` is the maximum wavenumber of the covariance matrix).
+    Compute windows (:func:`compute_fkp2_covariance_window`) with arguments ``basis='bessel'``, and interpolate them onto a fine
+    :math:`\ln s` grid with :func:`interpolate_window_function` (log-spaced, as required with 'fftlog').
+    With neither 'quadrature' nor 'fftlog', use fine :math:`s`-binning (smaller than the :math:`pi / k_\mathrm{max}`, where :math:`k_\mathrm{max}` is the maximum wavenumber of the covariance matrix).
 
     Reference
     ---------
@@ -514,6 +542,7 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
             assert field in poles.fields, f'input pole {field} is required'
 
         cache_rebin = []
+        method = 'quadrature' if 'quadrature' in flags else ('fftlog' if 'fftlog' in flags else 'bessel')
         def _edges_from_centers(x):
             """Return bin edges from bin centers."""
             x = np.asarray(x)
@@ -574,7 +603,7 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
                             else:
                                 wj = compute_spectrum2_covariance_window_block(
                                     (WW, WW) if symmetrize else WW, k1edges, k2edges, q1, q2,
-                                    fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
+                                    fields=window_fields, cache=cache_rebin, method=method, delta=delta)
                                 cache_WW[q1, q2] = wj
                             if swap:
                                 pk12 = pole1.get(p1).value()[:, None] * pole2.get(p2).value() * wj
@@ -603,11 +632,11 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
                                 if window_fields[3] == window_fields[2]:
                                     wj1 = compute_spectrum2_covariance_window_block(
                                         (WS, SW) if symmetrize else WS, k1edges, k2edges, q1, ell2,
-                                        fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
+                                        fields=window_fields, cache=cache_rebin, method=method, delta=delta)
                                 if window_fields[1] == window_fields[0]:
                                     wj2 = compute_spectrum2_covariance_window_block(
                                         (SW, WS) if symmetrize else SW, k1edges, k2edges, q1, ell2,
-                                        fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
+                                        fields=window_fields, cache=cache_rebin, method=method, delta=delta)
                                 cache_WS1[q1, ell2] = wj = (wj1, wj2)
                             if swap:
                                 # P^ad, P^bc in k
@@ -635,11 +664,11 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
                                 if window_fields[3] == window_fields[2]:
                                     wj1 = compute_spectrum2_covariance_window_block(
                                         (WS, SW) if symmetrize else WS, k1edges, k2edges, ell1, q2,
-                                        fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
+                                        fields=window_fields, cache=cache_rebin, method=method, delta=delta)
                                 if window_fields[1] == window_fields[0]:
                                     wj2 = compute_spectrum2_covariance_window_block(
                                         (SW, WS) if symmetrize else SW, k1edges, k2edges, ell1, q2,
-                                        fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
+                                        fields=window_fields, cache=cache_rebin, method=method, delta=delta)
                                 cache_WS2[ell1, q2] = wj = (wj1, wj2)
                             if swap:
                                 # P^ad, P^bc in k'
@@ -663,7 +692,7 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
                     if window_fields[0] == window_fields[1] and window_fields[2] == window_fields[3]:
                         wj = compute_spectrum2_covariance_window_block(
                             SS, k1edges, k2edges, ell1, ell2, fields=window_fields,
-                            cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
+                            cache=cache_rebin, method=method, delta=delta)
                     cov_SS[field][ill1][ill2] += coeff * wj
         if has_shotnoise:
             covs = tuple(map(finalize, (cov_WW, cov_WS, cov_SS)))

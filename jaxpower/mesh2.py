@@ -132,6 +132,9 @@ class BinMesh2CorrelationPoles(object):
         Multipole orders.
     mode_oversampling : int, optional
         Oversampling factor for binning.
+    basis : str, optional
+        ``'bessel'``: project the Fourier-space mesh onto j_ell(k s) at each s. If the spacing of the wavevectors is the same along all
+        axes, through the sum of the mesh over each distinct |k| (``kbin``): one pass over the mesh, then a sum over the norms for each s.
     """
     edges: jax.Array = None
     nmodes: jax.Array = None
@@ -142,13 +145,20 @@ class BinMesh2CorrelationPoles(object):
     batch_size: int = None
     klimit: tuple = None
     mattrs: MeshAttrs = None
+    kbin: BinMeshNorm = None
 
     def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, ells: int | tuple=0, mode_oversampling: int=0, basis=None, klimit=None, batch_size: int=None):
         if not isinstance(mattrs, MeshAttrs):
             mattrs = mattrs.attrs
         kw = _make_edges2('real', mattrs, edges=edges, ells=ells, mode_oversampling=mode_oversampling)
         if isinstance(klimit, bool) and klimit: klimit = (0, mattrs.knyq.min())
-        kw.update(basis=basis, batch_size=batch_size, klimit=klimit)
+        kbin = None
+        if basis == 'bessel' and _is_same_spacing(mattrs, 'complex'):
+            # one bin per distinct |k|, all of them (to the corner of the Fourier box), from the table of i^2 + j^2 + k^2: j_ell(k s) is the
+            # same over each bin, so the projection is the sum of the mesh per bin, then over the bins. Not with different spacings: the
+            # distinct norms are then grouped within half the smallest spacing (_find_unique_edges), and j_ell(k s) varies within a group
+            kbin = BinMeshNorm(mattrs, edges={'max': np.inf}, kind='complex')
+        kw.update(basis=basis, batch_size=batch_size, klimit=klimit, kbin=kbin)
         self.__dict__.update(kw)
 
     def __call__(self, mesh, ell=0, remove_zero=False):
@@ -170,16 +180,19 @@ class BinMesh2CorrelationPoles(object):
         if self.basis == 'bessel':
             if remove_zero:
                 value = value.at[(0,) * value.ndim].set(0.)
-            knorm = jnp.sqrt(sum(kk**2 for kk in self.mattrs.kcoords(sparse=True)))
-            wmodes = None
-            if self.mattrs.is_hermitian:  # count the missing conjugate modes of the hermitian layout
-                wmodes = _get_hermitian_weights(self.mattrs)
+            norm = (-1)**(ell // 2) / self.mattrs.meshsize.prod(dtype=self.mattrs.rdtype)
+            if self.kbin is not None:
+                value = self.kbin.sum(value)
+                knorm = self.kbin.xavg
+                wmodes = None
+            else:
+                knorm = jnp.sqrt(sum(kk**2 for kk in self.mattrs.kcoords(sparse=True)))
+                wmodes = _get_hermitian_weights(self.mattrs) if self.mattrs.is_hermitian else None  # the missing conjugate modes
+            if self.klimit is not None: value = value * ((knorm >= self.klimit[0]) & (knorm < self.klimit[1]))
+            if wmodes is not None: value = value * wmodes
 
             def bin(ibin):
-                jn = get_spherical_jn(ell)(knorm * self.xavg[ibin])
-                if self.klimit is not None: jn *= (knorm >= self.klimit[0]) * (knorm < self.klimit[1])
-                if wmodes is not None: jn = jn * wmodes
-                return (-1)**(ell // 2) * jnp.sum(value * jn) / self.mattrs.meshsize.prod(dtype=self.mattrs.rdtype)
+                return norm * jnp.sum(value * get_spherical_jn(ell)(knorm * self.xavg[ibin]))
 
             return jax.lax.map(bin, jnp.arange(len(self.xavg)), batch_size=self.batch_size)
         else:
@@ -321,16 +334,21 @@ def compute_mesh2_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
                 carry += _2c(rmesh1 * jax.lax.switch(im, Ylm, *xvec)) * jax.lax.switch(im, Ylm, *kvec)
                 return carry, im
 
+            init = A0.clone(value=jnp.zeros_like(A0.value))
             for ell in nonzeroells:
                 Ylms = [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)]
                 #jax.debug.inspect_array_sharding(jnp.zeros_like(A0.value), callback=print)
                 xs = np.arange(len(Ylms))
                 #print('jax', ell, jax.lax.scan(partial(f, Ylms), init=A0.clone(value=jnp.zeros_like(A0.value)), xs=xs)[0].value.std())
-                Aell = jax.lax.scan(partial(f, Ylms), init=A0.clone(value=jnp.zeros_like(A0.value)), xs=xs)[0].conj() * A0
+                Aell = jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0].conj() * A0
                 #Aell = sum(_2c(rmesh1 * Ylm(*xvec)) * Ylm(*kvec) for Ylm in Ylms).conj() * A0
                 # Project on to 1d k-basis (averaging over mu=[-1, 1])
                 #print('jax', ell, A0.value.std(), Aell.value.std())
                 num.append(4. * jnp.pi * bin(Aell, remove_zero=True))
+                # The next multipole's accumulator is this one times zero (not folded by XLA, NaN semantics): a data dependency, so that
+                # it is allocated, in place, after this one is binned. Independent zero initialisations are fused by XLA into one
+                # multi-output broadcast at the start of the program, keeping every multipole's mesh-sized accumulator alive at once
+                init = Aell * 0.
                 del Aell
 
         # jax-mesh convention is F(k) = \sum_{r} e^{-ikr} F(r); let us correct it here
@@ -453,15 +471,17 @@ def compute_mesh2_correlation(*meshes: RealMeshField | ComplexMeshField, bin: Bi
                     carry += _2c(rmesh1 * jax.lax.switch(im, Ylm, *xvec)).conj() * A0 * jax.lax.switch(im, Ylm, *kvec)
                 return carry, im
 
+            init = (rmesh1 if bin.basis != 'bessel' else A0).clone(value=jnp.zeros_like((rmesh1 if bin.basis != 'bessel' else A0).value))
             for ell in nonzeroells:
                 Ylms = [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)]
                 xs = np.arange(len(Ylms))
-                if bin.basis != 'bessel':
-                    init = rmesh1.clone(value=jnp.zeros_like(rmesh1.value))
-                else:
-                    init = A0.clone(value=jnp.zeros_like(A0.value))
                 Aell = jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0]
                 num.append(4. * jnp.pi * bin(Aell, ell=ell, remove_zero=True))
+                # The next multipole's accumulator is this one times zero (not folded by XLA, NaN semantics): a data dependency, so that
+                # it is allocated, in place, after this one is binned. Independent zero initialisations are fused by XLA into one
+                # multi-output broadcast at the start of the program, keeping every multipole's mesh-sized accumulator alive at once
+                # (2 real meshes per multipole with complex FFTs: 22 real meshes for ells 0-16, 14 for 0-8)
+                init = Aell * 0.
                 del Aell
 
         num = [num.real for num in num]
