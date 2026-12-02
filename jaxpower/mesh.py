@@ -1058,7 +1058,54 @@ def _scatter_mpi(data, local_slice, mpiroot=0, mpicomm=None):
     return recv
 
 
-def _exchange_array_mpi(array, device, local_devices=None, return_indices=False, mpicomm=None):
+def _get_routing_mpi(device, local_devices=None, mpicomm=None):
+    """
+    Routing of rows to MPI ranks according to their destination `device`, to be shared by all arrays exchanged
+    with the same `device` (see :func:`_exchange_array_mpi`).
+
+    Parameters
+    ----------
+    device : np.ndarray[int]
+        Per-row destination *device identifier*. Must be comparable to entries in local_devices.
+    local_devices : array-like[int] or None
+        The device ids owned by this rank. If None, assumes a single "device id" == mpicomm.rank.
+
+    Returns
+    -------
+    routing : dict
+        'order': local row indices in rank-major order (rows keep their local order within a rank; rows whose
+        device no rank owns are dropped), 'counts': number of rows sent to each rank, 'local_devices': device ids of this rank,
+        'single_device': whether every rank owns at most one device, 'exchanged_device': if not, the device of each received row.
+    """
+    if local_devices is None:
+        local_devices = np.asarray([mpicomm.rank], dtype=np.int32)
+    else:
+        local_devices = np.asarray(np.ravel(local_devices), dtype=np.int32)
+
+    # Gather device ownership lists for routing (rank -> list(device_ids))
+    all_local_devices = mpicomm.allgather(local_devices)
+    # Fast path: if every rank has <=1 device id, you don't need per-device splitting.
+    single_device = max(devices.size for devices in all_local_devices) <= 1
+
+    # Rank owning the device of each row, -1 if none
+    owned_devices = np.concatenate(all_local_devices)
+    owner_ranks = np.concatenate([np.full(devices.size, rank, dtype=np.int16) for rank, devices in enumerate(all_local_devices)])
+    sorter = np.argsort(owned_devices)
+    owned_devices, owner_ranks = owned_devices[sorter], owner_ranks[sorter]
+    position = np.clip(np.searchsorted(owned_devices, device), 0, owned_devices.size - 1)
+    rank = np.where(owned_devices[position] == device, owner_ranks[position], -1)
+    # A stable (radix) sort of the 16-bit ranks keeps rows in their local order within each rank,
+    # the same rows and order as one np.isin(device, rank devices) mask per rank
+    order = np.argsort(rank, kind='stable')
+    order = order[np.searchsorted(rank[order], 0):]
+    counts = np.bincount(rank[order], minlength=mpicomm.size)
+    routing = dict(order=order, counts=counts, local_devices=local_devices, single_device=single_device, exchanged_device=None)
+    if not single_device:
+        routing['exchanged_device'] = _all_to_all_mpi(device[order], counts=counts, mpicomm=mpicomm, return_recvcounts=False)
+    return routing
+
+
+def _exchange_array_mpi(array, device, local_devices=None, return_indices=False, mpicomm=None, routing=None):
     """
     Exchange rows of `array` (axis=0) according to `device` assignment.
 
@@ -1073,39 +1120,22 @@ def _exchange_array_mpi(array, device, local_devices=None, return_indices=False,
         The device ids owned by THIS rank. If None, assumes a single "device id" == mpicomm.rank.
     return_indices : bool
         If True, also return metadata for inverse.
+    routing : dict, optional
+        Output of :func:`_get_routing_mpi` for `device` and `local_devices`, to exchange several arrays with one routing.
     """
-    if local_devices is None:
-        local_devices = np.asarray([mpicomm.rank], dtype=np.int32)
-    else:
-        local_devices = np.asarray(np.ravel(local_devices), dtype=np.int32)
-
-    # Gather device ownership lists for routing (rank -> list(device_ids))
-    all_local_devices = mpicomm.allgather(local_devices)
-
-    # Fast path: if every rank has <=1 device id, you don't need per-device splitting.
-    single_device = max(local_devices.size for local_devices in all_local_devices) <= 1
-
-    per_rank_arrays, per_host_indices, per_host_devices = [], [], []
+    if routing is None:
+        routing = _get_routing_mpi(device, local_devices=local_devices, mpicomm=mpicomm)
+    order, counts, local_devices, single_device = routing['order'], routing['counts'], routing['local_devices'], routing['single_device']
 
     # Pack sendbuf in rank-major order
-    for rank in range(mpicomm.size):
-        # rows destined to any device owned by rank
-        mask = np.isin(device, all_local_devices[rank])
-        per_rank_arrays.append(array[mask])
-        if return_indices:
-            per_host_indices.append(np.flatnonzero(mask))
-        if not single_device:
-            per_host_devices.append(device[mask])
-
-    counts = [array.shape[0] for array in per_rank_arrays]
-    exchanged_array, recvcounts = _all_to_all_mpi(np.concatenate(per_rank_arrays, axis=0), counts=counts, mpicomm=mpicomm, return_recvcounts=True)
+    exchanged_array, recvcounts = _all_to_all_mpi(array[order], counts=counts, mpicomm=mpicomm, return_recvcounts=True)
+    per_host_indices = order
 
     # Now split locally by *this rank's* devices
     per_device_arrays = []
     if single_device:
         per_device_arrays = [exchanged_array]
         if return_indices:
-            per_host_indices = np.concatenate(per_host_indices, axis=0)
             host_offsets = np.insert(np.cumsum(recvcounts), 0, 0)
             per_host_slices = [slice(start, stop) for start, stop in zip(host_offsets[:-1], host_offsets[1:])]
             # device-level metadata is empty in single_device mode
@@ -1113,7 +1143,7 @@ def _exchange_array_mpi(array, device, local_devices=None, return_indices=False,
         return per_device_arrays
 
     # multi-device per rank
-    exchanged_device = _all_to_all_mpi(np.concatenate(per_host_devices, axis=0), counts=counts, mpicomm=mpicomm, return_recvcounts=False)
+    exchanged_device = routing['exchanged_device']
     per_device_indices = []
     for device in local_devices:
         mask = exchanged_device == device
@@ -1127,8 +1157,7 @@ def _exchange_array_mpi(array, device, local_devices=None, return_indices=False,
         # device slices into the device-major packed buffer
         per_device_slices = [slice(0, array.shape[0]) for array in per_device_arrays]
 
-        # rank reorder metadata (undo rank-major packing back to original local order)
-        per_host_indices = np.concatenate(per_host_indices, axis=0)
+        # rank reorder metadata (undo rank-major packing back to original local order): per_host_indices
         host_offsets = np.insert(np.cumsum(recvcounts), 0, 0)
         per_host_slices = [slice(start, stop) for start, stop in zip(host_offsets[:-1], host_offsets[1:])]
         return per_device_arrays, (per_device_indices, per_device_slices, per_host_indices, per_host_slices)
@@ -1205,14 +1234,20 @@ def _exchange_particles_mpi(attrs, positions: jax.Array | np.ndarray=None, retur
     shape_devices = np.array(sharding_mesh.devices.shape + (1,) * (attrs.ndim - sharding_mesh.devices.ndim))
 
     positions = get(positions)
-    idx_out_devices = (positions + attrs.boxsize / 2. - attrs.boxcenter) / (attrs.boxsize / shape_devices)
-    idx_out_devices = np.floor(idx_out_devices).astype('i4')
-    assert all(mpicomm.allgather(np.all((idx_out_devices >= 0) & (idx_out_devices < shape_devices)))), 'some particles are out of the box; wrap particle positions: (positions - (mattrs.boxcenter - mattrs.boxsize / 2.)) % mattrs.boxsize + (mattrs.boxcenter - mattrs.boxsize / 2.)'
-    idx_out_devices = np.ravel_multi_index(tuple(idx_out_devices.T), tuple(shape_devices))
+    # Device index along each axis, one column at a time on the host (numpy reduces an (N, 3) array along axis 0 ~8x
+    # slower than its columns), with the same operations as (positions + boxsize / 2 - boxcenter) / (boxsize / shape_devices)
+    half_boxsize, boxcenter = np.asarray(attrs.boxsize / 2.), np.asarray(attrs.boxcenter)
+    device_cellsize = np.asarray(attrs.boxsize / shape_devices)
+    idx_out_devices = [np.floor((positions[:, axis] + half_boxsize[axis] - boxcenter[axis]) / device_cellsize[axis]).astype('i4') for axis in range(attrs.ndim)]
+    inside = all(np.all((idx >= 0) & (idx < size)) for idx, size in zip(idx_out_devices, shape_devices))
+    assert all(mpicomm.allgather(inside)), 'some particles are out of the box; wrap particle positions: (positions - (mattrs.boxcenter - mattrs.boxsize / 2.)) % mattrs.boxsize + (mattrs.boxcenter - mattrs.boxsize / 2.)'
+    idx_out_devices = np.ravel_multi_index(tuple(idx_out_devices), tuple(shape_devices))
     sharding = jax.sharding.NamedSharding(sharding_mesh, P(sharding_mesh.axis_names,))
     devices = sharding.mesh.devices.ravel().tolist()
     idx_local_devices = [devices.index(local_device) for local_device in sharding.mesh.local_devices]
-    positions = _exchange_array_mpi(positions, idx_out_devices, local_devices=idx_local_devices, return_indices=return_inverse, mpicomm=mpicomm)
+    # One routing for the positions and every other column exchanged with them
+    routing = _get_routing_mpi(idx_out_devices, local_devices=idx_local_devices, mpicomm=mpicomm)
+    positions = _exchange_array_mpi(positions, idx_out_devices, return_indices=return_inverse, mpicomm=mpicomm, routing=routing)
 
     if return_inverse:
         positions, indices = positions
@@ -1222,7 +1257,7 @@ def _exchange_particles_mpi(attrs, positions: jax.Array | np.ndarray=None, retur
 
     def exchange(values, pad=0):
         values = get(values)
-        per_device_arrays = _exchange_array_mpi(values, idx_out_devices, local_devices=idx_local_devices, return_indices=False, mpicomm=mpicomm)
+        per_device_arrays = _exchange_array_mpi(values, idx_out_devices, return_indices=False, mpicomm=mpicomm, routing=routing)
         if return_type == 'jax':
             return make_array_from_single_device_arrays(sharding, per_device_arrays, pad=pad)
         return per_device_arrays
@@ -2230,8 +2265,9 @@ def _get_extent(*positions, mpicomm=None):
     else:
         pos_min, pos_max = None, None
         if nonempty_positions:
-            pos_min = np.array([np.min(p, axis=0) for p in nonempty_positions]).min(axis=0)
-            pos_max = np.array([np.max(p, axis=0) for p in nonempty_positions]).max(axis=0)
+            # One column at a time: numpy reduces an (N, 3) array along axis 0 ~8x slower than its columns
+            pos_min = np.array([[p[..., axis].min() for axis in range(p.shape[-1])] for p in nonempty_positions]).min(axis=0)
+            pos_max = np.array([[p[..., axis].max() for axis in range(p.shape[-1])] for p in nonempty_positions]).max(axis=0)
         # the communicator resolved by default_mpicomm inside _get_distributed_backend, which
         # defaults to MPI.COMM_WORLD; the local `mpicomm` is still whatever the caller passed
         mpicomm = kw['mpicomm']
