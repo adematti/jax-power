@@ -101,6 +101,12 @@ the forward tests). A cut of the window-scale modes applied to the catalogs (e.g
 :func:`ellcut_templates`) is a removed field like the others. A fixed data / randoms mismatch (weights that do not restore the counts in the
 mocks) is a defect of the catalogs, not modelled here.
 
+Angular power spectrum (:func:`compute_angular2_ic_window`). The angular map of the catalog is the same field and removed field summed along
+the line of sight, so the same :class:`IC2Model` gives the change of the pseudo-:math:`C_\ell`. In projection every template is of rank one,
+with the radial weights :math:`w_a = (V g_a)^T \Lambda_a` (:func:`projected_weights`), and the theory enters through the cross angular
+power :math:`C_l(w, w')` of two projections in place of the angular integral of :math:`\xi(r, s, \theta)`. The theory is one reference
+spectrum (e.g. :math:`C^{gg}_\ell` or :math:`C^{\kappa g}_\ell`) times a ratio for each pair of projections (:func:`limber_angular_spectrum`).
+
 References to desi-gqc-notes give the equation number in the compiled notes (``ms.pdf`` of 2026-11-18) and its label. Sec. V
 (``sections/ric_model.tex``) covers the RIC and the general formalism:
 
@@ -1215,9 +1221,11 @@ class IC2Model(object):
           the pairs of points used to measure two templates: it fixes how the measured template numbers correlate with each other;
           ``auto_pairs`` (n1, n2) is the same at zero separation, for the shot noise; ``C`` (n1, n2, lmax + 1) is the overlap of the two
           templates' sky patterns at each degree :math:`L' = 0..\,lmax`, :math:`C_{L'}[\Theta_{a_1}, \Theta_{a_2}]`.
-        - ``('f', 'h')``, ``('h', 'h')``, ``kind='harmonic'``: ``M`` (nregion, nh, lmax + 1, lmax + 1) and (nh, lmax + 1, lmax + 1), how the
+        - ``('f', 'h')``, ``('h', 'h')``, ``kind='harmonic'``: ``M`` (nregion, nh, lmax + 1, lmax + 1) and (npairs, lmax + 1, lmax + 1), how the
           footprints mix the angular modes of the field and of the harmonic templates: last two axes (:math:`L'`, :math:`L`), the degree of
-          the pair and that of the removed mode, both ``0..lmax``.
+          the pair and that of the removed mode, both ``0..lmax``. ``('h', 'h')`` has all pairs of harmonic templates (``index``), as they
+          all read the same density, and ``same`` (npairs,) marks the pairs that describe the same weights, which share
+          :math:`C^{\perp\perp}`.
         - ``('h', 't')``, ``kind='harmonic'``: ``N`` (nh, nt, lmax + 1, lmax + 1), how the angular modes the harmonic templates remove
           (degree :math:`L`) reach a regular template, through its mean window, at degree :math:`L'` of the pair:
           :math:`N^{Ra}_{L'L} = C_{L'}[\Theta_R \sum_M U_{a, LM} Y_{LM}, \Theta_a]`, with the degree-:math:`L` part of the mean window.
@@ -1632,16 +1640,20 @@ class IC2Model(object):
             if harmonic_b: pairs['f', 'h'] = dict(kind='harmonic', M=np.array([[coupling(reg.angular, t.angular) for t in harmonic_b] for reg in geometry_a]))
             if cross and harmonic_a:
                 pairs['h', 'f'] = dict(kind='harmonic', M=np.array([[coupling(reg.angular, t.angular) for t in harmonic_a] for reg in geometry_b]))
-            # ('h', 'h'): a harmonic template removes a fraction of the angular modes of the density with its own radial weights; as for one leg,
-            # only the harmonic templates of the two legs describing the same weights (same radial weights and removed fraction, e.g. the two
-            # weightings of one catalog) are paired: index (iA, iB), M of their footprints
+            # ('h', 'h'): a harmonic template removes a fraction of the angular modes of the density with its own radial weights. All the
+            # templates read the same density, so every pair is correlated as kappa_R(L) kappa_R'(L) C_L(lambda_R, lambda_R'), also between
+            # regions (N x S at large separations) and between redshift bins. index lists all the pairs (iA, iB), and M is the coupling of
+            # their footprints. same marks the pairs that describe the same weights, which alone share the part independent of the density,
+            # C^perp. For one leg these are the templates with themselves; for two legs they have the same radial weights and removed
+            # fraction (e.g. two weightings of one catalog).
+            index = [(ia, ib) for ia in range(len(harmonic_a)) for ib in range(len(harmonic_b))]
             if cross:
-                index = [(ia, ib) for ia, ta in enumerate(harmonic_a) for ib, tb in enumerate(harmonic_b)
-                         if all(np.array_equal(ra, rb) for ra, rb in zip(ta.response[1:3], tb.response[1:3]))]
+                same = [all(np.array_equal(ra, rb) for ra, rb in zip(harmonic_a[ia].response[1:3], harmonic_b[ib].response[1:3])) for ia, ib in index]
             else:
-                index = [(ia, ia) for ia in range(len(harmonic_a))]
+                same = [ia == ib for ia, ib in index]
             if index:
-                pairs['h', 'h'] = dict(kind='harmonic', index=index, M=np.array([coupling(harmonic_a[ia].angular, harmonic_b[ib].angular) for ia, ib in index]))
+                pairs['h', 'h'] = dict(kind='harmonic', index=index, same=np.array(same),
+                                       M=np.array([coupling(harmonic_a[ia].angular, harmonic_b[ib].angular) for ia, ib in index]))
             # ('h', 't'): the harmonic templates of leg A against the regular templates of leg B; ('t', 'h') (two legs only): those of leg B
             # against the regular templates of leg A
             if harmonic_a and removed_b['t']: pairs['h', 't'] = harmonic_regular_coupling(harmonic_a, removed_b['t'])
@@ -1828,11 +1840,13 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
 
         S^{\rm ft}_{L'}(r, r') = \sum_{b, R} g_b(r) g_R(r') (2L' + 1) \sum_L M^{bR}_{L'L} \kappa_R(L) \int ds \lambda_R(s) C^{\delta\delta}_L(r, s),
         \qquad
-        S^{\rm tt}_{L'}(r, r') = \sum_R g_R(r) g_R(r') (2L' + 1) \sum_L M^{RR}_{L'L} [\kappa_R(L)^2 C^{dd}_L + C^{\perp\perp}_{R, L}],
+        S^{\rm tt}_{L'}(r, r') = \sum_{R, R'} g_R(r) g_{R'}(r') (2L' + 1) \sum_L M^{RR'}_{L'L} [\kappa_R(L) \kappa_{R'}(L) C^{dd}_{RR', L}
+        + \delta_{RR'} C^{\perp\perp}_{R, L}],
 
     :math:`C^{\delta\delta}_L(r, s) = 2\pi \int d\theta \sin\theta \mathcal{L}_L(\cos\theta) \xi(r, s, \theta)` (with the white shot noise),
-    :math:`C^{dd}_L = \int\int \lambda_R \lambda_R C^{\delta\delta}_L`. Mixed with regular templates :math:`a`, :math:`P^{\rm tt}` also
-    gets the two orderings of
+    :math:`C^{dd}_{RR', L} = \int\int \lambda_R \lambda_{R'} C^{\delta\delta}_L`. All pairs of harmonic templates enter, as they read the
+    same density (regions at large separations, overlapping redshift bins); the part independent of the density enters only for the same
+    weights. Mixed with regular templates :math:`a`, :math:`P^{\rm tt}` also gets the two orderings of
 
     .. math::
 
@@ -2246,7 +2260,9 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         if ('f', 'h') in model.pairs: arrays['M_fh'] = jnp.asarray(model.pairs['f', 'h']['M'])  # field A x harmonic B, (nb, nR, nL', nL)
         if ('h', 'f') in model.pairs: arrays['M_hf'] = jnp.asarray(model.pairs['h', 'f']['M'])  # field B x harmonic A
         hh_index = model.pairs['h', 'h']['index'] if ('h', 'h') in model.pairs else []
-        if hh_index: arrays['M_hh'] = jnp.asarray(model.pairs['h', 'h']['M'])  # harmonic A x harmonic B, matched pairs, (npairs, nL', nL)
+        if hh_index:  # harmonic A x harmonic B, all pairs, (npairs, nL', nL); hh_same marks the pairs of the same weights, which share C^perp
+            arrays['M_hh'] = jnp.asarray(model.pairs['h', 'h']['M'])
+            arrays['hh_same'] = jnp.asarray(model.pairs['h', 'h']['same'], dtype='f8')
         if ('h', 't') in model.pairs:  # harmonic A x regular B
             arrays['N_ht'] = jnp.asarray(model.pairs['h', 't']['N'])
             arrays['Lam_b'], arrays['ga_b'] = regular_arrays(removed_b['t'])
@@ -2291,12 +2307,12 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
             else: tf = project(S_ft, V, transpose=True) if S_ft is not None else zero
             tt = zero
             if hh_index:
-                # second line of Eq. 166: kappa_RA(L) kappa_RB(L) C^dd_L (C^dd_L = int int lambda_R lambda_R C_L) for the matched pairs (RA, RB) of
-                # harmonic templates of the same weights, + C^perp_{R, L} for the additive template
+                # second line of Eq. 166: kappa_RA(L) kappa_RB(L) C^dd_L (C^dd_L = int int lambda_RA lambda_RB C_L) for all pairs (RA, RB) of
+                # harmonic templates, + C^perp_{R, L} for the additive template, on the pairs of the same weights only
                 ia, ib = (np.array(x) for x in zip(*hh_index))
                 ia, ib = index_a[ia], index_b[ib]
                 c = (arrays['removed_fraction'][ia] * arrays['removed_fraction'][ib] * jnp.einsum('prl,pr->pl', proj[ia], arrays['radial_weights'][ib])
-                     + (arrays['uncorrelated_power'][ia] if with_uncorrelated else 0.))
+                     + (arrays['hh_same'][:, None] * arrays['uncorrelated_power'][ia] if with_uncorrelated else 0.))
                 template_sum = jnp.einsum('pml,pl->pm', arrays['M_hh'], c)[:, :, None] * gR[ia][:, None, :]  # (npairs, nL', nr)
                 tt = tt + project((2 * Lp + 1)[:, None, None] * jnp.einsum('pmr,ps->mrs', template_sum, gR[ib]), V)
             # harmonic x regular templates, in P^tt with both orderings, the line of sight on leg A: harmonic A x regular B, and regular A x
@@ -2330,6 +2346,266 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         out[term] = WindowMatrix(observable=observable, theory=theory, value=np.transpose(W, (2, 3, 0, 1)).reshape(len(ells) * len(k), -1))
         if shotnoise: out[term, 'shotnoise'] = val[0]
         if additive is not None and term in ('tt', 'total'): out[term, 'additive'] = additive
+    return out
+
+
+# Angular power spectrum
+
+def projected_weights(template: Template) -> np.ndarray:
+    r"""
+    Radial weights :math:`w(s)` with which the projection of a region or a template along the line of sight reads the density on the shells.
+
+    A region projects its field as :math:`\sum_r V_r g(r) \delta(r \hat{x})`, so its weights are :math:`w = V g`, with :math:`V_r` the volume
+    :math:`\int r^2 dr` of shell :math:`r`. The amplitude of a template reads the density with :math:`w_a = (V g_a)^T \Lambda_a`, whatever its
+    response. A harmonic template reads it with :math:`w_R = (\sum_r V_r g_R(r)) \lambda_R`, and its removed fraction is kept apart.
+
+    Parameters
+    ----------
+    template : Template
+        A region of the geometry, or a template.
+
+    Returns
+    -------
+    weights : array (nshell,)
+    """
+    volume_radial = np.diff(template.redges**3) / 3. * template.radial  # V_r g(r)
+    kind = template.kind
+    if kind is None: return volume_radial
+    if kind == 'diag': return volume_radial * template.response[1]
+    if kind == 'dense': return volume_radial @ template.response[1]
+    if kind == 'outer': return np.sum(volume_radial * template.response[1]) * template.response[2]
+    return np.sum(volume_radial) * template.response[1]  # 'harmonic'
+
+
+def limber_angular_spectrum(redges: np.ndarray, power, reference: tuple=None):
+    r"""
+    Theory angular power spectrum of two projections of the density on the shells ``redges`` in the Limber approximation, the
+    ``angular_spectrum`` input of :func:`compute_angular2_ic_window`.
+
+    .. math::
+
+        C_\ell(w_1, w_2) = \sum_r \frac{w_1(r) w_2(r)}{r^2 \Delta r} P\left(\frac{\ell + 1/2}{r}, r\right),
+
+    where :math:`w_1`, :math:`w_2` are the radial weights per shell (summing to 1 for a normalized redshift distribution) and :math:`r`,
+    :math:`\Delta r` are the centre and width of each shell.
+
+    Parameters
+    ----------
+    redges : array (nshell + 1,)
+        Edges of the distance shells, those of the model.
+    power : callable
+        ``power(k, r)``, the theory power spectrum at the wavenumbers ``k`` (nshell, nell) and distances ``r`` (nshell, 1), broadcast.
+    reference : tuple, optional
+        Radial weights ``(w_1, w_2)`` of the reference spectrum, e.g. those of the sample twice for :math:`C^{gg}_\ell`
+        (:func:`projected_weights`). If given, the ratio :math:`C_\ell(w_1, w_2) / C_\ell({\rm reference})` is returned instead, and
+        :func:`compute_angular2_ic_window` then gives the window on the reference theory spectrum, with the other spectra fixed relative to
+        it by ``power`` (e.g. at the fiducial cosmology).
+
+    Returns
+    -------
+    angular_spectrum : callable
+        ``angular_spectrum(kernel1, kernel2, ell)``.
+    """
+    redges = np.asarray(redges, dtype='f8')
+    centers, widths = (redges[1:] + redges[:-1]) / 2., np.diff(redges)
+
+    def spectrum(kernel1, kernel2, ell):
+        power_columns = power((ell[None, :] + 0.5) / centers[:, None], centers[:, None])  # P((l + 1/2) / r, r), (nshell, nell)
+        return np.sum((kernel1 * kernel2 / (centers**2 * widths))[:, None] * power_columns, axis=0)
+
+    if reference is None: return spectrum
+
+    def ratio(kernel1, kernel2, ell):
+        return spectrum(kernel1, kernel2, ell) / spectrum(*reference, ell)
+
+    return ratio
+
+
+def compute_angular2_ic_window(model: IC2Model, angular_spectrum=None, terms: tuple=('total',), shotnoise: bool=True) -> dict:
+    r"""
+    Window matrices of the change of the measured angular power spectrum (pseudo-:math:`C_\ell`) of a projected sample when the templates
+    are removed.
+
+    The change is :math:`\Delta \tilde{C}_{L'} = -\tilde{C}^{\rm ft}_{L'} - \tilde{C}^{\rm tf}_{L'} + \tilde{C}^{\rm tt}_{L'}`, for the field
+    and templates of ``model`` (the same :class:`IC2Model` as for the 3D power spectrum) projected along the line of sight. The angular map of a
+    catalog, data weights minus :math:`\alpha` randoms, is the field :math:`W \delta` minus what the templates remove, summed over the shells,
+    :math:`f(\hat{x}) = \sum_b \Theta_b(\hat{x}) \sum_r V_r g_b(r) \delta(r \hat{x})`, where :math:`V_r = \int r^2 dr` over shell :math:`r`.
+    ``model.norm`` (with ``wsum``) is the normalization of the measured spectrum, e.g. :math:`\int d^2\hat{x}\, \bar{n}_1 \bar{n}_2 / (4\pi)`
+    with :math:`\bar{n}` the density of the randoms per steradian. Add the result to the window of the plain pseudo-:math:`C_\ell` estimator,
+    before binning and decoupling.
+
+    In projection every template is of rank one. Its amplitude reads the density through its mean window :math:`U_a` with the radial weights
+    :math:`w_a` (:func:`projected_weights`), and the field of region :math:`b` reads it with :math:`w_b = V g_b`. With :math:`C_l(w, w')` the
+    theory cross angular power of two projections :math:`\sum_s w(s) \delta(s \hat{x})`,
+
+    .. math::
+
+        \tilde{C}^{\rm ft}_{L'} = \frac{1}{2L' + 1} \sum_{b, a} \sum_l (2l + 1) C_l[\Theta_b \Theta_{a, L'}, U_a]\, C_l(w_b, w_a),
+        \qquad
+        \tilde{C}^{\rm tt}_{L'} = \sum_{a, a'} C_{L'}[\Theta_a, \Theta_{a'}] \sum_l (2l + 1) C_l[U_a, U_{a'}]\, C_l(w_a, w_{a'}),
+
+    where :math:`\Theta_{a, L'}` is the degree-:math:`L'` part of the pattern and :math:`C_l[\phi, \psi]` is the cross angular power of two
+    maps, the geometric factors of :attr:`IC2Model.pairs`. Harmonic templates (SYSNet) add
+    :math:`\sum_L M^{bR}_{L'L} \kappa_R(L) C_L(w_b, w_R)` to :math:`\tilde{C}^{\rm ft}`, and
+    :math:`\sum_{R'} \sum_L M^{RR'}_{L'L} [\kappa_R(L) \kappa_{R'}(L) C_L(w_R, w_{R'}) + \delta_{RR'} C^{\perp\perp}_{R, L}]` and twice
+    :math:`\sum_L N^{Ra}_{L'L} \kappa_R(L) C_L(w_a, w_R)` to :math:`\tilde{C}^{\rm tt}`. These are the projections of Eq. 166 [eq:amr_sysnet].
+
+    The theory is one reference spectrum :math:`C^{\rm ref}_l` (e.g. :math:`C^{gg}_l` of the sample, or :math:`C^{\kappa g}_l`). Each pair of
+    projections takes :math:`C_l(w, w') = C^{\rm ref}_l\, \rho_l(w, w')`, where ``angular_spectrum`` gives :math:`\rho_l`. For a cross spectrum
+    of two legs (e.g. CMB lensing and galaxies), :math:`w` is that of leg A and :math:`w'` that of leg B.
+
+    Parameters
+    ----------
+    model : IC2Model
+        The survey geometry and templates, as for the 3D power spectrum. One leg gives the auto spectrum, two legs the cross spectrum. For CMB
+        lensing x galaxies, leg A is the lensing map (``geometry`` is its mask, with ``radial`` such that :math:`\sum_r V_r g(r)` is the
+        integral of the mask, and no template) and leg B the galaxies. As the lensing map has no :math:`\alpha`, build the model with
+        ``gic=False`` and the templates ``ic + gic_templates(geometry_B, ic)`` of the galaxies. The theory columns are exact if the model has
+        at least :math:`3 n_{\rm side}` angular nodes, i.e. ``qmax`` :math:`\geq (3 n_{\rm side} - 128) / r_{\rm max}`.
+    angular_spectrum : callable, optional
+        ``angular_spectrum(kernel1, kernel2, ell)`` is the ratio :math:`\rho_\ell` of the theory cross spectrum of the projections with the radial
+        weights ``kernel1``, ``kernel2`` (normalized to sum 1) to the reference spectrum, at the degrees ``ell`` (0 .. :math:`3 n_{\rm side} - 1`).
+        It may return a scalar. For a lensing leg, the kernel is that of its geometry, which the callable may ignore. If ``None``, all
+        projections have the same spectrum (:math:`\rho = 1`). :func:`limber_angular_spectrum` with ``reference`` builds it at a fiducial
+        cosmology. Without ``reference``, it gives the theory spectra themselves, and the prediction is then the window applied to ones.
+    terms : tuple, default=('total',)
+        Among ``'total'`` (:math:`\Delta \tilde{C}`), ``'ft'`` (the field of leg A and the templates of leg B), ``'tf'``, ``'tt'``.
+    shotnoise : bool, default=True
+        Also return the shot noise removed with the templates, per unit shot noise of the density (the :math:`N` of :math:`P(k) + N`), in the
+        entries ``(term, 'shotnoise')``. It arises when the same galaxy is in the field and in the amplitude of a template.
+
+    Returns
+    -------
+    out : dict
+        ``{term: WindowMatrix}``, whose observable is :math:`\Delta \tilde{C}_{L'}` at :math:`L' = 0 ..` ``model.lmax`` and theory
+        :math:`C^{\rm ref}_l` at :math:`l = 0 .. 3 n_{\rm side} - 1`, both unbinned. The entries ``(term, 'shotnoise')`` are arrays
+        ``(model.lmax + 1,)``. With harmonic templates, the entries ``(term, 'additive')`` for ``'tt'`` and ``'total'`` are the part of the
+        weights independent of the density.
+    """
+    import healpy as hp
+    from .types import Angular2Spectrum
+    (geometry_a, removed_a), (geometry_b, removed_b) = model.legs()
+    harmonic_a, harmonic_b = removed_a.get('h', []), removed_b.get('h', [])
+    lmax_theory = 3 * hp.npix2nside(np.shape(geometry_a[0].angular)[-1]) - 1  # the degrees of the maps, those of the theory columns
+    nell = model.lmax + 1  # the observed degrees L'
+    if model.theta.size < lmax_theory + 1:
+        logger.warning(f'{model.theta.size} Gauss-Legendre nodes < 3 nside = {lmax_theory + 1}: the theory columns at high degrees are not '
+                       f'integrated exactly; build the IC2Model with qmax >= {(lmax_theory + 1 - 128) / model.redges[-1]:.3f}')
+    ell = np.arange(lmax_theory + 1)
+    shell_volumes = np.diff(model.redges**3) / 3.
+    # The pair-count function c(theta) = dtheta sin(theta) 2 pi sum_l (2l + 1) C_l[phi, psi] L_l(cos theta), summed against the angular
+    # correlation (2l + 1) / (4 pi) L_l(cos theta) of a unit C_l, gives (2l + 1) C_l[phi, psi], exactly on the Gauss-Legendre nodes
+    unit_correlation = np.asarray(_legendre_matrix(lmax_theory, np.cos(model.theta))).T * ((2 * ell + 1) / (4. * np.pi))  # (ntheta, lmax_theory + 1)
+    degree_weights = 2. * np.arange(nell) + 1.  # 2L' + 1
+    theory_columns = {}
+
+    def theory(weights1, weights2):
+        # C_l(w, w') per unit reference spectrum, (lmax_theory + 1,): the amplitudes sum(w) sum(w') times rho_l of the normalized weights
+        key = (weights1.tobytes(), weights2.tobytes())
+        if key not in theory_columns:
+            amplitude1, amplitude2 = np.sum(weights1), np.sum(weights2)
+            if amplitude1 == 0. or amplitude2 == 0.: raise ValueError('a projection has radial weights summing to zero')
+            rho = 1. if angular_spectrum is None else angular_spectrum(weights1 / amplitude1, weights2 / amplitude2, ell)
+            theory_columns[key] = amplitude1 * amplitude2 * np.broadcast_to(np.asarray(rho, dtype='f8'), ell.shape)
+        return theory_columns[key]
+
+    def projected_noise(weights1, weights2):
+        # The shot noise N delta_D(r - s) / r^2 of the density, projected, is sum_s w(s) w'(s) / V_s
+        return np.sum(weights1 * weights2 / shell_volumes)
+
+    def padded(array):
+        # An array over the degrees L, cut or padded with zeros to the observed degrees 0 .. lmax
+        return np.pad(array[:nell], (0, max(nell - array.size, 0)))
+
+    def zeros():
+        # The window (nell, lmax_theory + 1) and the shot noise (nell,) of a term
+        return [np.zeros((nell, lmax_theory + 1)), np.zeros(nell)]
+
+    def add(term, other, factor=1.):
+        term[0] += factor * other[0]
+        term[1] += factor * other[1]
+
+    def field_template(geometry, pairs, field_first=True):
+        # C^ft_{L'} for the field of the regions of geometry and the templates (groups) of pairs['groups']; with field_first=False, the field
+        # is that of leg B, and the theory is taken in the order (template, field)
+        window, noise = zeros()
+        for iregion, region in enumerate(geometry):
+            weights_region = projected_weights(region)
+            for igroup, (template, _) in enumerate(pairs['groups']):
+                weights_template = projected_weights(template)
+                columns = theory(weights_region, weights_template) if field_first else theory(weights_template, weights_region)
+                window += (pairs['cross_pairs'][iregion, igroup] @ unit_correlation) * columns / degree_weights[:, None]
+                noise += pairs['auto_pairs'][iregion, igroup] * projected_noise(weights_region, weights_template) / degree_weights
+        return [window, noise]
+
+    def harmonic_coupled(coupling, harmonic, others, harmonic_first=True):
+        # sum_R sum_L coupling[R, o]_{L'L} kappa_R(L) C_L(w_R, w_o) for the harmonic templates R and the regions or regular templates o; the
+        # couplings M and N of IC2Model already carry the degree L' of the pair-count functions (no 1 / (2L' + 1)), and the theory columns
+        # are the degrees L <= lmax of the removed fraction; with harmonic_first=False, the theory is taken in the order (o, R)
+        window, noise = zeros()
+        for iharmonic, template in enumerate(harmonic):
+            weights_harmonic, removed_fraction = projected_weights(template), padded(template.response[2])
+            for iother, other in enumerate(others):
+                weights_other = projected_weights(other)
+                columns = theory(weights_harmonic, weights_other) if harmonic_first else theory(weights_other, weights_harmonic)
+                window[:, :nell] += coupling[iharmonic, iother] * (removed_fraction * columns[:nell])
+                noise += coupling[iharmonic, iother] @ removed_fraction * projected_noise(weights_harmonic, weights_other)
+        return [window, noise]
+
+    # field x templates: the field of leg A and the templates of leg B (ft), the field of leg B and the templates of leg A (tf)
+    ft = field_template(geometry_a, model.pairs['f', 't']) if ('f', 't') in model.pairs else zeros()
+    tf = field_template(geometry_b, model.pairs['t', 'f'], field_first=False) if model.cross and ('t', 'f') in model.pairs else zeros()
+    if ('f', 'h') in model.pairs:  # the field of leg A x the harmonic templates of leg B, M (nregion, nh, nL', nL)
+        add(ft, harmonic_coupled(np.swapaxes(model.pairs['f', 'h']['M'], 0, 1), harmonic_b, geometry_a, harmonic_first=False))
+    if model.cross and ('h', 'f') in model.pairs:  # the harmonic templates of leg A x the field of leg B
+        add(tf, harmonic_coupled(np.swapaxes(model.pairs['h', 'f']['M'], 0, 1), harmonic_a, geometry_b, harmonic_first=True))
+    if not model.cross: tf = ft  # the pseudo-spectrum of real fields is symmetric
+    # templates x templates
+    tt = zeros()
+    if ('t', 't') in model.pairs:
+        pairs = model.pairs['t', 't']
+        weights_a = [projected_weights(template) for template in removed_a['t']]
+        weights_b = [projected_weights(template) for template in removed_b['t']]
+        # sum_l (2l + 1) C_l[U_a, U_a'] C_l(w_a, w_a') per theory column l, then times the overlap C_{L'}[Theta_a, Theta_a'] of the patterns
+        covariance = np.einsum('abq,ql->abl', pairs['cross_pairs'], unit_correlation)
+        covariance *= np.array([[theory(weights1, weights2) for weights2 in weights_b] for weights1 in weights_a])
+        overlap = pairs['C'][:, :, :nell]
+        tt[0] += np.einsum('abL,abl->Ll', overlap, covariance)
+        noise = pairs['auto_pairs'] * np.array([[projected_noise(weights1, weights2) for weights2 in weights_b] for weights1 in weights_a])
+        tt[1] += np.einsum('abL,ab->L', overlap, noise)
+    additive = None
+    if harmonic_a or harmonic_b:
+        additive = np.zeros(nell)
+        if ('h', 'h') in model.pairs:
+            pairs = model.pairs['h', 'h']
+            for (ia, ib), same, coupling in zip(pairs['index'], pairs['same'], pairs['M']):
+                template_a, template_b = harmonic_a[ia], harmonic_b[ib]
+                weights1, weights2 = projected_weights(template_a), projected_weights(template_b)
+                removed_fractions = padded(template_a.response[2]) * padded(template_b.response[2])
+                tt[0][:, :nell] += coupling * (removed_fractions * theory(weights1, weights2)[:nell])
+                tt[1] += coupling @ removed_fractions * projected_noise(weights1, weights2)
+                # the part of the weights independent of the density, of power C^perp_R per unit amplitude of the projection, is shared
+                # by the pairs of the same weights only
+                if same: additive += np.sum(weights1) * np.sum(weights2) * (coupling @ padded(template_a.response[3]))
+        # both orderings of harmonic x regular templates: harmonic A x regular B, and regular A x harmonic B (one leg: twice the former)
+        if ('h', 't') in model.pairs:
+            add(tt, harmonic_coupled(model.pairs['h', 't']['N'], harmonic_a, removed_b['t']), factor=1. if model.cross else 2.)
+        if model.cross and ('t', 'h') in model.pairs:
+            add(tt, harmonic_coupled(model.pairs['t', 'h']['N'], harmonic_b, removed_a['t'], harmonic_first=False))
+    windows = {'ft': ft, 'tf': tf, 'tt': tt}
+    windows['total'] = [-term_ft - term_tf + term_tt for term_ft, term_tf, term_tt in zip(ft, tf, tt)]
+
+    def unit_bins(ells):  # the spectrum at the degrees ells, one degree per bin
+        ells = ells.astype('f8')
+        return Angular2Spectrum(ell=ells, ell_edges=np.column_stack([ells, ells + 1.]), num_raw=np.zeros_like(ells), nmodes=2. * ells + 1.)
+
+    observable, theory_spectrum = unit_bins(np.arange(nell)), unit_bins(ell)
+    out = {}
+    for term in terms:
+        window, noise = windows[term]
+        out[term] = WindowMatrix(observable=observable, theory=theory_spectrum, value=window / model.norm)
+        if shotnoise: out[term, 'shotnoise'] = noise / model.norm
+        if additive is not None and term in ('tt', 'total'): out[term, 'additive'] = additive / model.norm
     return out
 
 
