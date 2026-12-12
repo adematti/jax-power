@@ -364,7 +364,7 @@ def _get_freq_mesh(*freqs, sparse=None, sharding_mesh: jax.sharding.Mesh=None):
 
 @default_sharding_mesh
 def fftfreq(shape: tuple, kind: str='separation', sparse: bool | None=None,
-            hermitian: bool=False, spacing: np.ndarray | float=1., dtype=None,
+            hermitian: bool | int=False, spacing: np.ndarray | float=1., dtype=None,
             axis_order: tuple=None, sharding_mesh: jax.sharding.Mesh=None):
     r"""
     Return mesh frequencies.
@@ -377,8 +377,10 @@ def fftfreq(shape: tuple, kind: str='separation', sparse: bool | None=None,
         If ``None``, return a tuple of 1D-arrays.
         If ``True``, return a tuple of broadcastable arrays.
         If ``False``, return a tuple of broadcastable arrays of same shape.
-    hermitian : bool, default=False
+    hermitian : bool, int, default=False
         If ``True``, last axis is of size ``shape[-1] // 2 + 1``.
+        If an integer, last axis is of that size, at least ``shape[-1] // 2 + 1``: the frequencies go on beyond the Nyquist frequency,
+        as in the padded Hermitian axis of a sharded transform (see :meth:`MeshAttrs.r2c`).
     spacing : float, default=1.
         Sampling spacing, typically ``cellsize`` (real space) or ``kfun`` (Fourier space).
 
@@ -396,7 +398,11 @@ def fftfreq(shape: tuple, kind: str='separation', sparse: bool | None=None,
             toret.append(k)
     elif kind == 'separation':
         for axis, s in enumerate(shape):
-            k = (jnp.fft.rfftfreq if axis == ndim - 1 and hermitian else jnp.fft.fftfreq)(s) * spacing[axis] * s
+            if axis == ndim - 1 and hermitian:
+                size = s // 2 + 1 if hermitian is True else hermitian
+                k = jnp.arange(size) * spacing[axis]
+            else:
+                k = jnp.fft.fftfreq(s) * spacing[axis] * s
             toret.append(k)
 
     ndim = len(toret)
@@ -417,11 +423,11 @@ def mesh_shard_shape(shape: tuple, sharding_mesh: jax.sharding.Mesh=None):
 
 
 @default_sharding_mesh
-#@partial(jax.jit, static_argnames=['halo_size', 'factor', 'sharding_mesh'])
-def pad_halo(value, halo_size=0, factor=2, sharding_mesh: jax.sharding.Mesh=None):
-
-    """Pad halo regions to a sharded mesh `` value``. ``factor`` gives the multiple of ``halo_size`` to pad on each side of the mesh axis; 1 when reading, 2 when painting."""
-
+def pad_halo(value, halo_size=0, factor=1, sharding_mesh: jax.sharding.Mesh=None):
+    """
+    Pad each block of a sharded mesh ``value`` with ``factor * halo_size`` zero cells on each side, along the sharded axes
+    (those over more than one device). Return the padded mesh and the offset of the block in the padded block.
+    """
     pad_width = [(factor * halo_size if sharding_mesh.devices.shape[axis] > 1 else 0,) * 2 for axis in range(len(sharding_mesh.axis_names))]
     pad_width += [(0,) * 2] * len(value.shape[len(sharding_mesh.axis_names):])
 
@@ -433,24 +439,26 @@ def pad_halo(value, halo_size=0, factor=2, sharding_mesh: jax.sharding.Mesh=None
 
 
 @default_sharding_mesh
-#@partial(jax.jit, static_argnames=['halo_size', 'sharding_mesh'])
+@partial(jax.jit, static_argnames=['halo_size', 'sharding_mesh'])
 def unpad_halo(value, halo_size=0, sharding_mesh=None):
-    """Unpad halo regions of a sharded mesh `` value``, summing halo regions. Typically after distributed paint."""
-
+    """
+    Add the halos of a sharded mesh padded by :func:`pad_halo` (``factor=1``) into the blocks of the neighbouring devices (periodically),
+    and crop them. Typically after a distributed paint.
+    """
     def unpad(value):
-        crop = []
-        for axis in range(len(sharding_mesh.axis_names)):
-            if sharding_mesh.devices.shape[axis] > 1:
-                slices = [slice(None) for i in range(value.ndim)]
-                slices_add = list(slices)
-                slices[axis], slices_add[axis] = slice(2 * halo_size, 3 * halo_size), slice(0, halo_size)
-                value = value.at[tuple(slices)].add(value[tuple(slices_add)])
-                slices[axis], slices_add[axis] = slice(value.shape[axis] - 3 * halo_size, value.shape[axis] - 2 * halo_size), slice(value.shape[axis] - halo_size, value.shape[axis])
-                value = value.at[tuple(slices)].add(value[tuple(slices_add)])
-                crop.append(slice(2 * halo_size, value.shape[axis] - 2 * halo_size))
-            else:
-                crop.append(slice(None))
-        return value[tuple(crop)]
+        for axis, (name, size) in enumerate(zip(sharding_mesh.axis_names, sharding_mesh.devices.shape)):
+            if size == 1: continue
+            block = value.shape[axis] - 2 * halo_size
+            lower = jax.lax.slice_in_dim(value, 0, halo_size, axis=axis)
+            upper = jax.lax.slice_in_dim(value, block + halo_size, block + 2 * halo_size, axis=axis)
+            # the axes not yet cropped keep their halos, which carry the corners on to the next axis
+            value = jax.lax.slice_in_dim(value, halo_size, block + halo_size, axis=axis)
+            index_lower, index_upper = [slice(None)] * value.ndim, [slice(None)] * value.ndim
+            index_lower[axis], index_upper[axis] = slice(0, halo_size), slice(block - halo_size, block)
+            # the upper halo goes to the next device, the lower halo to the previous one (periodically)
+            value = value.at[tuple(index_lower)].add(jax.lax.ppermute(upper, name, perm=[(index, (index + 1) % size) for index in range(size)]))
+            value = value.at[tuple(index_upper)].add(jax.lax.ppermute(lower, name, perm=[(index, (index - 1) % size) for index in range(size)]))
+        return value
 
     return shard_map(unpad, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),), out_specs=P(*sharding_mesh.axis_names))(value)
 
@@ -458,9 +466,22 @@ def unpad_halo(value, halo_size=0, sharding_mesh=None):
 @default_sharding_mesh
 @partial(jax.jit, static_argnames=['halo_size', 'sharding_mesh'])
 def exchange_halo(value, halo_size=0, sharding_mesh: jax.sharding.Mesh=None):
-    """Exchange halo regions of a sharded mesh `` value``. Uses jaxdecomp.halo_exchange."""
-    extents = (halo_size,) * len(sharding_mesh.axis_names)
-    return jaxdecomp.halo_exchange(value, halo_extents=tuple(extents), halo_periods=(True,) * len(extents))
+    """
+    Fill the halos of a sharded mesh padded by :func:`pad_halo` (``factor=1``) with the edges of the blocks of the neighbouring devices
+    (periodically), as ``jaxdecomp.halo_exchange``. Typically before a distributed read.
+    """
+    def exchange(value):
+        for axis, (name, size) in enumerate(zip(sharding_mesh.axis_names, sharding_mesh.devices.shape)):
+            if size == 1: continue
+            block = value.shape[axis] - 2 * halo_size
+            # the lower halo receives the upper edge of the previous device, the upper halo the lower edge of the next one (periodically)
+            lower = jax.lax.ppermute(jax.lax.slice_in_dim(value, block, block + halo_size, axis=axis), name, perm=[(index, (index + 1) % size) for index in range(size)])
+            upper = jax.lax.ppermute(jax.lax.slice_in_dim(value, halo_size, 2 * halo_size, axis=axis), name, perm=[(index, (index - 1) % size) for index in range(size)])
+            interior = jax.lax.slice_in_dim(value, halo_size, block + halo_size, axis=axis)
+            value = jnp.concatenate([lower, interior, upper], axis=axis)
+        return value
+
+    return shard_map(exchange, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),), out_specs=P(*sharding_mesh.axis_names))(value)
 
 
 def _get_pad_constant_numpy(constant_values):
@@ -1494,6 +1515,93 @@ def _load(fn, names, sharding_mesh=None, mpicomm=None, **kwargs):
     return state
 
 
+@partial(jax.jit, static_argnames=['meshsize', 'hermitian_size', 'inverse', 'sharding_mesh'])
+def _pencil_fft3(value, meshsize, hermitian_size=None, inverse=False, sharding_mesh=None):
+    """
+    Fourier transform a 3D mesh sharded over a 2D device grid, with a pencil decomposition.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Mesh to transform. In configuration space, its shape is ``meshsize`` (n0, n1, n2).
+        In Fourier space, its axes are (ky, kz, kx), and kz is of size ``hermitian_size`` for a real field.
+    meshsize : tuple
+        Size (n0, n1, n2) of the mesh in configuration space.
+    hermitian_size : int, default=None
+        Size of the kz axis of the Fourier transform of a real field, n2 // 2 + 1 padded with zero modes to a multiple of the
+        number of devices along the second axis of ``sharding_mesh``. ``None`` for a complex field.
+    inverse : bool, default=False
+        If ``True``, transform from Fourier to configuration space.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh, with two axes.
+
+    Returns
+    -------
+    value : jax.Array
+        Transformed mesh, with the normalization of :func:`jax.numpy.fft.fftn` and :func:`jax.numpy.fft.ifftn`.
+    """
+    n0, n1, n2 = meshsize
+    name0, name1 = sharding_mesh.axis_names
+    ndevices0, ndevices1 = sharding_mesh.devices.shape
+    hermitian = hermitian_size is not None
+    if n0 % ndevices0 or n1 % ndevices1 or n1 % ndevices0 or (not hermitian and n2 % ndevices1):
+        raise ValueError(f'the pencil transform of a mesh {tuple(meshsize)} over {tuple(sharding_mesh.devices.shape)} devices requires meshsize[0] and meshsize[1] '
+                         f'to be multiples of {ndevices0}, meshsize[1]{"" if hermitian else " and meshsize[2]"} of {ndevices1}')
+    # Each device holds a block (n0 / P0, n1 / P1, n2). The z axis is transformed first, then an all-to-all over the second device
+    # axis makes y local, then an all-to-all over the first makes x local. Every FFT runs along the last (contiguous) axis, with
+    # explicit transposes next to the all-to-alls. The Fourier block is (n1 / P0, hermitian_size / P1, n0), as jaxdecomp's layout.
+
+    def forward(value):
+        if hermitian:
+            value = jnp.fft.rfft(value, axis=2)
+            value = jnp.pad(value, ((0, 0), (0, 0), (0, hermitian_size - value.shape[2])))  # (n0 / P0, n1 / P1, hermitian_size)
+        else:
+            value = jnp.fft.fft(value, axis=2)
+        if ndevices1 > 1:
+            value = jax.lax.all_to_all(value, name1, split_axis=2, concat_axis=1, tiled=True)  # (n0 / P0, n1, hermitian_size / P1)
+        value = jnp.fft.fft(jnp.transpose(value, (0, 2, 1)), axis=2)  # (n0 / P0, hermitian_size / P1, n1)
+        if ndevices0 > 1:
+            value = jax.lax.all_to_all(value, name0, split_axis=2, concat_axis=0, tiled=True)  # (n0, hermitian_size / P1, n1 / P0)
+        return jnp.fft.fft(jnp.transpose(value, (2, 1, 0)), axis=2)  # (n1 / P0, hermitian_size / P1, n0)
+
+    def backward(value):
+        value = jnp.transpose(jnp.fft.ifft(value, axis=2), (2, 1, 0))  # (n0, hermitian_size / P1, n1 / P0)
+        if ndevices0 > 1:
+            value = jax.lax.all_to_all(value, name0, split_axis=0, concat_axis=2, tiled=True)  # (n0 / P0, hermitian_size / P1, n1)
+        value = jnp.transpose(jnp.fft.ifft(value, axis=2), (0, 2, 1))  # (n0 / P0, n1, hermitian_size / P1)
+        if ndevices1 > 1:
+            value = jax.lax.all_to_all(value, name1, split_axis=1, concat_axis=2, tiled=True)  # (n0 / P0, n1 / P1, hermitian_size)
+        if hermitian:
+            return jnp.fft.irfft(value[..., :n2 // 2 + 1], n=n2, axis=2)
+        return jnp.fft.ifft(value, axis=2)
+
+    spec = P(name0, name1)
+    return shard_map(backward if inverse else forward, mesh=sharding_mesh, in_specs=(spec,), out_specs=spec)(value)
+
+
+def _get_fft_backend(backend):
+    """
+    Return the FFT backend.
+
+    Parameters
+    ----------
+    backend : str
+        'jax', 'jaxdecomp', or 'auto', which is 'jax'.
+
+    Returns
+    -------
+    backend : str
+        'jax' or 'jaxdecomp'.
+    """
+    if backend == 'auto':
+        backend = 'jax'
+    if backend not in ['jax', 'jaxdecomp']:
+        raise ValueError(f'unknown fft_backend {backend}, choose from [\'auto\', \'jax\', \'jaxdecomp\']')
+    if backend == 'jaxdecomp' and jaxdecomp is None:
+        raise ImportError('fft_backend = \'jaxdecomp\' requires jaxdecomp')
+    return backend
+
+
 @jax.tree_util.register_pytree_node_class
 @dataclass(init=False, frozen=True)
 class MeshAttrs(object):
@@ -1512,7 +1620,9 @@ class MeshAttrs(object):
     dtype : data-type, default=float
         Data type of the mesh.
     fft_backend : str, default='auto'
-        FFT engine to use. Either 'auto', 'jax' or 'jaxdecomp'.
+        FFT engine to use. Either 'auto' (same as 'jax'), 'jax' or 'jaxdecomp'.
+        With 'jax', a 3D mesh sharded over several devices is transformed with a pencil decomposition, which keeps half of the
+        modes of a real field. With 'jaxdecomp', jaxdecomp transforms it and keeps all modes.
     """
     meshsize: staticarray = None
     boxsize: jax.Array = None
@@ -1529,10 +1639,7 @@ class MeshAttrs(object):
         self.__dict__.update(dtype=dtype)
         if boxsize is not None: boxsize = _jnp_array_fill(boxsize, ndim, dtype=self.rdtype)
         if boxcenter is not None: boxcenter = _jnp_array_fill(boxcenter, ndim, dtype=self.rdtype)
-        if fft_backend == 'auto':
-            fft_backend = 'jaxdecomp' if ndim == 3 and jaxdecomp is not None else 'jax'
-        assert fft_backend in ['jax', 'jaxdecomp']
-        self.__dict__.update(meshsize=meshsize, boxsize=boxsize, boxcenter=boxcenter, fft_backend=fft_backend)
+        self.__dict__.update(meshsize=meshsize, boxsize=boxsize, boxcenter=boxcenter, fft_backend=_get_fft_backend(fft_backend))
 
     @property
     def rdtype(self):
@@ -1558,6 +1665,33 @@ class MeshAttrs(object):
     def is_hermitian(self):
         """Whether mesh Fourier modes have Hermitian symmetry. Not available (yet) for jaxdecomp FFTs."""
         return self.fft_backend != 'jaxdecomp' and self.is_real
+
+    @property
+    def is_pencil(self):
+        """
+        Whether the Fourier transform is the pencil transform of a 3D mesh sharded over several devices (``fft_backend='jax'``).
+        The complex mesh then has axes (ky, kz, kx), as with jaxdecomp. For a real field, its kz axis is of size :attr:`hermitian_size`.
+        """
+        return self.fft_backend == 'jax' and self.ndim == 3 and self.sharding_mesh.devices.size > 1
+
+    @property
+    def hermitian_size(self):
+        """
+        Size of the kz axis of the complex mesh of a real field. It is ``meshsize[-1] // 2 + 1``, padded with zero modes to a multiple
+        of the number of devices along the second axis of the sharding mesh for the pencil transform (:attr:`is_pencil`).
+        """
+        size = self.meshsize[-1] // 2 + 1
+        if self.is_pencil:
+            ndevices = self.sharding_mesh.devices.shape[1]
+            size = -(-size // ndevices) * ndevices
+        return size
+
+    @property
+    def complex_axis_order(self):
+        """Order of the axes of the complex mesh, which is (1, 2, 0) for jaxdecomp and the pencil transform, ``None`` (natural order) otherwise."""
+        if self.fft_backend == 'jaxdecomp' or self.is_pencil:
+            return tuple(np.roll(np.arange(self.ndim), shift=2).tolist())
+        return None
 
     def __getstate__(self):
         state = asdict(self)
@@ -1679,10 +1813,8 @@ class MeshAttrs(object):
         if kind == 'index':
             spacing = 1
             kind = 'separation'
-        axis_order = None
-        if self.fft_backend == 'jaxdecomp':
-            axis_order = tuple(np.roll(np.arange(self.ndim), shift=2))
-        return fftfreq(self.meshsize, kind=kind, sparse=sparse, hermitian=self.is_hermitian, spacing=spacing, axis_order=axis_order, sharding_mesh=self.sharding_mesh, dtype=self.rdtype)
+        hermitian = self.hermitian_size if self.is_hermitian else False
+        return fftfreq(self.meshsize, kind=kind, sparse=sparse, hermitian=hermitian, spacing=spacing, axis_order=self.complex_axis_order, sharding_mesh=self.sharding_mesh, dtype=self.rdtype)
 
     xcoords = rcoords
     kcoords = ccoords
@@ -1709,9 +1841,10 @@ class MeshAttrs(object):
         shape = tuple(self.meshsize)
         if 'complex' in name:
             if self.is_hermitian:
-                shape = shape[:-1] + (shape[-1] // 2 + 1,)
-            if self.fft_backend == 'jaxdecomp':
-                shape = tuple(np.roll(shape, shift=2))
+                shape = shape[:-1] + (self.hermitian_size,)
+            axis_order = self.complex_axis_order
+            if axis_order is not None:
+                shape = tuple(shape[axis] for axis in axis_order)
         itemsize = jnp.zeros((), dtype=self.dtype).real.dtype.itemsize
         dtype = jnp.dtype('c{:d}'.format(2 * itemsize) if 'complex' in name else 'f{:d}'.format(itemsize))
         if callable(fill):
@@ -1732,6 +1865,8 @@ class MeshAttrs(object):
             if self.sharding_mesh.axis_names:
                 value = jax.lax.with_sharding_constraint(value, jax.sharding.NamedSharding(self.sharding_mesh, spec=P(*self.sharding_mesh.axis_names)))
             value = fft(value)
+        elif self.is_pencil:
+            value = _pencil_fft3(value, meshsize=self.meshsize, hermitian_size=self.hermitian_size if self.is_hermitian else None, sharding_mesh=self.sharding_mesh)
         else:
             if self.is_hermitian:
                 value = jnp.fft.rfftn(value)
@@ -1754,6 +1889,8 @@ class MeshAttrs(object):
             value = fft(value)
             if self.is_real:
                 value = value.real.astype(self.dtype)
+        elif self.is_pencil:
+            value = _pencil_fft3(value, meshsize=self.meshsize, hermitian_size=self.hermitian_size if self.is_hermitian else None, inverse=True, sharding_mesh=self.sharding_mesh)
         else:
             if self.is_hermitian:
                 value = jnp.fft.irfftn(value, s=tuple(self.meshsize))
@@ -2006,6 +2143,60 @@ for name in ['set',
     _set_binary_at(_UpdateRef, name)
 
 
+def _mirror_frequencies(value, axes):
+    """
+    Return the mesh ``value`` at the opposite wavevector along ``axes``.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Mesh, with frequencies in fftfreq order along ``axes``.
+    axes : iterable
+        Axes to mirror.
+
+    Returns
+    -------
+    value : jax.Array
+        Mesh, whose index i along each of ``axes`` holds the input index (n - i) % n.
+    """
+    for axis in axes:
+        value = jnp.roll(jnp.flip(value, axis=axis), 1, axis=axis)
+    return value
+
+
+def _complex_from_natural(value, mattrs):
+    """
+    Return a complex mesh in the layout of the complex meshes of ``mattrs``.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Complex mesh with axes (kx, ky, kz). For a real field, it holds the modes 0 <= kz <= meshsize[-1] // 2 only.
+    mattrs : MeshAttrs
+        Mesh attributes.
+
+    Returns
+    -------
+    value : jax.Array
+        Complex mesh, with the axis order (:attr:`MeshAttrs.complex_axis_order`), size and sharding of the complex meshes of ``mattrs``.
+    """
+    if mattrs.is_hermitian:
+        value = jnp.pad(value, [(0, 0)] * (value.ndim - 1) + [(0, mattrs.hermitian_size - value.shape[-1])])
+    elif mattrs.is_real:
+        # jaxdecomp stores all modes. The negative kz are the conjugates of the positive ones, at the opposite (kx, ky)
+        size = mattrs.meshsize[-1]
+        nnegative = (size - 1) // 2
+        negative = _mirror_frequencies(value[..., 1:nnegative + 1][..., ::-1], axes=range(value.ndim - 1)).conj()
+        value = jnp.concatenate([value, negative], axis=-1)
+    axis_order = mattrs.complex_axis_order
+    if axis_order is not None:
+        value = jnp.transpose(value, axis_order)
+    sharding_mesh = mattrs.sharding_mesh
+    if sharding_mesh.axis_names:
+        value = jax.lax.with_sharding_constraint(value, jax.sharding.NamedSharding(sharding_mesh, P(*sharding_mesh.axis_names)))
+    return value
+
+
 @jax.tree_util.register_pytree_node_class
 @dataclass(init=False, frozen=True)
 class RealMeshField(BaseMeshField):
@@ -2040,6 +2231,21 @@ class RealMeshField(BaseMeshField):
     def r2c(self):
         """FFT, from real to complex."""
         return ComplexMeshField(self.attrs.r2c(self.value), self.attrs)
+
+    def resize(self, meshsize):
+        """
+        Resample this mesh on a mesh of size ``meshsize`` in the same box, by truncating or zero-padding its Fourier modes.
+
+        Parameters
+        ----------
+        meshsize : int, array_like
+            New mesh size.
+
+        Returns
+        -------
+        mesh : RealMeshField
+        """
+        return self.r2c().resize(meshsize).c2r()
 
     def apply(self, fn: Callable, kind: str=Ellipsis, sparse: bool | None=False):
         """
@@ -2092,6 +2298,10 @@ class RealMeshField(BaseMeshField):
         compensate : bool, default=False
             If ``True``, applies compensation to the mesh before reading.
 
+        backend : str, default='auto'
+            Reading kernel, either 'jax', 'cuda' (for 3D meshes on the GPU) or 'auto' ('cuda' when available).
+            Use 'jax' for forward-mode derivatives, or for derivatives of order > 1 with respect to the positions.
+
         Returns
         -------
         values : jax.Array
@@ -2112,8 +2322,8 @@ class RealMeshField(BaseMeshField):
 
 
 # Avoid this as this accumulates in the GPU memory (jax.clear_caches() to clear the cache)
-@partial(jax.jit, static_argnames=['resampler', 'compensate', 'halo_add'])
-def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensate: bool=False, halo_add: int=0):
+@partial(jax.jit, static_argnames=['resampler', 'compensate', 'halo_add', 'backend'])
+def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensate: bool=False, halo_add: int=0, backend: str='auto'):
     """WARNING: in case of multiprocessing, positions and weights are assumed to be exchanged!"""
 
     resampler = resamplers.get_resampler(resampler)
@@ -2134,7 +2344,8 @@ def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensat
 
     positions = (positions + attrs.boxsize / 2. - attrs.boxcenter) / attrs.cellsize
     out = jnp.zeros_like(positions, shape=positions.shape[:1], dtype=mesh.value.dtype)
-    _read = lambda mesh, positions, out: resampler.read(mesh, positions, out=out)
+    read_kwargs = dict(backend=backend) if resamplers._is_builtin(resampler) else {}  # a user resampler may not know the backend
+    _read = lambda mesh, positions, out: resampler.read(mesh, positions, out=out, **read_kwargs)
 
     #order = resampler.order
     #ishifts = np.arange(order) - (order - 1) // 2
@@ -2150,7 +2361,7 @@ def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensat
         positions = shard_map(s, mesh=sharding_mesh, in_specs=(P(sharding_mesh.axis_names),) * 2, out_specs=P(sharding_mesh.axis_names))(positions, jnp.arange(sharding_mesh.devices.size))
 
         kw_sharding = dict(halo_size=halo_add + resampler.order, sharding_mesh=sharding_mesh)
-        value, offset = pad_halo(value, **kw_sharding, factor=1)
+        value, offset = pad_halo(value, **kw_sharding)
         positions = positions + offset
         #idx = jnp.round(positions[12]).astype(int)
         #idx = idx + jnp.array([44, 0, 0], dtype=int)
@@ -2208,6 +2419,67 @@ class ComplexMeshField(BaseMeshField):
     def c2r(self):
         """FFT, from complex to real. Return :class:`RealMeshField`."""
         return RealMeshField(self.attrs.c2r(self.value), attrs=self.attrs)
+
+    def resize(self, meshsize):
+        """
+        Resample this mesh on a mesh of size ``meshsize`` in the same box, by truncating or zero-padding its Fourier modes.
+        The modes common to both meshes keep their values, up to the normalization of ``r2c``. The Nyquist modes are treated as in
+        :func:`scipy.signal.resample`, so that shrinking, growing back and shrinking again gives the first shrunk mesh.
+
+        Parameters
+        ----------
+        meshsize : int, array_like
+            New mesh size.
+
+        Returns
+        -------
+        mesh : ComplexMeshField
+        """
+        attrs = self.attrs
+        meshsize = staticarray.fill(meshsize, attrs.ndim, dtype='i4')
+        if np.all(meshsize == attrs.meshsize):
+            return self
+        ndim = attrs.ndim
+        # Natural layout (kx, ky, kz). A real field keeps the modes 0 <= kz <= meshsize[-1] // 2 only: those beyond are the padding
+        # of the pencil transform, or the conjugates stored by jaxdecomp
+        value = self.value
+        if attrs.complex_axis_order is not None:
+            value = jnp.transpose(value, np.argsort(attrs.complex_axis_order))
+        if attrs.is_real:
+            value = value[..., :attrs.meshsize[-1] // 2 + 1]
+        for axis, (new, old) in enumerate(zip(meshsize, attrs.meshsize)):
+            if new == old: continue
+            if attrs.is_real and axis == ndim - 1:
+                # The kz axis holds 0 ... n // 2. The opposite kz are the conjugates of these modes at the opposite (kx, ky)
+                keep = min(new, old) // 2 + 1
+                value = jax.lax.slice_in_dim(value, 0, keep, axis=axis)
+                nyquist = value[..., keep - 1:]
+                if new < old and new % 2 == 0:  # the new Nyquist plane also receives the mode -n / 2, which is its alias
+                    value = value.at[..., keep - 1:].set(nyquist + _mirror_frequencies(nyquist, axes=range(ndim - 1)).conj())
+                if new > old:
+                    if old % 2 == 0:  # the old Nyquist plane is split equally between +n / 2 and -n / 2
+                        value = value.at[..., keep - 1:].set(nyquist / 2)
+                    value = jnp.pad(value, [(0, 0)] * (ndim - 1) + [(0, new // 2 + 1 - keep)])
+            else:
+                # In fftfreq order, the (n + 1) // 2 frequencies >= 0 come first, and the n // 2 negative ones last
+                nlow, nhigh = min((new + 1) // 2, (old + 1) // 2), min(new // 2, old // 2)
+                low, high = jax.lax.slice_in_dim(value, 0, nlow, axis=axis), jax.lax.slice_in_dim(value, old - nhigh, old, axis=axis)
+                shape = list(value.shape)
+                shape[axis] = new - nlow - nhigh
+                middle = jnp.zeros(shape, dtype=value.dtype)
+                first = [slice(None)] * ndim
+                first[axis] = slice(0, 1)
+                first = tuple(first)
+                if new < old and new % 2 == 0:  # the new Nyquist mode -new / 2, first of high, also receives +new / 2
+                    high = high.at[first].add(jax.lax.slice_in_dim(value, new // 2, new // 2 + 1, axis=axis))
+                if new > old and old % 2 == 0:  # the old Nyquist mode -old / 2, first of high, is split with +old / 2, first of middle
+                    high = high.at[first].multiply(0.5)
+                    middle = middle.at[first].set(high[first])
+                value = jnp.concatenate([low, middle, high], axis=axis)
+        new_attrs = attrs.clone(meshsize=meshsize)
+        # r2c is unnormalized: the amplitudes scale with the number of cells. Cast, or the float64 ratio would promote a float32 mesh
+        value = value * np.asarray(np.prod(meshsize) / np.prod(attrs.meshsize), dtype=attrs.rdtype)
+        return ComplexMeshField(_complex_from_natural(value, new_attrs), attrs=new_attrs)
 
     def apply(self, fn, sparse=False, kind=Ellipsis):
         """
@@ -2682,6 +2954,9 @@ class ParticleField(object):
         out : str, default='real'
             If 'real', return a :class:`RealMeshField`, else :class:`ComplexMeshField`
             or :class:`ComplexMeshField` if ``dtype`` is complex.
+        backend : str, default='auto'
+            Painting kernel, either 'jax', 'cuda' (for 3D meshes on the GPU) or 'auto' ('cuda' when available).
+            Use 'jax' for forward-mode derivatives, or for derivatives of order > 1 with respect to the positions.
 
         Returns
         -------
@@ -2730,8 +3005,8 @@ class ParticleField(object):
         return new
 
 
-@partial(jax.jit, static_argnames=['resampler',  'interlacing', 'compensate', 'out', 'halo_add'])
-def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', interlacing: int=0, compensate: bool=False, out: str='real', halo_add: int=0):
+@partial(jax.jit, static_argnames=['resampler',  'interlacing', 'compensate', 'out', 'halo_add', 'backend'])
+def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', interlacing: int=0, compensate: bool=False, out: str='real', halo_add: int=0, backend: str='auto'):
     """WARNING: in case of multiprocessing, positions and weights are assumed to be exchanged!"""
 
     resampler = resamplers.get_resampler(resampler)
@@ -2753,7 +3028,7 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
     else:
         kernel_compensate = compensate
 
-    _paint = resampler.paint
+    _paint = partial(resampler.paint, backend=backend) if resamplers._is_builtin(resampler) else resampler.paint  # a user resampler may not know the backend
     if with_sharding:
         shard_shifts = jnp.array(_get_device_origin(attrs.meshsize, sharding_mesh=sharding_mesh))
 
@@ -2774,14 +3049,9 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
             kw_sharding = dict(halo_size=halo_add + resampler.order + interlacing, sharding_mesh=sharding_mesh)
             #print(value.shape)
             value, offset = pad_halo(value, **kw_sharding)
-            #print('padded', value.shape, offset)
             positions = positions + offset
             #print(positions.min(axis=0), positions.max(axis=0), value.shape)
             value = _paint(value, positions, w)
-            #hs = kw_sharding['halo_size']
-            #print(value[:2 * hs].std(), value[-2 * hs:].std(), value[:, :2 * hs].std(), value[:, -2 * hs:].std())
-            value = exchange_halo(value, **kw_sharding)
-            #print('exchanged', value[:2 * hs].std(), value[-2 * hs:].std(), value[:, :2 * hs].std(), value[:, -2 * hs:].std())
             value = unpad_halo(value, **kw_sharding)
             #print('unpadded', value.shape)
         else:
@@ -2888,10 +3158,11 @@ def _get_hermitian_weights(mattrs):
     The rfft stores the last axis for :math:`0 \leq k_z \leq N/2` only. A plane :math:`0 < k_z < N/2` stands for itself and its
     conjugate, so has weight 2. The plane :math:`k_z = 0`, and for even :math:`N` the Nyquist plane :math:`k_z = N/2`, are their own
     conjugates up to a permutation of :math:`(k_x, k_y)`, so every one of their modes is already stored once and has weight 1.
+    The padding of the pencil transform beyond :math:`N/2` (:attr:`MeshAttrs.hermitian_size`) has weight 0.
     """
-    kz = jnp.rint(mattrs.kcoords(kind='separation', sparse=True)[-1] / mattrs.kfun[-1]).astype('i4')
+    kz = jnp.rint(mattrs.kcoords(kind='index', sparse=True)[-1]).astype('i4')
     n = int(mattrs.meshsize[-1])
-    return jnp.where((kz > 0) & ((kz < n // 2) if n % 2 == 0 else True), 2, 1)
+    return jnp.where(kz > n // 2, 0, jnp.where((kz > 0) & ((kz < n // 2) if n % 2 == 0 else True), 2, 1))
 
 
 def _slab_bincount(ibin, weights, length, nslabs=1):

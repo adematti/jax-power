@@ -28,7 +28,9 @@ pip install -e .
 - Python ≥ 3.9
 - `jax`, `jaxlib` (with GPU or TPU support, if applicable)
 - `numpy`
-- [`jaxdecomp`](https://github.com/DifferentiableUniverseInitiative/jaxDecomp) — for distributed FFT and halo exchange
+- optionally, [`jaxdecomp`](https://github.com/DifferentiableUniverseInitiative/jaxDecomp) (`pip install jax-power[jaxdecomp]`), for the `fft_backend='jaxdecomp'` distributed FFT
+
+The CUDA painting and reading kernels (`backend='cuda'`, the default for 3D meshes on the GPU) are compiled at installation when `nvcc` is available (CUDA toolkit, CMake >= 3.18). Without it, the package installs without them and paints and reads in JAX.
 
 We recommend following the [official JAX installation guide](https://jax.readthedocs.io/en/latest/installation.html) to ensure correct setup for your hardware (CPU/GPU/TPU).
 
@@ -98,7 +100,7 @@ jax.distributed.shutdown()
 
 ## 📚 Citation
 
-Multi-GPU 3D FFT and halo exchange support is provided by:
+The optional multi-GPU 3D FFT backend `fft_backend='jaxdecomp'` is provided by:
 
 > **`jaxdecomp`** — [https://github.com/DifferentiableUniverseInitiative/jaxDecomp](https://github.com/DifferentiableUniverseInitiative/jaxDecomp)
 > Developed by *Wassim Kabalan* and *François Lanusse*.
