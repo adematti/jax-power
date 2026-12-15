@@ -372,7 +372,7 @@ def compute_spectrum2_covariance_window_block(window2, k1edges, k2edges, ell1, e
 
             def get_jbar(ell, edges):
                 # k^2-weighted average of j_ell(k s) over each k bin, (nquad, nbin)
-                return get_spherical_jn_tophat_integral(ell)(squad, jnp.asarray(edges)) / (4. / 3. * np.pi * (edges[:, 1]**3 - edges[:, 0]**3))
+                return get_spherical_jn_tophat_integral(ell, norm=True)(squad, jnp.asarray(edges))
 
             # 4 pi int ds s^2 w(s) jbar_q1(k1, s) jbar_q2(k2, s), the bin average of the 'bessel' sum
             return np.asarray(4. * np.pi * (get_jbar(q1, edges1) * wquad[:, None]).T @ get_jbar(q2, edges2))
@@ -691,7 +691,7 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
                     wj = np.zeros((k1.size, k2.size))
                     if window_fields[0] == window_fields[1] and window_fields[2] == window_fields[3]:
                         wj = compute_spectrum2_covariance_window_block(
-                            SS, k1edges, k2edges, ell1, ell2, fields=window_fields,
+                            (SS, SS) if symmetrize else SS, k1edges, k2edges, ell1, ell2, fields=window_fields,
                             cache=cache_rebin, method=method, delta=delta)
                     cov_SS[field][ill1][ill2] += coeff * wj
         if has_shotnoise:

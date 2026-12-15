@@ -16,9 +16,10 @@ from jax import numpy as jnp
 from jax import shard_map
 from jax.sharding import PartitionSpec as P
 
+from . import resamplers
 from .types import WindowMatrix, Mesh2SpectrumPole, Mesh2SpectrumPoles, Mesh2CorrelationPole, Mesh2CorrelationPoles, ObservableLeaf, ObservableTree
-from .utils import get_legendre, get_spherical_jn, get_Ylm, real_gaunt, legendre_product, register_pytree_dataclass
-from .mesh import (BaseMeshField, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, MeshAttrs, _get_hermitian_weights,
+from .utils import get_legendre, get_spherical_jn, get_spherical_jn_tophat_integral, get_Ylm, real_gaunt, legendre_product, register_pytree_dataclass
+from .mesh import (BaseMeshField, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, MeshAttrs, _get_hermitian_weights, _get_nyquist_mask,
                     BinMeshNorm, _is_same_spacing, default_sharding_mesh, __format_meshes, get_mesh_attrs, create_sharded_random, split_particles, compute_normalization, compute_box_normalization)
 
 
@@ -112,7 +113,7 @@ class BinMesh2SpectrumPoles(object):
         return self.sum(mesh, remove_zero=remove_zero) / self.nmodes
 
 
-@partial(register_pytree_dataclass, meta_fields=['ells', 'basis', 'batch_size'])
+@partial(register_pytree_dataclass, meta_fields=['ells', 'basis', 'batch_size', 'bin_average'])
 @dataclass(init=False, frozen=True)
 class BinMesh2CorrelationPoles(object):
     """
@@ -133,8 +134,11 @@ class BinMesh2CorrelationPoles(object):
     mode_oversampling : int, optional
         Oversampling factor for binning.
     basis : str, optional
-        ``'bessel'``: project the Fourier-space mesh onto j_ell(k s) at each s. If the spacing of the wavevectors is the same along all
-        axes, through the sum of the mesh over each distinct |k| (``kbin``): one pass over the mesh, then a sum over the norms for each s.
+        With ``'bessel'``, the Fourier-space mesh is projected onto j_ell(k s) at each s.
+        Else, the correlation function is averaged over the separations of the mesh in each bin.
+    bin_average : bool, default=False
+        In the Bessel basis, whether to average j_ell(k s) over each bin, as the other basis does, rather than take it at the mean
+        separation ``xavg``. Available up to ``ell = 8``.
     """
     edges: jax.Array = None
     nmodes: jax.Array = None
@@ -146,8 +150,10 @@ class BinMesh2CorrelationPoles(object):
     klimit: tuple = None
     mattrs: MeshAttrs = None
     kbin: BinMeshNorm = None
+    bin_average: bool = False
 
-    def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, ells: int | tuple=0, mode_oversampling: int=0, basis=None, klimit=None, batch_size: int=None):
+    def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, ells: int | tuple=0, mode_oversampling: int=0, basis=None, klimit=None, batch_size: int=None,
+                 bin_average: bool=False):
         if not isinstance(mattrs, MeshAttrs):
             mattrs = mattrs.attrs
         kw = _make_edges2('real', mattrs, edges=edges, ells=ells, mode_oversampling=mode_oversampling)
@@ -158,17 +164,21 @@ class BinMesh2CorrelationPoles(object):
             # same over each bin, so the projection is the sum of the mesh per bin, then over the bins. Not with different spacings: the
             # distinct norms are then grouped within half the smallest spacing (_find_unique_edges), and j_ell(k s) varies within a group
             kbin = BinMeshNorm(mattrs, edges={'max': np.inf}, kind='complex')
-        kw.update(basis=basis, batch_size=batch_size, klimit=klimit, kbin=kbin)
+        kw.update(basis=basis, batch_size=batch_size, klimit=klimit, kbin=kbin, bin_average=bin_average)
         self.__dict__.update(kw)
 
     def __call__(self, mesh, ell=0, remove_zero=False):
-        """
+        r"""
         Bin the mesh to compute the correlation function.
 
         Parameters
         ----------
         mesh : array-like or BaseMeshField
             Input mesh.
+        ell : int, default=0
+            Multipole order; in the Bessel basis, the mesh is summed with :math:`i^\ell j_\ell(k s)`, so that the real part of the result
+            is the multipole of the correlation function, odd ones included (the power spectrum multipole :math:`P_\ell` being
+            :math:`(-i)^\ell 4 \pi \int ds\, s^2 j_\ell(k s) \xi_\ell(s)`).
         remove_zero : bool, optional
             Whether to remove the zero mode.
 
@@ -180,7 +190,8 @@ class BinMesh2CorrelationPoles(object):
         if self.basis == 'bessel':
             if remove_zero:
                 value = value.at[(0,) * value.ndim].set(0.)
-            norm = (-1)**(ell // 2) / self.mattrs.meshsize.prod(dtype=self.mattrs.rdtype)
+            # i^ell = (-1)^(ell // 2) times i for odd ell
+            norm = (-1)**(ell // 2) * (1j if ell % 2 else 1.) / self.mattrs.meshsize.prod(dtype=self.mattrs.rdtype)
             if self.kbin is not None:
                 value = self.kbin.sum(value)
                 knorm = self.kbin.xavg
@@ -192,7 +203,9 @@ class BinMesh2CorrelationPoles(object):
             if wmodes is not None: value = value * wmodes
 
             def bin(ibin):
-                return norm * jnp.sum(value * get_spherical_jn(ell)(knorm * self.xavg[ibin]))
+                if self.bin_average: jn = get_spherical_jn_tophat_integral(ell, norm=True)(knorm, self.edges[ibin])[..., 0]
+                else: jn = get_spherical_jn(ell)(knorm * self.xavg[ibin])
+                return norm * jnp.sum(value * jn)
 
             return jax.lax.map(bin, jnp.arange(len(self.xavg)), batch_size=self.batch_size)
         else:
@@ -259,6 +272,127 @@ def compute_mesh2(*meshes: RealMeshField | ComplexMeshField, bin: BinMesh2Spectr
     raise ValueError(f'bin must be either BinMesh2SpectrumPoles or BinMesh2CorrelationPoles, not {type(bin)}')
 
 
+def _compute_mesh2_poles(meshes, fields, bin, vlos=None, swap=False):
+    r"""
+    Compute the multipoles of two meshes, binned with ``bin``, before normalization.
+
+    The power spectrum and the correlation function in the Bessel basis are binned in Fourier space,
+    the correlation function in the real basis on the separation grid.
+
+    Parameters
+    ----------
+    meshes : list
+        The two meshes (real or complex fields).
+    fields : tuple
+        Field identifiers of the meshes.
+    bin : BinMesh2SpectrumPoles, BinMesh2CorrelationPoles
+        Binning operator.
+    vlos : array-like, default=None
+        Global line of sight, or ``None`` for the local one.
+    swap : bool, default=False
+        Whether the local line of sight is that of the second mesh (end point).
+
+    Returns
+    -------
+    num : list
+        For each multipole, :math:`(2\ell + 1) L_\ell(\hat{k} \cdot \hat{\eta}) \delta_1^\ast(k) \delta_2(k)` binned, with :math:`\hat{\eta}`
+        the global line of sight, or for the local one :math:`4\pi \sum_m Y_{\ell m}(\hat{k}) \mathrm{FFT}[\delta_1 Y_{\ell m}]^\ast(k) \delta_2(k)`;
+        in the real basis, :math:`(2\ell + 1) L_\ell(\hat{s} \cdot \hat{\eta}) \mathrm{IFFT}[\delta_1^\ast \delta_2](s)`, or for the local line of sight
+        :math:`4\pi \sum_m Y_{\ell m}(\hat{s}) \mathrm{IFFT}[\mathrm{FFT}[\delta_1 Y_{\ell m}]^\ast \delta_2](s)`.
+    """
+    mattrs = meshes[0].attrs
+    ells = bin.ells
+    nonzeroells = [ell for ell in ells if ell != 0]
+    is_correlation = isinstance(bin, BinMesh2CorrelationPoles)
+    configuration = is_correlation and bin.basis != 'bessel'
+
+    def _2r(mesh):
+        if not isinstance(mesh, RealMeshField):
+            mesh = mesh.c2r()
+        return mesh
+
+    def _2c(mesh):
+        if not isinstance(mesh, ComplexMeshField):
+            mesh = mesh.r2c()
+        return mesh
+
+    def binned(mesh, ell, remove_zero=False):
+        # the correlation function bins each multipole with its own kernel
+        if is_correlation:
+            return bin(mesh, ell=ell, remove_zero=remove_zero)
+        return bin(mesh, remove_zero=remove_zero)
+
+    num = []
+    if vlos is None:  # local, varying line-of-sight
+        if swap: meshes = meshes[::-1]
+        rmesh1 = meshes[0]
+        A0 = _2c(rmesh1 if fields[1] == fields[0] else meshes[1])
+        del meshes
+
+        if 0 in ells:
+            if fields[1] == fields[0]:
+                Aell = A0.clone(value=A0.real**2 + A0.imag**2)  # saves a bit of memory
+            else:
+                Aell = _2c(rmesh1).conj() * A0
+            if configuration: Aell = Aell.c2r()
+            num.append(binned(Aell, 0))
+            del Aell
+
+        if nonzeroells:
+            rmesh1 = _2r(rmesh1)
+            # The real-space grid
+            xvec = mattrs.rcoords(sparse=True)
+            # The separation grid (real basis) or the Fourier-space grid
+            vec = mattrs.rcoords(kind='separation', sparse=True) if configuration else mattrs.kcoords(sparse=True)
+
+            @partial(jax.checkpoint, static_argnums=0)
+            def f(Ylm, carry, im):
+                transform = _2c(rmesh1 * jax.lax.switch(im, Ylm, *xvec))
+                # in the real basis, the product with the second mesh is transformed back before Y_lm(s) multiplies it
+                if configuration: transform = _2r(transform.conj() * A0)
+                carry += transform * jax.lax.switch(im, Ylm, *vec)
+                return carry, im
+
+            init = rmesh1 if configuration else A0
+            init = init.clone(value=jnp.zeros_like(init.value))
+            for ell in nonzeroells:
+                Ylms = [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)]
+                Aell = jax.lax.scan(partial(f, Ylms), init=init, xs=np.arange(len(Ylms)))[0]
+                if not configuration: Aell = Aell.conj() * A0
+                num.append(4. * jnp.pi * binned(Aell, ell, remove_zero=True))
+                # The next multipole's accumulator is this one times zero (not folded by XLA, NaN semantics): a data dependency, so that
+                # it is allocated, in place, after this one is binned. Independent zero initialisations are fused by XLA into one
+                # multi-output broadcast at the start of the program, keeping every multipole's mesh-sized accumulator alive at once
+                # (2 real meshes per multipole with complex FFTs: 22 real meshes for ells 0-16, 14 for 0-8)
+                init = Aell * 0.
+                del Aell
+
+        # End point: the meshes were swapped, which reverses the separation (s -> -s), hence the sign of the odd multipoles
+        if swap: num = [(-1)**ell * value for ell, value in zip(ells, num)]
+
+    else:  # fixed line-of-sight
+        cmeshes = [_2c(mesh) for mesh in meshes[:1 if fields[1] == fields[0] else 2]]
+        del meshes
+        if fields[1] == fields[0]:
+            Aell = cmeshes[0].clone(value=cmeshes[0].real**2 + cmeshes[0].imag**2)  # saves a bit of memory
+        else:
+            Aell = cmeshes[0].conj() * cmeshes[1]
+        del cmeshes
+        if configuration: Aell = Aell.c2r()
+
+        if 0 in ells:
+            num.append(binned(Aell, 0))
+
+        if nonzeroells:
+            # The separation grid (real basis) or the Fourier-space grid
+            vec = mattrs.rcoords(kind='separation', sparse=True) if configuration else mattrs.kcoords(sparse=True)
+            mu = sum(vv * ll for vv, ll in zip(vec, vlos)) / jnp.sqrt(sum(vv**2 for vv in vec)).at[(0,) * mattrs.ndim].set(1.)
+            for ell in nonzeroells:  # TODO: jax.lax.scan
+                num.append((2 * ell + 1) * binned(Aell * get_legendre(ell)(mu), ell, remove_zero=True))
+
+    return num
+
+
 def compute_mesh2_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMesh2SpectrumPoles=None, los: str | np.ndarray='z') -> Mesh2SpectrumPoles:
     r"""
     Compute the power spectrum multipoles from mesh.
@@ -281,7 +415,6 @@ def compute_mesh2_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
     -------
     result : Mesh2SpectrumPoles
     """
-
     meshes, fields = _format_meshes(*meshes)
     rdtype = meshes[0].real.dtype
     mattrs = meshes[0].attrs
@@ -291,105 +424,15 @@ def compute_mesh2_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
 
     los, vlos, swap = _format_los(los, ndim=mattrs.ndim)
     attrs = dict(los=vlos if vlos is not None else los)
-    ells = bin.ells
-
-    def _2r(mesh):
-        if not isinstance(mesh, RealMeshField):
-            mesh = mesh.c2r()
-        return mesh
-
-    def _2c(mesh):
-        if not isinstance(mesh, ComplexMeshField):
-            mesh = mesh.r2c()
-        return mesh
-
-    if vlos is None:  # local, varying line-of-sight
-        nonzeroells = ells
-        if nonzeroells[0] == 0: nonzeroells = nonzeroells[1:]
-        if swap: meshes = meshes[::-1]
-
-        rmesh1 = meshes[0]
-        A0 = _2c(rmesh1 if fields[1] == fields[0] else meshes[1])
-        #print('jax', rmesh1.value.std(), A0.value.std())
-        del meshes
-
-        num = []
-        if 0 in ells:
-            if fields[1] == fields[0]:
-                Aell = A0.clone(value=A0.real**2 + A0.imag**2)  # saves a bit of memory
-            else:
-                Aell = _2c(rmesh1).conj() * A0
-            num.append(bin(Aell))
-            del Aell
-
-        if nonzeroells:
-            rmesh1 = _2r(rmesh1)
-            # The real-space grid
-            xvec = mattrs.rcoords(sparse=True)
-            # The Fourier-space grid
-            kvec = mattrs.kcoords(sparse=True)
-
-            @partial(jax.checkpoint, static_argnums=0)
-            def f(Ylm, carry, im):
-                carry += _2c(rmesh1 * jax.lax.switch(im, Ylm, *xvec)) * jax.lax.switch(im, Ylm, *kvec)
-                return carry, im
-
-            init = A0.clone(value=jnp.zeros_like(A0.value))
-            for ell in nonzeroells:
-                Ylms = [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)]
-                #jax.debug.inspect_array_sharding(jnp.zeros_like(A0.value), callback=print)
-                xs = np.arange(len(Ylms))
-                #print('jax', ell, jax.lax.scan(partial(f, Ylms), init=A0.clone(value=jnp.zeros_like(A0.value)), xs=xs)[0].value.std())
-                Aell = jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0].conj() * A0
-                #Aell = sum(_2c(rmesh1 * Ylm(*xvec)) * Ylm(*kvec) for Ylm in Ylms).conj() * A0
-                # Project on to 1d k-basis (averaging over mu=[-1, 1])
-                #print('jax', ell, A0.value.std(), Aell.value.std())
-                num.append(4. * jnp.pi * bin(Aell, remove_zero=True))
-                # The next multipole's accumulator is this one times zero (not folded by XLA, NaN semantics): a data dependency, so that
-                # it is allocated, in place, after this one is binned. Independent zero initialisations are fused by XLA into one
-                # multi-output broadcast at the start of the program, keeping every multipole's mesh-sized accumulator alive at once
-                init = Aell * 0.
-                del Aell
-
-        # jax-mesh convention is F(k) = \sum_{r} e^{-ikr} F(r); let us correct it here
-        if swap: num = list(map(jnp.conj, num))
-        num = [num.real if ell % 2 == 0 else num.imag for ell, num in zip(ells, num)]
-        # Format the num results into :class:`Mesh2SpectrumPoles` instance
-        spectrum = []
-        for ill, ell in enumerate(ells):
-            spectrum.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=num[ill], num_shotnoise=jnp.zeros_like(num[ill]), norm=norm,
-                                              volume=mattrs.kfun.prod() * bin.nmodes, ell=ell, attrs=attrs))
-        return Mesh2SpectrumPoles(spectrum)
-
-    else:  # fixed line-of-sight
-
-        for imesh, mesh in enumerate(meshes[:1 if fields[1] == fields[0] else 2]):
-            meshes[imesh] = _2c(mesh)
-        if fields[1] == fields[0]:
-            Aell = meshes[0].clone(value=meshes[0].real**2 + meshes[0].imag**2)  # saves a bit of memory
-        else:
-            Aell = meshes[0].conj() * meshes[1]
-        del meshes
-
-        nonzeroells = ells
-        if nonzeroells[0] == 0: nonzeroells = nonzeroells[1:]
-
-        num = []
-        if 0 in ells:
-            num.append(bin(Aell))
-
-        if nonzeroells:
-            kvec = mattrs.kcoords(sparse=True)
-            mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.sqrt(sum(kk**2 for kk in kvec)).at[(0,) * mattrs.ndim].set(1.)
-            for ell in nonzeroells:  # TODO: jax.lax.scan
-                num.append((2 * ell + 1) * bin(Aell * get_legendre(ell)(mu), remove_zero=True))
-
-        num = [num.real if ell % 2 == 0 else num.imag for ell, num in zip(ells, num)]
-        spectrum = []
-        for ill, ell in enumerate(ells):
-            spectrum.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=num[ill], num_shotnoise=jnp.zeros_like(num[ill]), norm=norm,
-                                              volume=mattrs.kfun.prod() * bin.nmodes, ell=ell, attrs=attrs))
-        return Mesh2SpectrumPoles(spectrum)
+    num = _compute_mesh2_poles(meshes, fields, bin, vlos=vlos, swap=swap)
+    del meshes
+    # The odd multipoles are the imaginary part
+    num = [num.real if ell % 2 == 0 else num.imag for ell, num in zip(bin.ells, num)]
+    spectrum = []
+    for ill, ell in enumerate(bin.ells):
+        spectrum.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=num[ill], num_shotnoise=jnp.zeros_like(num[ill]), norm=norm,
+                                          volume=mattrs.kfun.prod() * bin.nmodes, ell=ell, attrs=attrs))
+    return Mesh2SpectrumPoles(spectrum)
 
 
 def compute_mesh2_correlation(*meshes: RealMeshField | ComplexMeshField, bin: BinMesh2CorrelationPoles=None, los: str | np.ndarray='z') -> Mesh2CorrelationPoles:
@@ -423,110 +466,13 @@ def compute_mesh2_correlation(*meshes: RealMeshField | ComplexMeshField, bin: Bi
 
     los, vlos, swap = _format_los(los, ndim=mattrs.ndim)
     attrs = dict(los=vlos if vlos is not None else los)
-    ells = bin.ells
-
-    def _2r(mesh):
-        if not isinstance(mesh, RealMeshField):
-            mesh = mesh.c2r()
-        return mesh
-
-    def _2c(mesh):
-        if not isinstance(mesh, ComplexMeshField):
-            mesh = mesh.r2c()
-        return mesh
-
-    if vlos is None:  # local, varying line-of-sight
-        nonzeroells = ells
-        if nonzeroells[0] == 0: nonzeroells = nonzeroells[1:]
-        if swap: meshes = meshes[::-1]
-
-        rmesh1 = meshes[0]
-        A0 = _2c(rmesh1 if fields[1] == fields[0] else meshes[1])
-        del meshes
-
-        num = []
-
-        if 0 in ells:
-            if fields[1] == fields[0]:
-                Aell = A0.clone(value=A0.real**2 + A0.imag**2)  # saves a bit of memory
-            else:
-                Aell = _2c(rmesh1).conj() * A0
-            if bin.basis != 'bessel': Aell = Aell.c2r()  # convert to real space
-            num.append(bin(Aell, ell=0))
-            del Aell
-
-        if nonzeroells:
-            rmesh1 = _2r(rmesh1)
-            # The real-space grid
-            xvec = mattrs.rcoords(sparse=True)
-            # The separation grid
-            svec = mattrs.rcoords(kind='separation', sparse=True)
-            kvec = mattrs.kcoords(sparse=True)
-
-            @partial(jax.checkpoint, static_argnums=0)
-            def f(Ylm, carry, im):
-                if bin.basis != 'bessel':
-                    carry += _2r(_2c(rmesh1 * jax.lax.switch(im, Ylm, *xvec)).conj() * A0) * jax.lax.switch(im, Ylm, *svec)
-                else:
-                    carry += _2c(rmesh1 * jax.lax.switch(im, Ylm, *xvec)).conj() * A0 * jax.lax.switch(im, Ylm, *kvec)
-                return carry, im
-
-            init = (rmesh1 if bin.basis != 'bessel' else A0).clone(value=jnp.zeros_like((rmesh1 if bin.basis != 'bessel' else A0).value))
-            for ell in nonzeroells:
-                Ylms = [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)]
-                xs = np.arange(len(Ylms))
-                Aell = jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0]
-                num.append(4. * jnp.pi * bin(Aell, ell=ell, remove_zero=True))
-                # The next multipole's accumulator is this one times zero (not folded by XLA, NaN semantics): a data dependency, so that
-                # it is allocated, in place, after this one is binned. Independent zero initialisations are fused by XLA into one
-                # multi-output broadcast at the start of the program, keeping every multipole's mesh-sized accumulator alive at once
-                # (2 real meshes per multipole with complex FFTs: 22 real meshes for ells 0-16, 14 for 0-8)
-                init = Aell * 0.
-                del Aell
-
-        num = [num.real for num in num]
-        # Format the num results into :class:`Mesh2CorrelationPoles` instance
-        correlation = []
-        for ill, ell in enumerate(ells):
-            correlation.append(Mesh2CorrelationPole(s=bin.xavg, s_edges=bin.edges, nmodes=bin.nmodes, num_raw=num[ill] / mattrs.cellsize.prod(), norm=norm,
-                                                    volume=mattrs.cellsize.prod() * bin.nmodes, ell=ell, attrs=attrs))
-        return Mesh2CorrelationPoles(correlation)
-
-    else:  # fixed line-of-sight
-
-        for imesh, mesh in enumerate(meshes[:1 if fields[1] == fields[0] else 2]):
-            meshes[imesh] = _2c(mesh)
-        if fields[1] == fields[0]:
-            Aell = meshes[0].clone(value=meshes[0].real**2 + meshes[0].imag**2)  # saves a bit of memory
-        else:
-            Aell = meshes[0].conj() * meshes[1]
-        if bin.basis != 'bessel': Aell = Aell.c2r()  # convert to real space
-        del meshes
-
-        nonzeroells = ells
-        if nonzeroells[0] == 0: nonzeroells = nonzeroells[1:]
-
-        num = []
-        if 0 in ells:
-            num.append(bin(Aell, ell=0))
-
-        if nonzeroells:
-            svec = mattrs.rcoords(kind='separation', sparse=True)
-            kvec = mattrs.kcoords(sparse=True)
-            if bin.basis != 'bessel':
-                mu = sum(ss * ll for ss, ll in zip(svec, vlos)) / jnp.sqrt(sum(ss**2 for ss in svec)).at[(0,) * mattrs.ndim].set(1.)
-            else:
-                mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.sqrt(sum(kk**2 for kk in kvec)).at[(0,) * mattrs.ndim].set(1.)
-            for ell in nonzeroells:  # TODO: jax.lax.scan
-                num.append((2 * ell + 1) * bin(Aell * get_legendre(ell)(mu), ell=ell, remove_zero=True))
-
-        num = [num.real for num in num]
-        correlation = []
-        for ill, ell in enumerate(ells):
-            correlation.append(Mesh2CorrelationPole(s=bin.xavg, s_edges=bin.edges, nmodes=bin.nmodes, num_raw=num[ill] / mattrs.cellsize.prod(), norm=norm,
-                                                    volume=mattrs.cellsize.prod() * bin.nmodes, ell=ell, attrs=attrs))
-        return Mesh2CorrelationPoles(correlation)
-
+    num = _compute_mesh2_poles(meshes, fields, bin, vlos=vlos, swap=swap)
+    del meshes
+    correlation = []
+    for ill, ell in enumerate(bin.ells):
+        correlation.append(Mesh2CorrelationPole(s=bin.xavg, s_edges=bin.edges, nmodes=bin.nmodes, num_raw=num[ill].real / mattrs.cellsize.prod(), norm=norm,
+                                                volume=mattrs.cellsize.prod() * bin.nmodes, ell=ell, attrs=attrs))
+    return Mesh2CorrelationPoles(correlation)
 
 
 def compute_box2_normalization(*inputs: RealMeshField | ParticleField, bin: BinMesh2SpectrumPoles | BinMesh2CorrelationPoles=None) -> jax.Array:
@@ -598,9 +544,17 @@ def compute_fkp2_normalization(*fkps: FKPField, bin: BinMesh2SpectrumPoles | Bin
     return norm
 
 
-def compute_fkp2_shotnoise(*fkps: FKPField | ParticleField, bin: BinMesh2SpectrumPoles | BinMesh2CorrelationPoles=None, fields: tuple=None):
-    """
+def compute_fkp2_shotnoise(*fkps: FKPField | ParticleField, bin: BinMesh2SpectrumPoles | BinMesh2CorrelationPoles=None, fields: tuple=None,
+                           los: str | np.ndarray='z', resampler: str=None, interlacing: int=0, compensate: bool=False):
+    r"""
     Compute the FKP shot noise for the power spectrum and correlation function.
+
+    Without ``bin``, the sum of the products of the weights. With ``bin``, the shot noise of the estimator, for each multipole: the sum of the
+    products of the weights times the power spectrum of one particle painted as the measured meshes (``resampler``, ``interlacing``,
+    ``compensate``), averaged over its position within the cell, without the zero mode, binned as
+    :func:`compute_mesh2_spectrum` or :func:`compute_mesh2_correlation` bins the measured power spectrum (with ``bin.klimit`` and the
+    line of sight ``los``). The line of sight is taken constant over the painting kernel. Without ``resampler``, the painting is ideal
+    (the particle power is 1 at all nonzero wavevectors), and the power spectrum gets the sum of the products of the weights, in the monopole only.
 
     Parameters
     ----------
@@ -610,6 +564,14 @@ def compute_fkp2_shotnoise(*fkps: FKPField | ParticleField, bin: BinMesh2Spectru
         Binning operator. Only used to return a list of shotnoise estimates for each multipole.
     fields : tuple, list, optional
         Field identifiers; pass e.g. [0, 0] if two fields sharing the same positions are given as input.
+    los : str or array-like, default='z'
+        The line of sight given to :func:`compute_mesh2_spectrum` or :func:`compute_mesh2_correlation`.
+    resampler : str, default=None
+        The resampler of the measured meshes, one of ['ngp', 'cic', 'tsc', 'pcs']; ``None`` for an ideal painting.
+    interlacing : int, default=0
+        The order of interlacing of the measured meshes (no interlacing if 0 or 1).
+    compensate : bool, default=False
+        Whether the measured meshes are compensated.
 
     Returns
     -------
@@ -622,27 +584,88 @@ def compute_fkp2_shotnoise(*fkps: FKPField | ParticleField, bin: BinMesh2Spectru
             return fkp.particles
         return fkp
 
+    shotnoise = 0.
     if fields[1] == fields[0]:  # same positions
         particles = [get_particles(fkp) for fkp in fkps]
-        shotnoise = jnp.sum(particles[0].weights * particles[1].weights)
-        scale = 1.
-        klimit = getattr(bin, 'klimit', None)
-        if klimit is not None:  # count number of modes
-            kvec = bin.mattrs.kcoords(sparse=True)
-            knorm = jnp.sqrt(sum(kk**2 for kk in kvec))
-            scale = jnp.sum((knorm >= klimit[0]) & (knorm <= klimit[-1])) / knorm.size
-            del knorm
-        shotnoise = scale * shotnoise
+        weights = particles[0].weights * particles[1].weights
+        shotnoise = jnp.sum(weights)
+    if bin is None:
+        return shotnoise
+    if fields[1] != fields[0]:
+        return [jnp.zeros_like(bin.xavg) for ell in bin.ells]
+    is_correlation = isinstance(bin, BinMesh2CorrelationPoles)
+    if resampler is None and not is_correlation:
+        return [shotnoise * (ell == 0) * jnp.ones_like(bin.xavg) for ell in bin.ells]
+    mattrs = bin.mattrs
+    if resampler is None:
+        painted_shotnoise = mattrs.create(kind='complex', fill=1.)
+        painted_shotnoise = painted_shotnoise.clone(value=painted_shotnoise.value.at[(0,) * mattrs.ndim].set(0.))
     else:
-        shotnoise = 0.
-    if bin is not None:
-        if isinstance(bin, BinMesh2CorrelationPoles):
-            mask_shotnoise = (bin.edges[..., 0] <= 0.) & (bin.edges[..., 1] >= 0.)
-            mask_shotnoise = mask_shotnoise / bin.mattrs.cellsize.prod()
+        # This is the power spectrum of one painted particle, averaged over its position within the cell. The autocorrelation of the kernel of the
+        # resampler, the B-spline of order p, is the B-spline of order 2 p, so this is the transform of a particle at the origin painted with
+        # the B-spline of order 2 p and the same interlacing. Without interlacing, it is the aliasing sum of Jing (2005)
+        resampler = resamplers.get_resampler(resampler)
+        if not resamplers._is_builtin(resampler):
+            raise NotImplementedError('the painted shot noise is computed in closed form for the resamplers ngp, cic, tsc and pcs only')
+        order = 2 * resampler.order
+
+        def node_weight(separation, order):
+            # The weight that painting gives to a node at this separation from the particle, in cell units, along one axis, is the centered
+            # B-spline of this order (recursion of Cox and de Boor). resamplers._resampler_kernels_1d stops at order 4
+            if order == 1: return ((separation >= -0.5) & (separation < 0.5)).astype(separation.dtype)
+            return ((order / 2. + separation) * node_weight(separation + 0.5, order - 1)
+                    + (order / 2. - separation) * node_weight(separation - 0.5, order - 1)) / (order - 1)
+
+        # As in ParticleField.paint, the particle is painted on each interlaced mesh at this shift, shifted back by a phase in Fourier space,
+        # and the meshes are averaged. The weights are the same along all axes
+        interlacing = max(interlacing, 1)
+        shifts = np.arange(interlacing) / interlacing
+        nodes = jnp.arange(-resampler.order - 2, resampler.order + 3, dtype=mattrs.rdtype)  # these cover the support of the kernel
+        node_weights = node_weight(nodes - jnp.asarray(shifts[:, None], dtype=mattrs.rdtype), order)  # (nshifts, nnodes)
+
+        def fn(value, kcirc):
+            for shift, weight in zip(shifts, node_weights):
+                term = jnp.exp(1j * shift * sum(kcirc)) / interlacing
+                for kaxis in kcirc: term = term * jnp.sum(weight * jnp.exp(-1j * kaxis[..., None] * nodes), axis=-1)
+                value = value + term.astype(value.dtype)
+            return value
+
+        painted_shotnoise = mattrs.create(kind='complex', fill=0.).apply(fn, kind='circular', sparse=True)
+        if interlacing > 1: painted_shotnoise = painted_shotnoise.clone(value=jnp.where(_get_nyquist_mask(mattrs), painted_shotnoise.value, 0.))
+        if compensate: painted_shotnoise = painted_shotnoise.apply(resampler.compensate).apply(resampler.compensate)
+        # It is real up to rounding, as the shifts r and interlacing - r give conjugate terms
+        painted_shotnoise = painted_shotnoise.clone(value=painted_shotnoise.value.real.at[(0,) * mattrs.ndim].set(0.).astype(painted_shotnoise.value.dtype))
+    if is_correlation and bin.basis != 'bessel':
+        painted_shotnoise = painted_shotnoise.c2r()
+        vec = mattrs.rcoords(kind='separation', sparse=True)
+    else:
+        vec = mattrs.kcoords(sparse=True)
+
+    def binned(mesh, ell, remove_zero=False):
+        # the correlation function bins each multipole with its own kernel
+        if is_correlation:
+            return bin(mesh, ell=ell, remove_zero=remove_zero)
+        return bin(mesh, remove_zero=remove_zero)
+
+    vlos = _format_los(los, ndim=mattrs.ndim)[1]
+    num = []
+    for ell in bin.ells:
+        if ell == 0:
+            num.append(shotnoise * binned(painted_shotnoise, ell))
+        elif vlos is None:
+            # Local line of sight: each particle contributes Y_ellm(x) Y_ellm(k or s), summed over m
+            value = 0.
+            for m in range(-ell, ell + 1):
+                Ylm = get_Ylm(ell, m, reduced=False, real=True)
+                value += jnp.sum(weights * Ylm(*particles[0].positions.T)) * Ylm(*vec)
+            num.append(4. * jnp.pi * binned(painted_shotnoise * value, ell, remove_zero=True))
         else:
-            mask_shotnoise = jnp.ones_like(bin.xavg)
-        return [shotnoise * (ell == 0) * mask_shotnoise for ell in bin.ells]
-    return shotnoise
+            mu = sum(vv * ll for vv, ll in zip(vec, vlos)) / jnp.sqrt(sum(vv**2 for vv in vec)).at[(0,) * mattrs.ndim].set(1.)
+            num.append(shotnoise * (2 * ell + 1) * binned(painted_shotnoise * get_legendre(ell)(mu), ell, remove_zero=True))
+    if is_correlation:  # as compute_mesh2_correlation's num_raw
+        return [value.real / mattrs.cellsize.prod() for value in num]
+    # as compute_mesh2_spectrum's num_raw: the odd multipoles are the imaginary part, zero here
+    return [value.real if ell % 2 == 0 else value.imag for ell, value in zip(bin.ells, num)]
 
 
 @functools.lru_cache(maxsize=None)
@@ -1137,6 +1160,9 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         ``window`` must then carry ``wa_orders`` 0 and 1, the latter (odd multipoles) computed with the line-of-sight leg
         weighted by :math:`1 / x` (see :func:`get_smooth2_window_bin_attrs` with ``wide_angle=True``).
         Only the geometric line-of-sight change is included, as in ``pypower``.
+        For a ``window`` measured with the end-point line of sight (``los='endpoint'`` in its ``attrs``, the line-of-sight leg being
+        the second mesh), the order-:math:`n` terms change sign as :math:`(-1)^n`: the expansion is about :math:`\\mathbf{x}_2 = \\mathbf{d} + \\mathbf{s} / 2`
+        instead of :math:`\\mathbf{x}_1 = \\mathbf{d} - \\mathbf{s} / 2`.
     kwargs : dict
         Options of the FFTlog path:
 
@@ -1190,6 +1216,9 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         ellsin = [ellin if isinstance(ellin, tuple) else (ellin, 0) for ellin in ellsin]
     #kout = jnp.where(bin.nmodes == 0, 0., bin.xavg)
     kout = bin.xavg
+    # window measured with the end-point line of sight: the order-n wide-angle terms change sign as (-1)^n
+    window_los = next(iter(window)).attrs.get('los', None)
+    wa_sign = -1 if isinstance(window_los, str) and window_los == 'endpoint' else 1
 
     wmat_tmp = {}
     interp_order = 1
@@ -1215,7 +1244,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         tophats = {}
         rows = []
         for ell in ells:
-            jout = get_spherical_jn_tophat_integral(ell)(squad, jnp.asarray(out_edges)) / (4. / 3. * np.pi * (out_edges[:, 1]**3 - out_edges[:, 0]**3))
+            jout = get_spherical_jn_tophat_integral(ell, norm=True)(squad, jnp.asarray(out_edges))
             row = []
             for icol in range(len(ellsin)):
                 # the kernel of this theory column, per order p of the product of the two legs' Legendre polynomials
@@ -1257,7 +1286,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
 
             # Window kernel sum_q coeff Q_q^(n)(s) s^n, including the folded wide-angle terms if requested
             swindow = next(iter(window)).coords('s')
-            Qs = sum(coeff * get_w(q, n) * swindow**n for q, n, coeff in get_window_coeffs(ell, (ellin, wain), wide_angle=wide_angle))
+            Qs = sum(wa_sign**n * coeff * get_w(q, n) * swindow**n for q, n, coeff in get_window_coeffs(ell, (ellin, wain), wide_angle=wide_angle))
 
             if 'quadrature' in flags:
                 from scipy.interpolate import make_interp_spline
@@ -1265,7 +1294,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
                 Qs = np.broadcast_to(np.asarray(Qs), swindow.shape)
                 Qquad = jnp.asarray(make_interp_spline(np.log(np.asarray(swindow)), Qs, k=3)(np.log(np.asarray(squad))))
                 # output side: k^2-weighted average of j_ell(k s) over each output bin, (nquad, nout)
-                jout = get_spherical_jn_tophat_integral(ell)(squad, jnp.asarray(out_edges)) / (4. / 3. * np.pi * (out_edges[:, 1]**3 - out_edges[:, 0]**3))
+                jout = get_spherical_jn_tophat_integral(ell, norm=True)(squad, jnp.asarray(out_edges))
                 # theory side: the theory bin's top hat in configuration space, (nquad, nin), as with 'tophat'
                 tophat = BesselIntegral(edgesin, squad, ell=ellin, edges=True, method='exact', mode='backward').w
                 # forward transform convention of CorrelationToSpectrum, 4 pi (-1)^(ell // 2) int ds s^2 j_ell(k s) xi(s)
@@ -2070,7 +2099,7 @@ def compute_mesh2_spectrum_window(*meshes: RealMeshField | ComplexMeshField | Me
     for ill, ell in enumerate(ells):
         observable.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=jnp.zeros_like(bin.xavg), num_shotnoise=jnp.zeros_like(bin.xavg), norm=jnp.ones_like(bin.xavg) * norm[ill], ell=ell))
         stop = start + observable[-1].size
-        # meshes swapped (endpoint line of sight): conjugate, as compute_mesh2_spectrum, i.e. flip the sign of odd multipoles
+        # meshes swapped (endpoint line of sight): as compute_mesh2_spectrum, the separation is reversed, which flips the sign of the odd multipoles
         wmat[start:stop] = wmat[start:stop].real if ell % 2 == 0 else (-1 if swap else 1) * wmat[start:stop].imag
         start = stop
     wmat = wmat.real
@@ -2196,7 +2225,7 @@ def compute_mesh2_spectrum_mean(*meshes: RealMeshField | ComplexMeshField | Mesh
     spectrum, start = [], 0
     for ell in ells:
         stop = start + len(bin.xavg)
-        # meshes swapped (endpoint line of sight): conjugate, as compute_mesh2_spectrum, i.e. flip the sign of odd multipoles
+        # meshes swapped (endpoint line of sight): as compute_mesh2_spectrum, the separation is reversed, which flips the sign of the odd multipoles
         num = (value[start:stop].real if ell % 2 == 0 else (-1 if swap else 1) * value[start:stop].imag) * norm
         spectrum.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=num, num_shotnoise=jnp.zeros_like(num),
                                           norm=jnp.ones_like(bin.xavg) * norm, volume=mattrs.kfun.prod() * bin.nmodes, ell=ell, attrs=attrs))

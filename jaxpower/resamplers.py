@@ -141,18 +141,20 @@ def _get_resampler_backend(backend, ndim):
     return backend
 
 
-def _ffi_call(name, dtype, result_shape_dtypes):
+def _ffi_call(name, dtype, result_shape_dtypes, **kwargs):
     """
     Return the XLA FFI call to a CUDA kernel.
 
     Parameters
     ----------
     name : str
-        Kernel name, 'paint', 'read' or 'read_gradient'.
+        Kernel name, 'paint', 'read', 'read_gradient' or 'readkick'.
     dtype : np.dtype
         Floating-point type, 'f4' or 'f8', which selects the precision of the kernel.
     result_shape_dtypes : jax.ShapeDtypeStruct
         Shape and type of the output.
+    **kwargs : dict
+        Other arguments of :func:`jax.ffi.ffi_call`, e.g. ``input_output_aliases`` for an output written in place of an input.
 
     Returns
     -------
@@ -161,7 +163,7 @@ def _ffi_call(name, dtype, result_shape_dtypes):
     if _cuda is None:
         raise RuntimeError('jaxpower was installed without its CUDA extension: reinstall it where nvcc is available, or use backend = \'jax\'')
     precision = {np.dtype('f4'): 'f32', np.dtype('f8'): 'f64'}[np.dtype(dtype)]
-    return jax.ffi.ffi_call(f'jaxpower_{name}_{precision}', result_shape_dtypes, vmap_method='sequential')
+    return jax.ffi.ffi_call(f'jaxpower_{name}_{precision}', result_shape_dtypes, vmap_method='sequential', **kwargs)
 
 
 def _vary_like(value, *likes):
@@ -282,6 +284,9 @@ def paint(mesh: tuple | jax.Array, positions, weights=1., order: int=2, backend:
     else:
         mesh = jnp.asarray(mesh)
     if _get_resampler_backend(backend, mesh.ndim) == 'cuda':
+        if jnp.iscomplexobj(mesh):  # the CUDA kernels are for real meshes
+            if weights is None: weights = 1.
+            return jax.lax.complex(*[paint(part(mesh), positions, part(weights), order=order, backend=backend) for part in [jnp.real, jnp.imag]])
         dtype = mesh.dtype
         positions = positions.astype(dtype)
         if weights is None or isinstance(weights, numbers.Number):  # a scalar weight multiplies the mesh, no weight array
@@ -331,7 +336,10 @@ def read(mesh: jax.Array, positions, order: int=2, out=None, backend: str='auto'
         Values (N,) read at the positions.
     """
     if _get_resampler_backend(backend, mesh.ndim) == 'cuda':
-        values = _cuda_read(mesh, positions.astype(mesh.dtype), order)
+        if jnp.iscomplexobj(mesh):  # the CUDA kernels are for real meshes
+            values = jax.lax.complex(*[read(part(mesh), positions, order=order, backend=backend) for part in [jnp.real, jnp.imag]])
+        else:
+            values = _cuda_read(mesh, positions.astype(mesh.dtype), order)
         return values if out is None else out + values
     shape = np.asarray(mesh.shape, dtype='i8')
     idtype = _get_index_dtype(np.prod(shape))

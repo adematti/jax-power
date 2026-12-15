@@ -825,6 +825,7 @@ def test_sympy():
 
 
 
+@jax.enable_x64(True)
 def test_sharded_spectrum():
 
     def get_theory(kmax=0.3, dk=0.005):
@@ -886,13 +887,14 @@ def test_sharded_spectrum():
         assert np.allclose(test.value(), read(ref_fn).value())
 
 
+@jax.enable_x64(True)
 def test_pypower():
 
     def get_random_catalog(mattrs, size=int(1e6), seed=42):
         seed = jax.random.key(seed)
         particles = generate_uniform_particles(mattrs, size, seed=seed)
         def sample(key, shape):
-            return jax.random.uniform(key, shape, dtype=mattrs.dtype)
+            return jax.random.uniform(key, shape, dtype=mattrs.rdtype)
         weights = create_sharded_random(sample, seed, shape=particles.size, out_specs=P(*mattrs.sharding_mesh.axis_names))
         return particles.clone(weights=weights)
 
@@ -918,7 +920,8 @@ def test_pypower():
 
         return Particles(allgather(particles.positions), allgather(particles.weights))
 
-    mattrs = MeshAttrs(boxsize=1000., boxcenter=600., meshsize=64)
+    # pypower keeps the Nyquist planes, and here all the modes (complex mesh)
+    mattrs = MeshAttrs(boxsize=1000., boxcenter=600., meshsize=64, dtype='c16', nyquist='keep')
     pattrs = mattrs.clone(boxsize=800.)
     data = get_random_catalog(pattrs, seed=42)
     randoms = get_random_catalog(pattrs, seed=84)
@@ -1016,7 +1019,8 @@ def test_ref():
 
     pkvec = lambda kvec: pk(jnp.sqrt(sum(kk**2 for kk in kvec)))
 
-    with create_sharding_mesh() as sharding_mesh:
+    # Double precision is needed, as some modes lie on the edges of the bins
+    with jax.enable_x64(True), create_sharding_mesh() as sharding_mesh:
         mattrs = MeshAttrs(boxsize=1000., boxcenter=500., meshsize=128)
         #mesh = generate_gaussian_mesh(mattrs, pkvec, seed=(42, 'index'), unitary_amplitude=True)
         size = 128 * 1024
@@ -1034,21 +1038,22 @@ def test_ref():
             return compute(mesh, los=los, bin=bin)
 
         ells = (0, 2, 4)
-        ref = {'x': 21.670490100264796, 'firstpoint': 21.291201853409884, 'endpoint': 21.291201853409884}
+        # the references are for zeroed Nyquist planes
+        ref = {'x': 21.670539616118855, 'firstpoint': 21.291062425751154, 'endpoint': 21.291062425751154}
         bin = BinMesh2SpectrumPoles(mattrs, edges={'step': 4 * mattrs.kfun.min()}, ells=ells)
         result = {}
         for los in ['x', 'firstpoint', 'endpoint']:
             result[los] = run(bin, los).value().std()
-            assert np.allclose(result[los], ref[los])
+            assert np.allclose(result[los], ref[los], atol=0.)
 
-        ref = {('x', None): 5.757059813978167e-05, ('firstpoint', None): 5.551960630086784e-05, ('endpoint', None): 5.551960630086784e-05,
-               ('x', 'bessel'): 5.757059813978167e-05, ('firstpoint', 'bessel'): 5.551960630086784e-05, ('endpoint', 'bessel'): 5.551960630086784e-05}
+        ref = {('x', None): 5.6670221614298105e-05, ('firstpoint', None): 5.6187285238797984e-05, ('endpoint', None): 5.6187285238797984e-05,
+               ('x', 'bessel'): 0.00020923280133520035, ('firstpoint', 'bessel'): 3.788837618996953e-05, ('endpoint', 'bessel'): 3.788837618996953e-05}
         result = {}
         for basis in [None, 'bessel']:
-            bin = BinMesh2CorrelationPoles(mattrs, edges={'step': 4 * mattrs.cellsize.min()}, ells=ells)
+            bin = BinMesh2CorrelationPoles(mattrs, edges={'step': 4 * mattrs.cellsize.min()}, ells=ells, basis=basis)
             for los in ['x', 'firstpoint', 'endpoint']:
                 result[los, basis] = run(bin, los).value().std()
-                assert np.allclose(result[los, basis], ref[los, basis])
+                assert np.allclose(result[los, basis], ref[los, basis], atol=0.)
 
 
 
