@@ -77,17 +77,10 @@ def test_sharding():
 def test_exchange_array():
     from jax.experimental import mesh_utils
     from jax.sharding import PartitionSpec as P
-    from jaxpower.mesh import _exchange_array_jax, _exchange_inverse_jax, _exchange_array_mpi, _exchange_inverse_mpi
-
-    def _identity_fn(x):
-        return x
+    from jaxpower.mesh import _exchange_array_mpi, _exchange_inverse_mpi
 
     def allclose(array1, array2):
         return all(np.allclose(shard1.data, shard2.data) for shard1, shard2 in zip(array1.addressable_shards, array2.addressable_shards))
-
-    def allgather(array):
-        return jax.jit(_identity_fn, out_shardings=jax.sharding.NamedSharding(array.sharding.mesh, P()))(array).addressable_data(0)
-
 
     #device_mesh_shape = (4,)
     #devices = mesh_utils.create_device_mesh(device_mesh_shape)
@@ -97,20 +90,6 @@ def test_exchange_array():
     with create_sharding_mesh() as sharding_mesh:
         print(sharding_mesh)
         ndevices = sharding_mesh.devices.size
-
-        if False:
-            array = create_sharded_random(jax.random.uniform, jax.random.key(42), shape=(1024,), out_specs=P(sharding_mesh.axis_names))
-            device = jnp.floor(array * ndevices).astype('i4')
-            print(device.min(), device.max())
-            exchanged, indices = _exchange_array_jax(array, device, pad=jnp.nan, return_indices=True)
-            #tmp = [_.data[~np.isnan(_.data)] for _ in exchanged.addressable_shards]
-            #print(jax.process_index(), [(tt.min(), tt.max()) for tt in tmp])
-            array2 = _exchange_inverse_jax(exchanged, indices)
-            assert allclose(array2, array)
-            #jax.debug.inspect_array_sharding(array, callback=print)
-            #jax.debug.inspect_array_sharding(array2, callback=print)
-            assert np.allclose(allgather(array2), allgather(array))
-            #assert np.allclose(allgather(array2), allgather(array))
 
         if False:
             from mpi4py import MPI
@@ -145,6 +124,9 @@ def test_exchange_array():
                     assert np.all(mask)
                 weights2 = inverse(exchange(weights))
                 assert np.allclose(weights2, weights)
+                # Particles on their device already: they stay there
+                epositions2, exchange2, inverse2 = exchange_particles(mattrs, epositions, backend='jax', return_inverse=True)
+                assert allclose(inverse2(epositions2), epositions) and allclose(inverse2(exchange2(eweights)), eweights)
 
 
 def test_halo():

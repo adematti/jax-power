@@ -624,7 +624,7 @@ def _identity_fn(x):
   return x
 
 
-def make_array_from_single_device_arrays(sharding, per_device_arrays, return_slices=False, pad=None):
+def make_array_from_single_device_arrays(sharding, per_device_arrays, return_slices=False, pad=None, size=None):
     """
     Create a global array from single-device arrays, padding to equal size if needed.
     Calls :func:`jax.make_array_from_single_device_arrays`.
@@ -642,6 +642,10 @@ def make_array_from_single_device_arrays(sharding, per_device_arrays, return_sli
         They must exist globally.
     return_slices : bool, default=False
         If True, also return the list of slices corresponding to each device data in the global array.
+    pad : callable or str or float, default=None
+        Padding function or specification, see :func:`make_array_from_process_local_data`. If ``None``, pad with NaN.
+    size : int, default=None
+        If given, pad the array of each device to this size. Else, pad to the maximum size across all devices.
 
     Returns
     -------
@@ -693,7 +697,7 @@ def make_array_from_single_device_arrays(sharding, per_device_arrays, return_sli
         else:  # constant value
             pad = _get_pad_constant_jax(pad)
 
-    max_size = all_size.max().item()
+    max_size = all_size.max().item() if size is None else size
     if not np.all(all_size == max_size):
         per_device_arrays = [pad(per_device_chunk, [(0, max_size - per_device_chunk.shape[0])] + [(0, 0)] * (ndim - 1)) for per_device_chunk in per_device_arrays]
     array = _make_array(per_device_arrays)
@@ -704,80 +708,231 @@ def make_array_from_single_device_arrays(sharding, per_device_arrays, return_sli
     return array
 
 
-def _allgather_single_device_arrays(sharding, arrays, return_slices=False, **kwargs):
-    tmp, slices = make_array_from_single_device_arrays(sharding, arrays, return_slices=True, **kwargs)
-    # Line below fails with no attribute .with_spec for jax 0.6.2
-    #tmp = jax.jit(_identity_fn, out_shardings=sharding.with_spec(P()))(tmp).addressable_data(0)  # replicated accross all devices
-    tmp = jax.jit(_identity_fn, out_shardings=jax.sharding.NamedSharding(sharding.mesh, P()))(tmp).addressable_data(0)
-    tmp = jnp.concatenate([tmp[sl] for sl in slices], axis=0)
-    if return_slices:
-        sizes = np.cumsum([0] + [sl.stop - sl.start for sl in slices])
-        slices = [slice(start, stop) for start, stop in zip(sizes[:-1], sizes[1:])]
-        return tmp, slices
-    return tmp
+def _round_size(size, nbits=4):
+    """
+    Round an array size up, such that arrays of similar sizes share the compiled functions.
+
+    Parameters
+    ----------
+    size : int
+        Size.
+    nbits : int, default=4
+        The size increases by at most a fraction ``1 / 2**nbits``.
+
+    Returns
+    -------
+    size : int
+        Rounded size, at least 1.
+    """
+    step = max(2**(int(size).bit_length() - 1 - nbits), 1)
+    return max(math.ceil(size / step) * step, 1)
 
 
-def _exchange_array_jax(array, device, pad=0, return_indices=False):
-    # Exchange array along the first (0) axis
-    # TODO: generalize to any axis
-    sharding = array.sharding
-    ndevices = sharding.num_devices
-    per_host_arrays = [_.data for _ in array.addressable_shards]
-    per_host_devices = [_.data for _ in device.addressable_shards]
-    devices = sharding.mesh.devices.ravel().tolist()
-    local_devices = [_.device for _ in per_host_arrays]
-    per_device_final_arrays = [None] * len(local_devices)
-    per_host_indices = [[] for i in range(len(local_devices))]
-    slices = [None] * ndevices
+# The functions below are called from a single place, but stay at the module level: defined in _exchange_particles_jax, they would be compiled at each call
+@partial(jax.jit, static_argnames=['shape_devices', 'sharding_mesh'])
+def _get_routing_jax(positions, sizes, boxsize, boxcenter, shape_devices, sharding_mesh):
+    """
+    Return the routing of particles to devices according to their positions. All arrays exchanged with these particles share it.
 
-    for idevice in range(ndevices):
-        # single-device arrays
-        per_device_chunks = []
-        for ilocal_device, (per_host_array, per_host_device, local_device) in enumerate(zip(per_host_arrays, per_host_devices, local_devices)):
-            mask_idevice = per_host_device == idevice
-            per_device_chunks.append(jax.device_put(per_host_array[mask_idevice], local_device, donate=True))
-            if return_indices: per_host_indices[ilocal_device].append(jax.device_put(np.flatnonzero(mask_idevice), local_device, donate=True))
-        # create a global array, then replicate on all devices (gather would be better, but isn't available in JAX)
-        tmp, slices[idevice] = _allgather_single_device_arrays(sharding, per_device_chunks, return_slices=True)
-        del per_device_chunks
-        if devices[idevice] in local_devices:
-            per_device_final_arrays[local_devices.index(devices[idevice])] = jax.device_put(tmp, devices[idevice], donate=True)
-        del tmp
+    Parameters
+    ----------
+    positions : jax.Array
+        Sharded positions, of shape (N_particles, ndim).
+    sizes : jax.Array
+        Number of particles on each device. The rows that follow them are ignored.
+    boxsize, boxcenter : array_like
+        Box size and center.
+    shape_devices : tuple
+        Number of devices along each axis of the box.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh.
 
-    final = make_array_from_single_device_arrays(sharding, per_device_final_arrays, pad=pad)
-    if return_indices:
-        for ilocal_device, local_device in enumerate(local_devices):
-            per_host_indices[ilocal_device] = jax.device_put(jnp.concatenate(per_host_indices[ilocal_device]), local_device, donate=True)
-        return final, (per_host_indices, slices)
-    return final
+    Returns
+    -------
+    device : jax.Array
+        Destination device of each particle. It is the number of devices for the rows to ignore.
+    rank : jax.Array
+        Rank of each particle among those that have the same origin and the same destination.
+    counts : jax.Array
+        Number of particles for each (origin, destination).
+    noutside : jax.Array
+        Number of particles out of the box.
+    """
+    axis_names = sharding_mesh.axis_names
+    ndevices = sharding_mesh.devices.size
+
+    def route(positions, size):
+        # Device index along each axis of the box
+        idx_axes = jnp.floor((positions + boxsize / 2. - boxcenter) / (boxsize / jnp.array(shape_devices)))
+        is_particle = jnp.arange(positions.shape[0]) < size[0]
+        # The comparison is made on floats, such that NaN positions are out of the box
+        noutside = jnp.sum(is_particle & ~jnp.all((idx_axes >= 0) & (idx_axes < jnp.array(shape_devices)), axis=-1))
+        device = jnp.ravel_multi_index(jnp.unstack(idx_axes.astype('i4'), axis=-1), shape_devices, mode='clip')
+        device = jnp.where(is_particle, device, ndevices)
+        # A cumulative sum for each destination gives the ranks without sorting the particles
+        rank, counts = jnp.zeros(positions.shape[0], dtype='i4'), []
+        for idevice in range(ndevices):
+            is_destination = device == idevice
+            cumulative_count = jnp.cumsum(is_destination, dtype='i4')
+            rank = jnp.where(is_destination, cumulative_count - 1, rank)
+            counts.append(cumulative_count[-1])
+        # Gather the counts of all origins. JAX does not know that the output of all_gather is the same on all devices, but knows it for psum
+        counts = jnp.zeros((ndevices, ndevices), dtype='i4').at[jax.lax.axis_index(axis_names)].set(jnp.stack(counts))
+        return device.astype('i2'), rank, jax.lax.psum(counts, axis_names), jax.lax.psum(noutside, axis_names)
+
+    return shard_map(route, mesh=sharding_mesh, in_specs=(P(axis_names), P(axis_names)), out_specs=(P(axis_names), P(axis_names), P(), P()))(positions, sizes)
 
 
-def _exchange_inverse_jax(array, indices):
-    # Reciprocal exchange
-    per_host_indices, slices = indices
-    sharding = array.sharding
-    ndevices = sharding.num_devices
-    per_device_arrays = [_.data for _ in array.addressable_shards]
-    devices = sharding.mesh.devices.ravel().tolist()
-    local_devices = [_.device for _ in per_device_arrays]
-    per_device_final_arrays = [None] * len(local_devices)
+def _get_block_slots(device, rank, idevice, ndevices, block_size):
+    """
+    Return the position of particles in the blocks that a device sends, one block for each destination.
 
-    for idevice in range(ndevices):
-        per_device_chunks = []
-        for ilocal_device, (per_host_array, local_device) in enumerate(zip(per_device_arrays, local_devices)):
-            sl = slices[devices.index(local_device)][idevice]
-            per_device_chunks.append(jax.device_put(per_host_array[sl], local_device, donate=True))
-        tmp = _allgather_single_device_arrays(sharding, per_device_chunks, return_slices=False)
-        del per_device_chunks
-        if devices[idevice] in local_devices:
-            ilocal_device = local_devices.index(devices[idevice])
-            indices = per_host_indices[ilocal_device]
-            tmp = jax.device_put(tmp, devices[idevice], donate=True)
-            tmp = jnp.empty_like(tmp).at[indices].set(tmp)
-            per_device_final_arrays[local_devices.index(devices[idevice])] = jax.device_put(tmp, devices[idevice], donate=True)
-        del tmp
+    Parameters
+    ----------
+    device, rank : jax.Array
+        Destination and rank of the particles of this device, see :func:`_get_routing_jax`.
+    idevice : int
+        Index of this device.
+    ndevices : int
+        Number of devices.
+    block_size : int
+        Number of rows of each block.
 
-    return make_array_from_single_device_arrays(sharding, per_device_final_arrays)
+    Returns
+    -------
+    slots : jax.Array
+        Index of each particle in the concatenated blocks. It is past their end for the particles that are not sent.
+    """
+    is_sent = (device < ndevices) & (device != idevice)
+    # The product is computed with 32-bit integers, as device is stored with 16 bits
+    return jnp.where(is_sent, device.astype('i4') * block_size + rank, ndevices * block_size + jnp.arange(rank.size, dtype='i4'))
+
+
+@partial(jax.jit, static_argnames=['block_size', 'size', 'sharding_mesh'])
+def _exchange_array_jax(array, device, rank, counts, pad, block_size, size, sharding_mesh):
+    """
+    Send the rows of an array to their destination devices. On each device, rows are ordered by device of origin, then as in the input.
+
+    Parameters
+    ----------
+    array : jax.Array
+        Sharded array.
+    device, rank, counts : jax.Array
+        Routing, see :func:`_get_routing_jax`.
+    pad : jax.Array
+        Value of the rows that complete the output. It is either constant, or a sharded array of the same shape as the output.
+    block_size : int
+        Number of rows of the blocks exchanged between devices. It is at least the largest number of particles sent from one device to another.
+    size : int
+        Number of rows of the output on each device.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh.
+
+    Returns
+    -------
+    array : jax.Array
+        Sharded array.
+    """
+    axis_names = sharding_mesh.axis_names
+    ndevices = sharding_mesh.devices.size
+
+    def exchange(array, device, rank, pad):
+        idevice, shape_row = jax.lax.axis_index(axis_names), array.shape[1:]
+        # Pack the rows to send in one block for each destination, then exchange the blocks
+        blocks = jnp.zeros((ndevices * block_size,) + shape_row, dtype=array.dtype)
+        blocks = blocks.at[_get_block_slots(device, rank, idevice, ndevices, block_size)].set(array, mode='drop', unique_indices=True)
+        blocks = jax.lax.all_to_all(blocks.reshape((ndevices, block_size) + shape_row), axis_names, split_axis=0, concat_axis=0)
+        blocks = blocks.reshape((ndevices * block_size,) + shape_row)
+        # Rows received from each origin follow one another in the output: find the origin of each output row, then its place in the block of this origin
+        stops = jnp.cumsum(counts[:, idevice])
+        starts = stops - counts[:, idevice]
+        idx_output = jnp.arange(size, dtype='i4')
+        origin = jnp.minimum(jnp.searchsorted(stops, idx_output, side='right'), ndevices - 1)
+        output = blocks[jnp.minimum(origin * block_size + idx_output - starts[origin], ndevices * block_size - 1)]
+        is_particle = idx_output < stops[-1]
+        output = jnp.where(is_particle.reshape((size,) + (1,) * len(shape_row)), output, pad)
+        # Rows that stay on this device are not in the blocks: the memory of the blocks is then small when most particles are on their device already
+        idx_stay = jnp.where(device == idevice, starts[idevice] + rank, size + jnp.arange(rank.size, dtype='i4'))
+        return output.at[idx_stay].set(array, mode='drop', unique_indices=True)
+
+    spec_pad = P(axis_names) if pad.ndim == array.ndim else P()
+    return shard_map(exchange, mesh=sharding_mesh, in_specs=(P(axis_names),) * 3 + (spec_pad,), out_specs=P(axis_names))(array, device, rank, pad)
+
+
+@partial(jax.jit, static_argnames=['block_size', 'sharding_mesh'])
+def _exchange_inverse_jax(array, device, rank, counts, block_size, sharding_mesh):
+    """
+    Send the rows of an array back to their devices of origin, in their original order. This is the inverse of :func:`_exchange_array_jax`.
+
+    Parameters
+    ----------
+    array : jax.Array
+        Sharded array, in the order of the output of :func:`_exchange_array_jax`.
+    device, rank, counts : jax.Array
+        Routing, see :func:`_get_routing_jax`.
+    block_size : int
+        Number of rows of the blocks exchanged between devices, as in :func:`_exchange_array_jax`.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh.
+
+    Returns
+    -------
+    array : jax.Array
+        Sharded array. The rows that the routing ignores are zero.
+    """
+    axis_names = sharding_mesh.axis_names
+    ndevices = sharding_mesh.devices.size
+
+    def exchange(array, device, rank):
+        idevice, shape_row = jax.lax.axis_index(axis_names), array.shape[1:]
+        # Rows received from each origin follow one another: pack them in one block for each origin, then exchange the blocks
+        starts = jnp.cumsum(counts[:, idevice]) - counts[:, idevice]
+        idx_blocks = starts[:, None] + jnp.arange(block_size, dtype='i4')
+        blocks = jax.lax.all_to_all(array[jnp.minimum(idx_blocks, array.shape[0] - 1)], axis_names, split_axis=0, concat_axis=0)
+        blocks = blocks.reshape((ndevices * block_size,) + shape_row)
+        # Each particle reads its row where it was packed, or directly in the input if it stayed on this device
+        output = blocks.at[_get_block_slots(device, rank, idevice, ndevices, block_size)].get(mode='fill', fill_value=0)
+        output_stay = array[jnp.minimum(starts[idevice] + rank, array.shape[0] - 1)]
+        return jnp.where((device == idevice).reshape((device.size,) + (1,) * len(shape_row)), output_stay, output)
+
+    return shard_map(exchange, mesh=sharding_mesh, in_specs=(P(axis_names),) * 3, out_specs=P(axis_names))(array, device, rank)
+
+
+@partial(jax.jit, static_argnames=['size', 'shape_devices', 'dtype', 'sharding_mesh'])
+def _get_uniform_positions(boxsize, boxcenter, size, shape_devices, dtype, sharding_mesh, seed=42):
+    """
+    Return positions that are uniform in the domain of each device.
+
+    Parameters
+    ----------
+    boxsize, boxcenter : array_like
+        Box size and center.
+    size : int
+        Number of positions on each device.
+    shape_devices : tuple
+        Number of devices along each axis of the box.
+    dtype : dtype
+        Type of the positions.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh.
+    seed : int, default=42
+        Random seed.
+
+    Returns
+    -------
+    positions : jax.Array
+        Sharded positions.
+    """
+    axis_names = sharding_mesh.axis_names
+
+    def get_positions(idevice):
+        idx_axes = jnp.stack(jnp.unravel_index(idevice[0], shape_devices))
+        key = jax.random.fold_in(jax.random.key(seed), idevice[0])
+        # Positions are kept away from the edges of the domain, such that rounding errors do not move them to another device
+        uniform = jax.random.uniform(key, (size, len(shape_devices)), dtype=dtype, minval=0.01, maxval=0.99)
+        return ((idx_axes + uniform) / jnp.array(shape_devices) * boxsize + boxcenter - boxsize / 2.).astype(dtype)
+
+    return shard_map(get_positions, mesh=sharding_mesh, in_specs=P(axis_names), out_specs=P(axis_names))(jnp.arange(sharding_mesh.devices.size))
 
 
 @default_sharding_mesh
@@ -803,50 +958,75 @@ def _check_device_layout(shape, sharding_mesh=None):
 
 @default_sharding_mesh
 def _exchange_particles_jax(attrs, positions: jax.Array | np.ndarray=None, return_inverse=False, sharding_mesh=None):
-
-    # In jitted function, positions.sharding is None, so first need to check it exists
-    def array_is_not_sharded(array):
-        return (getattr(array, 'sharding', None) is not None) and (getattr(array.sharding, 'mesh', None) is None)
-
-    def get(array, pad=None):
-        array = jnp.asarray(array)
-        if array_is_not_sharded(array):
-            array = make_array_from_process_local_data(array, pad=pad)
-        return array
-
-    positions = jnp.asarray(positions)
-    input_is_not_sharded = array_is_not_sharded(positions)
-    input_slice = slice(None)
-    if input_is_not_sharded:
-        positions, input_slice = make_array_from_process_local_data(positions, return_slice=True, pad=_get_pad_uniform_jax(attrs))
-
+    """Exchange particles between devices. Parameters and outputs are those of :func:`exchange_particles`."""
     _check_device_layout(attrs.meshsize, sharding_mesh=sharding_mesh)
-    shape_devices = np.array(sharding_mesh.devices.shape + (1,) * (attrs.ndim - sharding_mesh.devices.ndim))
-    #size_devices = shape_devices.prod(dtype='i4')
-    idx_out_devices = (positions + attrs.boxsize / 2. - attrs.boxcenter) / (attrs.boxsize / shape_devices)
-    idx_out_devices = jnp.floor(idx_out_devices).astype('i4')
-    assert jnp.all((idx_out_devices >= 0) & (idx_out_devices < shape_devices)), 'some particles are out of the box; wrap particle positions: (positions - (mattrs.boxcenter - mattrs.boxsize / 2.)) % mattrs.boxsize + (mattrs.boxcenter - mattrs.boxsize / 2.)'
-    idx_out_devices = jnp.ravel_multi_index(jnp.unstack(idx_out_devices, axis=-1), tuple(shape_devices))
+    shape_devices = sharding_mesh.devices.shape + (1,) * (attrs.ndim - sharding_mesh.devices.ndim)
+    sharding = jax.sharding.NamedSharding(sharding_mesh, P(sharding_mesh.axis_names,))
+    devices = sharding_mesh.devices.ravel().tolist()
+    local_devices = sharding_mesh.local_devices
+    ndevices = len(devices)
 
-    positions = _exchange_array_jax(positions, idx_out_devices, pad=_get_pad_uniform_jax(attrs), return_indices=return_inverse)
-    #positions = _exchange_array_jax(positions, idx_out_devices, pad=0., return_indices=return_inverse)
-    if return_inverse:
-        positions, indices = positions
+    def get_shards(array):
+        shards = {shard.device: shard.data for shard in array.addressable_shards}
+        return [shards[local_device] for local_device in local_devices]
+
+    def split(array):
+        # One array for each local device. An array that is not sharded is that of this process
+        if is_array_sharded(array): return get_shards(array)
+        if isinstance(array, np.ndarray): return np.array_split(array, len(local_devices))
+        return jnp.array_split(jnp.asarray(array), len(local_devices))
+
+    input_is_sharded = is_array_sharded(positions)
+    input_sizes = np.array([len(array) for array in split(positions)], dtype='i4')
+    sizes = jax.make_array_from_process_local_data(sharding, input_sizes)
+    input_size = sizes.max().item()
+    if not input_is_sharded: input_size = _round_size(input_size)
+
+    def get(array):
+        # Sharded array with input_size rows on each device. The routing ignores those added here
+        per_device_arrays = []
+        for per_device_array, local_device in zip(split(array), local_devices, strict=True):
+            per_device_array = jax.device_put(per_device_array[:input_size], local_device)
+            pad_size = input_size - per_device_array.shape[0]
+            if pad_size: per_device_array = jnp.pad(per_device_array, [(0, pad_size)] + [(0, 0)] * (per_device_array.ndim - 1))
+            per_device_arrays.append(per_device_array)
+        global_shape = (ndevices * input_size,) + per_device_arrays[0].shape[1:]
+        return jax.make_array_from_single_device_arrays(global_shape, sharding, per_device_arrays)
+
+    positions = get(positions)
+    device, rank, counts, noutside = _get_routing_jax(positions, sizes, attrs.boxsize, attrs.boxcenter, shape_devices=shape_devices, sharding_mesh=sharding_mesh)
+    assert noutside == 0, 'some particles are out of the box; wrap particle positions: (positions - (mattrs.boxcenter - mattrs.boxsize / 2.)) % mattrs.boxsize + (mattrs.boxcenter - mattrs.boxsize / 2.)'
+
+    # Sizes of the output and of the blocks. They set the shapes of the arrays, so they must be known outside of the compiled functions
+    host_counts = np.asarray(counts.addressable_data(0))
+    output_sizes = host_counts.sum(axis=0)
+    size = _round_size(output_sizes.max())
+    # Particles that stay on their device are not in the blocks
+    block_size = _round_size(np.where(np.eye(ndevices, dtype='?'), 0, host_counts).max())
+    assert max(ndevices * block_size, size) + input_size < 2**31, 'too many particles per device for 32-bit indices'
 
     def exchange(values, pad=0):
-        values = get(values, pad=pad)
-        return _exchange_array_jax(values, idx_out_devices, pad=pad, return_indices=False)
+        values = get(values)
+        if pad is None: pad = jnp.nan
+        if not isinstance(pad, str) and not callable(pad):
+            return _exchange_array_jax(values, device, rank, counts, jnp.asarray(pad).astype(values.dtype), block_size=block_size, size=size, sharding_mesh=sharding_mesh)
+        # The padding depends on the exchanged values
+        values = _exchange_array_jax(values, device, rank, counts, jnp.zeros((), dtype=values.dtype), block_size=block_size, size=size, sharding_mesh=sharding_mesh)
+        per_device_arrays = [value[:output_sizes[devices.index(local_device)]] for value, local_device in zip(get_shards(values), local_devices, strict=True)]
+        return make_array_from_single_device_arrays(sharding, per_device_arrays, pad=pad, size=size)
 
     exchange.backend = 'jax'
+
+    # The positions that complete the output are uniform: if they were all the same, they would fall in a single cell of the pair counts
+    pad_positions = _get_uniform_positions(attrs.boxsize, attrs.boxcenter, size=size, shape_devices=shape_devices, dtype=positions.dtype, sharding_mesh=sharding_mesh)
+    positions = _exchange_array_jax(positions, device, rank, counts, pad_positions, block_size=block_size, size=size, sharding_mesh=sharding_mesh)
 
     if return_inverse:
 
         def inverse(values):
-            exchanged = _exchange_inverse_jax(values, indices)
-            if input_is_not_sharded:
-                exchanged = np.concatenate([shard.data for shard in exchanged.addressable_shards])
-                exchanged = exchanged[input_slice]
-            return exchanged
+            values = _exchange_inverse_jax(values, device, rank, counts, block_size=block_size, sharding_mesh=sharding_mesh)
+            if input_is_sharded: return values
+            return np.concatenate([value[:local_size] for value, local_size in zip(get_shards(values), input_sizes, strict=True)])
 
         inverse.backend = 'jax'
 
@@ -857,13 +1037,13 @@ def _exchange_particles_jax(attrs, positions: jax.Array | np.ndarray=None, retur
 def _all_to_all_mpi(data, counts=None, mpicomm=None, return_recvcounts=False):
     """
     All-to-all communication.
-    This uses ``Scatterv``, which avoids mpi4py pickling, and also
+    This uses ``Alltoallv``, which avoids mpi4py pickling, and also
     avoids the 2 GB mpi4py limit for bytes using a custom datatype
 
     Parameters
     ----------
-    data : array_like or None
-        On `mpiroot`, this gives the data to split and scatter.
+    data : array_like
+        Local data, with the chunks to send to each rank one after the other.
     counts : array, default=None
         Size of data chunks to send to each rank.
         An array or list of size ``mpicomm.size``.
@@ -929,7 +1109,7 @@ def _all_to_all_mpi(data, counts=None, mpicomm=None, return_recvcounts=False):
 
     # the return array
     recvbuffer = np.empty(newshape, dtype=dtype, order='C')
-    # do the scatter
+    # do the all-to-all
     mpicomm.Barrier()
     mpicomm.Alltoallv([data, (sendcounts, sendoffsets), dt], [recvbuffer, (recvcounts, recvoffsets), dt])
     dt.Free()
@@ -1300,12 +1480,7 @@ def _exchange_particles_mpi(attrs, positions: jax.Array | np.ndarray=None, retur
 
 
 @default_mpicomm
-def _get_distributed_backend(array, backend='auto', mpicomm=None, **kwargs):
-
-    if backend == 'auto' and isinstance(array, np.ndarray):
-        if jax.distributed.is_initialized():
-            if mpicomm is not None and all(mpicomm.allgather(len(jax.local_devices()) == 1)):
-                backend = 'mpi'
+def _get_distributed_backend(backend='auto', mpicomm=None, **kwargs):
     if backend == 'auto':
         backend = 'jax'
     if backend == 'mpi':
@@ -1327,18 +1502,22 @@ def exchange_particles(attrs, positions: jax.Array | np.ndarray=None, return_inv
     return_inverse : bool, default=False
         If ``True``, also return the inverse exchange function.
     backend : str, default='auto'
-        Distributed backend to use. Either 'auto', 'jax' or 'mpi'.
+        Distributed backend to use. Either 'jax', to exchange particles between devices, 'mpi', to exchange them between processes
+        through the memory of the host, or 'auto', which is 'jax'. Both backends return particles in the same order.
     **kwargs : keyword arguments
         If the MPI backend is used, the MPI communicator ``mpicomm``.
 
     Returns
     -------
     positions : jax.Array or np.ndarray
-        Exchanged particle positions.
+        Exchanged particle positions. Random positions complete them, such that all devices have the same number of rows. With the 'jax'
+        backend, this number is rounded up by at most 1 / 16, and the random positions are in the domain of their device.
     exchange : callable
-        Function to exchange other particle attributes according to the same scheme.
+        Function to exchange other particle attributes according to the same scheme. Its argument ``pad`` (default is 0) sets the values of
+        the rows that complete the array, see :func:`make_array_from_process_local_data`.
     inverse : callable, optional
-        Inverse exchange function, if ``return_inverse`` is ``True``.
+        Inverse exchange function, if ``return_inverse`` is ``True``. It returns the numpy array of this process, except with the 'jax' backend
+        for sharded input positions, for which it returns a sharded array.
     """
     if not len(sharding_mesh.axis_names):
 
@@ -1352,7 +1531,7 @@ def exchange_particles(attrs, positions: jax.Array | np.ndarray=None, return_inv
             return positions, exchange, inverse
         return positions, exchange
 
-    backend, kwargs = _get_distributed_backend(positions, backend=backend, **kwargs)
+    backend, kwargs = _get_distributed_backend(backend=backend, **kwargs)
     if backend == 'jax':
         kwargs.pop('return_type', None)
         return _exchange_particles_jax(attrs, positions, return_inverse=return_inverse, sharding_mesh=sharding_mesh, **kwargs)
@@ -2521,14 +2700,11 @@ def _get_extent(*positions, mpicomm=None):
     """Return minimum physical extent (min, max) corresponding to input positions."""
     if not positions:
         raise ValueError('positions must be provided if boxsize and boxcenter are not specified, or check is True')
-    backend, kw = _get_distributed_backend(positions[0], mpicomm=mpicomm)
-    if backend == 'jax' and isinstance(positions[0], np.ndarray) and jax.process_count() > 1:
-        # 'jax' is chosen for numpy arrays when a process has several devices; but numpy arrays are process-local,
-        # so the jnp reductions below would give each process its own extent (and its own mesh): reduce over MPI
-        backend, kw = 'mpi', {'mpicomm': mpicomm if mpicomm is not None else get_mpicomm()}
+    # numpy arrays are process-local, so jnp reductions would give each process its own extent (and its own mesh): reduce over MPI
+    with_mpi = isinstance(positions[0], np.ndarray) and jax.process_count() > 1
     # Find bounding coordinates
     nonempty_positions = [pos for pos in positions if pos.size]
-    if backend == 'jax':
+    if not with_mpi:
         if nonempty_positions:
             pos_min = jnp.array([jnp.min(p, axis=0) for p in nonempty_positions]).min(axis=0)
             pos_max = jnp.array([jnp.max(p, axis=0) for p in nonempty_positions]).max(axis=0)
@@ -2540,9 +2716,7 @@ def _get_extent(*positions, mpicomm=None):
             # One column at a time: numpy reduces an (N, 3) array along axis 0 ~8x slower than its columns
             pos_min = np.array([[p[..., axis].min() for axis in range(p.shape[-1])] for p in nonempty_positions]).min(axis=0)
             pos_max = np.array([[p[..., axis].max() for axis in range(p.shape[-1])] for p in nonempty_positions]).max(axis=0)
-        # the communicator resolved by default_mpicomm inside _get_distributed_backend, which
-        # defaults to MPI.COMM_WORLD; the local `mpicomm` is still whatever the caller passed
-        mpicomm = kw['mpicomm']
+        if mpicomm is None: mpicomm = get_mpicomm()
         pos_min, pos_max = mpicomm.allgather(pos_min), mpicomm.allgather(pos_max)
         pos_min, pos_max = [p for p in pos_min if p is not None], [p for p in pos_max if p is not None]
         if not pos_min or not pos_max:
@@ -2737,7 +2911,7 @@ class ParticleField(object):
 
     Warning
     -------
-    When particles are exchanged (`exchange=True`), positions (and weights) array may be reordered and resized such that their shards are of the same size (per JAX design). To resize positions and weights, positions are filled with the mean position, and weights by 0.
+    When particles are exchanged (`exchange=True`), positions (and weights) array may be reordered and resized such that their shards are of the same size (per JAX design). To resize positions and weights, positions are filled with random positions, and weights by 0. The attribute :attr:`size` includes these particles.
     Therefore, whenever particles are exchanged, please use the column :attr:`weights` (even if no input weights were given / all input weights were 1). To exchange particles they must sit within the box extent.
     Also *never ever* apply periodic wrapping to sharded positions, as they will not match their spatial shard anymore. Periodic wrapping is already enforced in the :meth:`paint` operation anyway.
     If you really have to do periodic wrapping, then you have to re-exchange particles, ``particles.exchange``.
@@ -2757,7 +2931,7 @@ class ParticleField(object):
     exchange : bool, default=False
         If ``True``, perform particle exchange for distributed computation.
     backend : {'auto', 'jax', 'mpi'}, default='auto'
-        Backend particle exchange.
+        Backend of the particle exchange, see :func:`exchange_particles`.
     **kwargs : keyword arguments
         If the MPI backend is used in the particle exchange, the MPI communicator ``mpicomm``.
 
@@ -2801,7 +2975,7 @@ class ParticleField(object):
         sharding_mesh = attrs.sharding_mesh
         with_sharding = bool(sharding_mesh.axis_names)
         if with_sharding:
-            backend, kwargs = _get_distributed_backend(positions, backend=backend, **kwargs)
+            backend, kwargs = _get_distributed_backend(backend=backend, **kwargs)
         positions = jnp.asarray(positions)
         if weights is None:
             # do not pass shape, as sharding is lost
