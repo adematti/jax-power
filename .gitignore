@@ -22,3 +22,5 @@ doc/_build/
 
 # Unit test / coverage reports
 **/.coverage
+**/build/
+jaxpower/_cuda*.so

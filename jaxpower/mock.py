@@ -7,7 +7,7 @@ from jax import random
 from jax import numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from .mesh import RealMeshField, ParticleField, MeshAttrs, exchange_particles, create_sharded_random, _process_seed
+from .mesh import RealMeshField, ComplexMeshField, ParticleField, MeshAttrs, exchange_particles, create_sharded_random, _process_seed, _complex_from_natural, _mirror_frequencies
 from .mesh2 import _get_los_vector
 from .angular import AngularAttrs, AlmField, PixelField, alm2map, _get_cl_array, _make_edges_angular
 from .utils import get_legendre, get_Ylm
@@ -15,7 +15,7 @@ from .types import ObservableTree
 
 
 def generate_gaussian_mesh(mattrs: MeshAttrs, power: Callable=lambda kvec: 1., seed: int=42,
-                           unitary_amplitude: bool=False):
+                           unitary_amplitude: bool=False, method: str='real', kind: str='real'):
 
     r"""
     Generate a Gaussian random field mesh with a given power spectrum.
@@ -31,22 +31,85 @@ def generate_gaussian_mesh(mattrs: MeshAttrs, power: Callable=lambda kvec: 1., s
         Provide (seed, ids) to ensure reproducibility when changing the number of devices; see :func:`create_sharded_random` for details.
     unitary_amplitude : bool, optional
         If ``True``, normalize the amplitude to be unitary.
+    method : str, default='real'
+        'real': white noise drawn in real space, then Fourier transformed.
+        'fourier': the Fourier modes drawn directly, one real Gaussian per degree of freedom of the real field, which saves that
+        transform. The zero mode is set to zero. Both methods give the same statistics, but different realizations for the same seed.
+        With 'fourier', the realization does not depend on the sharding or the FFT backend.
+    kind : str, default='real'
+        'real' to return a :class:`RealMeshField`, 'complex' a :class:`ComplexMeshField` (which saves the last transform).
 
     Returns
     -------
-    mesh : RealMeshField
+    mesh : RealMeshField or ComplexMeshField
         Generated mesh field with the specified power spectrum.
     """
-    mesh = mattrs.create(kind='real', fill=create_sharded_random(random.normal, seed, shape=mattrs.meshsize, out_specs=P(*mattrs.sharding_mesh.axis_names))).r2c()
+    if method == 'real':
+        mesh = mattrs.create(kind='real', fill=create_sharded_random(random.normal, seed, shape=mattrs.meshsize, out_specs=P(*mattrs.sharding_mesh.axis_names))).r2c()
 
-    def kernel(value, kvec):
-        ker = jnp.sqrt(power(kvec) / mesh.cellsize.prod())
-        if unitary_amplitude:
-            ker *= jnp.sqrt(mesh.meshsize.prod(dtype=float)) / jnp.abs(value)
-        return value * ker
+        def kernel(value, kvec):
+            ker = jnp.sqrt(power(kvec) / mesh.cellsize.prod())
+            if unitary_amplitude:
+                ker *= jnp.sqrt(mesh.meshsize.prod(dtype=float)) / jnp.abs(value)
+            return value * ker
 
+    elif method == 'fourier':
+        if mattrs.is_real:
+            # One real Gaussian per degree of freedom of the real field, remapped onto the modes 0 <= kz <= n // 2 in the natural
+            # layout (kx, ky, kz), whatever the storage layout. This follows rg2cgh of montecosmo (https://github.com/hsimonfroy/montecosmo).
+            sample = lambda key, shape: random.normal(key, shape, dtype=mattrs.rdtype)
+            value = create_sharded_random(sample, seed, shape=tuple(mattrs.meshsize), out_specs=P(*mattrs.sharding_mesh.axis_names))
+
+            def pack_hermitian(value):
+                # Remap a real Gaussian mesh onto complex modes of the same shape, which obey delta(-k) = delta(k)^*.
+                # The representative of each pair (q, -q) is picked by the sign along the first axis that distinguishes q from -q.
+                # It takes its real part from q and its imaginary part from -q, and the other cell is its conjugate.
+                # Cells with q = -q (every coordinate 0 or Nyquist) are real, and take sqrt(2) times their entry, the variance they must have.
+                selected, self_conjugate = False, True
+                for axis, size in enumerate(value.shape):
+                    index = jnp.arange(size).reshape((size,) + (1,) * (value.ndim - axis - 1))
+                    own_mirror = (2 * index) % size == 0  # i = 0, or i = size / 2
+                    selected = selected | (self_conjugate & (~own_mirror) & (2 * index < size))
+                    self_conjugate = self_conjugate & own_mirror
+                mirrored = _mirror_frequencies(value, axes=range(value.ndim))
+                pair = jnp.where(selected, value + 1j * mirrored, mirrored - 1j * value)
+                return jnp.where(self_conjugate, jnp.sqrt(2.).astype(value.dtype) * value, pair)
+
+            size = value.shape[-1]
+            # The planes 0 < kz < n / 2 are free, as their opposite planes are not stored. They take their real part from the slab kz
+            # of the input, and their imaginary part from the slab -kz
+            nfree = (size - 1) // 2
+            free = value[..., 1:nfree + 1] + 1j * value[..., size - nfree:][..., ::-1]
+            # The planes kz = 0 and kz = n / 2 (n even) are their own mirrors: they take the slab each has left, Hermitian within themselves
+            planes = [pack_hermitian(value[..., 0])[..., None], free]
+            if size % 2 == 0:
+                planes.append(pack_hermitian(value[..., size // 2])[..., None])
+            # _complex_from_natural adds the opposite kz that jaxdecomp stores
+            value = _complex_from_natural(jnp.concatenate(planes, axis=-1), mattrs)
+        else:  # a complex field: nothing constrains its modes
+
+            def sample(key, shape):
+                keys = random.split(key)
+                return random.normal(keys[0], shape, dtype=mattrs.rdtype) + 1j * random.normal(keys[1], shape, dtype=mattrs.rdtype)
+
+            value = create_sharded_random(sample, seed, shape=mattrs.create(kind='complex').shape, out_specs=P(*mattrs.sharding_mesh.axis_names))
+        mesh = ComplexMeshField(value, attrs=mattrs)
+
+        def kernel(value, kvec):
+            # unnormalized transforms: a field of power spectrum P(k) has <|delta_k|^2> = N^2 P(k) / V, N the number of cells,
+            # half of it in each of the real and imaginary parts of the modes drawn here
+            norm = mesh.meshsize.prod(dtype=float) * jnp.sqrt(power(kvec) / mesh.boxsize.prod() / 2.)
+            if unitary_amplitude:
+                norm = norm * jnp.sqrt(2.) / jnp.where(jnp.abs(value) == 0., 1., jnp.abs(value))
+            # the zero mode is the mean density: zero, whatever P(k = 0) (possibly infinite or nan) says
+            return jnp.where(sum(kaxis**2 for kaxis in kvec) == 0., 0., value * norm).astype(value.dtype)
+
+    else:
+        raise ValueError(f'unknown method {method}, choose from [\'real\', \'fourier\']')
     mesh = mesh.apply(kernel, kind='wavenumber')
-    return mesh.c2r()
+    if kind == 'real':
+        return mesh.c2r()
+    return mesh
 
 
 def generate_spectrum2_mesh(mattrs: MeshAttrs, poles: ObservableTree | dict[Callable], seed: int=42, los: str='x', unitary_amplitude: bool=False, **kwargs):

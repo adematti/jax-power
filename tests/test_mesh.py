@@ -9,7 +9,7 @@ from jax import random
 from jax.sharding import PartitionSpec as P
 
 from jaxpower import resamplers, kernels
-from jaxpower.mesh import staticarray, MeshAttrs, BaseMeshField, RealMeshField, ParticleField, get_sharding_mesh, create_sharding_mesh, get_mesh_attrs
+from jaxpower.mesh import staticarray, MeshAttrs, BaseMeshField, RealMeshField, ComplexMeshField, ParticleField, get_sharding_mesh, create_sharding_mesh, get_mesh_attrs, iter_gradient
 
 
 dirname = Path('_tests')
@@ -86,6 +86,7 @@ def test_base_mesh():
     mesh2.r2c().apply(kernels.gaussian(radius=10.))
 
 
+@jax.enable_x64(True)
 def test_real_mesh():
     for backend in ['jax', 'jaxdecomp']:
         mesh = RealMeshField(random.uniform(random.key(42), shape=(10, 21, 13)), boxsize=(1000., 102., 2320.), fft_backend=backend)
@@ -183,6 +184,7 @@ def test_sharded_paint_read():
             assert np.allclose(weights, ref_weights)
 
 
+@jax.enable_x64(True)
 def test_paint_jit():
 
     from jaxpower.resamplers import tsc
@@ -208,7 +210,7 @@ def test_paint_jit():
     nmock = 10
     for i in range(nmock):
         mesh = positions.paint(resampler='tsc', interlacing=3, compensate=True)
-        assert np.allclose(mesh.std(), 0.6890684579054714)
+        assert np.allclose(mesh.std(), 0.6839795538150367)  # 0.6890684579054714 with nyquist = "keep" and fft_backend = "jaxdecomp"
         jax.block_until_ready(mesh)
     print(f'time per iteration {(time.time() - t0) / nmock:.2f}')
 
@@ -259,6 +261,7 @@ def test_dtype():
         assert mesh.value.dtype == mesh.dtype == attrs.dtype, (mesh.value.dtype, attrs.dtype)
 
 
+@jax.enable_x64(True)
 def test_sharded_normalization():
     from jaxpower import compute_fkp2_normalization, compute_fkp3_normalization, generate_uniform_particles, FKPField
     from jaxpower.mesh import create_sharded_array
@@ -283,6 +286,7 @@ def test_sharded_normalization():
         assert np.allclose(norm, 6.98179264494831), norm
 
 
+@jax.enable_x64(True)
 def test_sharded_random():
     from jaxpower.mesh import create_sharded_array, create_sharded_random
 
@@ -300,44 +304,62 @@ def test_sharded_random():
 
 
 def test_sharded_io():
-    import jax
-    from jaxpower.mesh import create_sharded_array, create_sharded_random
-    jax.distributed.initialize()
+    from jax.experimental import multihost_utils
+    from jaxpower.mesh import create_sharded_random
+    from jaxpower.mock import generate_uniform_particles
 
-    with create_sharding_mesh() as sharding_mesh:
-        mattrs = MeshAttrs(boxsize=1000., meshsize=128)
-        print(sharding_mesh)
-        mesh = create_sharded_random(jax.random.normal, (jax.random.key(42), 'index'), shape=mattrs.meshsize, out_specs=P(*sharding_mesh.axis_names))
-        mesh = mattrs.create(kind='real', fill=mesh)
+    def allclose(array1, array2):
+        return array1.shape == array2.shape and bool(jnp.allclose(array1, array2))
 
-        def allclose(array1, array2):
-            return all(np.allclose(shard1.data, shard2.data) for shard1, shard2 in zip(array1.addressable_shards, array2.addressable_shards))
-
-        for fn in [dirname / 'mesh.npz', dirname / 'mesh.h5']:
-            mesh.save(fn)
-            import jax.experimental.multihost_utils
-            jax.experimental.multihost_utils.sync_global_devices('save')
-            mesh2 = RealMeshField.load(fn)
-            #jax.debug.inspect_array_sharding(mesh.value, callback=print)
-            #jax.debug.inspect_array_sharding(mesh2.value, callback=print)
-            allclose(mesh2.value, mesh.value)
-
-        from jaxpower.mock import generate_uniform_particles
-        particles = generate_uniform_particles(mattrs, size=126 * 256, seed=(42, 'index'))
-
-        for fn in [dirname / 'particles.npz', dirname / 'particles.h5']:
-            particles.save(fn)
-            import jax.experimental.multihost_utils
-            jax.experimental.multihost_utils.sync_global_devices('save')
-            particles2 = ParticleField.load(fn)
-            #jax.debug.inspect_array_sharding(particles.weights, callback=print)
-            #jax.debug.inspect_array_sharding(particles2.weights, callback=print)
-            assert allclose(particles2.positions, particles.positions)
-            assert allclose(particles2.weights, particles.weights)
-
-    jax.distributed.shutdown()
+    mattrs = MeshAttrs(boxsize=1000., meshsize=128)
+    ndevices = jax.device_count()
+    # Files do not depend on the device grid: saved from the first one, loaded on both
+    grids = [create_sharding_mesh(meshsize=mattrs.meshsize), create_sharding_mesh((1, ndevices))]
+    for ext in ['npz', 'h5']:
+        with grids[0] as sharding_mesh:
+            mesh = create_sharded_random(jax.random.normal, (jax.random.key(42), 'index'), shape=mattrs.meshsize, out_specs=P(*sharding_mesh.axis_names))
+            mesh = mattrs.create(kind='real', fill=mesh)
+            mesh.save(dirname / f'mesh.{ext}')
+            mesh.r2c().save(dirname / f'complex_mesh.{ext}')
+            particles = generate_uniform_particles(mattrs, size=126 * 256, seed=(42, 'index')).exchange()
+            particles.save(dirname / f'particles.{ext}')
+            painted = particles.paint(resampler='cic')
+        multihost_utils.sync_global_devices('save')
+        for sharding_mesh in grids:
+            with sharding_mesh:
+                spec = jax.sharding.NamedSharding(sharding_mesh, P(*sharding_mesh.axis_names))
+                mesh2 = RealMeshField.load(dirname / f'mesh.{ext}')
+                assert allclose(mesh2.value, jax.device_put(mesh.value, spec))
+                complex_mesh = ComplexMeshField.load(dirname / f'complex_mesh.{ext}')
+                assert complex_mesh.shape == mesh2.r2c().shape
+                assert allclose(complex_mesh.value, mesh2.r2c().value)
+                particles2 = ParticleField.load(dirname / f'particles.{ext}')
+                assert allclose(particles2.paint(resampler='cic').value, jax.device_put(painted.value, spec))
+                if sharding_mesh is grids[0]:
+                    assert allclose(particles2.positions, particles.positions)
+                    assert allclose(particles2.weights, particles.weights)
 
 
+@jax.enable_x64(True)
+def test_iter_gradient():
+
+    for dtype in ['f8', 'c16']:
+        mattrs = MeshAttrs(meshsize=(24, 32, 20), boxsize=(300., 250., 400.), dtype=dtype)
+        value = random.normal(random.key(42), shape=tuple(mattrs.meshsize), dtype=dtype)
+
+        def get_gradient(value):
+            return jnp.stack([mesh.value for mesh in iter_gradient(RealMeshField(value, attrs=mattrs).r2c())])
+
+        reference = get_gradient(value)
+        mesh = RealMeshField(value, attrs=mattrs).r2c()
+        for axis in range(3):
+            assert np.allclose(reference[axis], mesh.apply(kernels.gradient(axis)).c2r().value)
+        # With the pencil transform, y and z share the transform along x
+        with create_sharding_mesh(meshsize=mattrs.meshsize):
+            assert np.allclose(jax.jit(get_gradient)(value), reference)
+
+
+@jax.enable_x64(True)
 def test_sharded_halo():
     from jaxpower.mesh import create_sharded_array, create_sharded_random
     from jaxpower import compute_fkp2_normalization, compute_fkp3_normalization, generate_uniform_particles, FKPField
@@ -395,7 +417,9 @@ if __name__ == '__main__':
     config.update('jax_num_cpu_devices', 4)
     config.update('jax_platform_name', 'cpu')
 
+    #jax.distributed.initialize()
     #test_sharded_io()
+    #jax.distributed.shutdown()
     test_real_mesh()
     test_base_mesh()
     test_mesh_attrs()
@@ -408,4 +432,5 @@ if __name__ == '__main__':
     test_sharded_paint_read()
     test_sharded_random()
     test_sharded_normalization()
+    test_iter_gradient()
     test_particle_field_extra()

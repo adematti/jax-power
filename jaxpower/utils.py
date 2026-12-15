@@ -832,10 +832,11 @@ def get_spherical_jn_all(ellmax: int, n_iter: int=None, xmin: float=0.1):
     return jn_all
 
 
-def get_spherical_jn_tophat_integral(ell):
+def get_spherical_jn_tophat_integral(ell, norm=False):
     r"""
     Return a function of ``(xeval, edges)`` giving :math:`4\pi \int_{r_-}^{r_+} r^2 j_\ell(k r) dr`,
     with :math:`k` the evaluation points and :math:`(r_-, r_+)` the last axis of ``edges``.
+    With ``norm``, it is divided by the volume of the shell :math:`4\pi / 3 (r_+^3 - r_-^3)`, which gives the average of :math:`j_\ell(k r)` over the shell.
 
     As in :func:`get_spherical_jn`, the tabulated closed form loses the argument to cancellation at
     small :math:`x = k r`: against a 40-digit reference it is wrong by 5e-3 at :math:`\ell = 4` and
@@ -847,12 +848,15 @@ def get_spherical_jn_tophat_integral(ell):
     ser = _spherical_jn_tophat_integral_series(ell)
 
     def jn_tophat(xeval, edges):
+        if norm: edges = jnp.maximum(edges, 0.)  # the first edge is negative for bins centered on the separations of the mesh
         x = xeval[..., None, None] * edges
         mask = x > xswitch
         # hold the closed form away from small x, where its inverse powers of x overflow: the value
         # is discarded there anyway, but inf - inf would poison the result with NaN
         w = jnp.where(mask, closed(jnp.where(mask, x, 1.)), ser(x)) * edges**3
-        return 4. * np.pi * (w[..., 1] - w[..., 0])
+        integral = 4. * np.pi * (w[..., 1] - w[..., 0])
+        if norm: integral = integral / (4. / 3. * np.pi * (edges[..., 1]**3 - edges[..., 0]**3))
+        return integral
 
     return jn_tophat
 
