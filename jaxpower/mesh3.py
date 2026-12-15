@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, get_sharding_mesh, BinMeshNorm, _is_same_spacing,
 compute_normalization, compute_box_normalization, split_particles, __format_meshes, _gather_mpi, get_mpicomm)
-from .mesh2 import _get_los_vector, _get_window_quadrature_nodes
+from .mesh2 import _get_los_vector, _get_smooth_window_flags, _get_window_quadrature_nodes
 from .types import Mesh3SpectrumPole, Mesh3SpectrumPoles, Mesh3CorrelationPole, Mesh3CorrelationPoles, ObservableLeaf, ObservableTree, WindowMatrix
 from .utils import real_gaunt, get_legendre, get_spherical_jn, get_Ylm, get_Ylm_all, wigner_3j, wigner_9j, register_pytree_dataclass, matrix_linear_interp
 
@@ -1513,7 +1513,7 @@ def get_scoccimarro_symmetrization_matrix(kin=None, kin_ordered=None, edges_orde
 
 def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin: tuple=None, bin: BinMesh3SpectrumPoles=None,
                                     batch_size: int=None, pbar: bool=False, rows=None, return_identity: bool=False, wide_angle: bool=False,
-                                    flags: tuple=()) -> WindowMatrix:
+                                    flags: tuple=('quadrature',)) -> WindowMatrix:
     r"""
     Compute the "smooth" (no binning effect) bispectrum window matrix.
 
@@ -1533,10 +1533,14 @@ def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin:
 
     Parameters
     ----------
-    window : ObservableTree
+    window : ObservableTree, MeshAttrs
         Configuration-space window multipoles :math:`Q_{\ell_1\ell_2L}(s_1, s_2)`, sugiyama basis. For the scoccimarro basis
         they must include :math:`Q_{000}`; a missing :math:`(\ell_2, \ell_1, L)` is the stored :math:`(\ell_1, \ell_2, L)`
         transposed; wide-angle orders are not supported.
+        A :class:`MeshAttrs` instance can be directly provided, in case the selection function is trivial (constant), i.e. a periodic box.
+        The window matrix then only accounts for the binning. It averages the theory over each output bin, with the measure :math:`k_1^2 k_2^2`
+        (sugiyama, for a theory constant in each theory bin) or :math:`k_1 k_2 k_3` over the closed triangles (scoccimarro), and does not mix
+        multipoles. Modes are continuous. The discrete modes of the mesh are not accounted for.
     edgesin : np.ndarray | tuple
         Theory bin edges. Scoccimarro basis: one 1D array (or (nbin, 2)), contiguous, the same for the three legs; the
         widths may vary (e.g. coarser at high k), the cubic basis then being only continuous where they change.
@@ -1569,15 +1573,18 @@ def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin:
         :math:`(0, 0)` and :math:`(1, 0)` (and :math:`(0, 1)`, unless the first two fields are the same), the latter computed
         with the line-of-sight leg weighted by :math:`1 / x`, see :func:`get_smooth3_window_bin_attrs` with ``wide_angle=True``.
         Only the geometric line-of-sight change is included.
-    flags : tuple, default=()
-        Sugiyama basis only.
-        ``'tophat'``: each theory bin is, on each leg, the top hat over its edges transformed to configuration space analytically
+    flags : tuple, default=('quadrature',)
+        Same flags as :func:`compute_smooth2_spectrum_window`: ``'quadrature'``, or ``'fftlog'`` with options ``'tophat'`` and ``'cubic'``.
+        Scoccimarro basis: ``'quadrature'`` only (its own deterministic quadrature); what follows is for the sugiyama basis.
+        ``'fftlog'``: FFTlog transforms, ``window`` must be sampled on log-spaced separation grids, each theory bin being a spline basis
+        sampled on the FFTlog :math:`k` grid.
+        ``'tophat'`` (with ``'fftlog'``): each theory bin is, on each leg, the top hat over its edges transformed to configuration space analytically
         (:class:`jaxpower.utils.BesselIntegral`, exact integral of :math:`k^2 j_\\ell(ks)` over the bin), the 2D theory being the
         product of the two legs', instead of a spline basis sampled on the FFTlog :math:`k` grid and transformed by FFTlog. The
         sampled basis needs several FFTlog nodes per theory bin: with fewer, consecutive bins catch different numbers of nodes,
         and some none at all (with 1024 points per axis, 0.7 nodes per bin of :math:`\\Delta k = 0.0025` at :math:`k = 0.2`): the
         window rows then alternate, and some theory bins get no weight. The top hat is exact at any node density.
-        ``'cubic'``: average the FFTlog output onto the output bins with a cubic spline instead of a linear one.
+        ``'cubic'`` (with ``'fftlog'``): average the FFTlog output onto the output bins with a cubic spline instead of a linear one.
         ``'quadrature'``: no FFTlog. The window is separable per leg: each element is
         :math:`\\int ds_1 s_1^2 \\int ds_2 s_2^2\\, \\bar{j}_{\\ell_1, o_1}(s_1) T_{\\ell'_1, i_1}(s_1)\\, Q(s_1, s_2)\\, \\bar{j}_{\\ell_2, o_2}(s_2) T_{\\ell'_2, i_2}(s_2)`,
         with :math:`T` the theory bin's top hat (as with ``'tophat'``) and :math:`\\bar{j}` the :math:`k^2`-weighted average of :math:`j_\\ell(ks)` over
@@ -1596,7 +1603,10 @@ def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin:
         multiply.
     identity : WindowMatrix, if ``return_identity`` (scoccimarro basis).
     """
+    flags = _get_smooth_window_flags(flags)
     if 'scoccimarro' in bin.basis:
+        if 'quadrature' not in flags:
+            raise NotImplementedError("the scoccimarro basis needs flags=('quadrature',)")
         if wide_angle:
             raise NotImplementedError('wide-angle orders are not supported for the scoccimarro basis')
         value, identity, kin, kin_edges, ellsin, wa_orders = _compute_smooth3_spectrum_window_scoccimarro(
@@ -1623,7 +1633,8 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     matrix (nrow, len(ellsin) x npoint), identity matrix or None, theory points (npoint, 3), None (no theory edges), theory
     multipoles, wide-angle orders).
     """
-    if 'wa_orders' in window.labels(return_type='keys') and any(np.any(np.asarray(wa)) for wa in window.wa_orders):
+    periodic = isinstance(window, MeshAttrs)  # The window matrix is then the identity matrix, which only accounts for the binning
+    if not periodic and 'wa_orders' in window.labels(return_type='keys') and any(np.any(np.asarray(wa)) for wa in window.wa_orders):
         raise NotImplementedError('wide-angle window orders are not supported')
     ells, ellsin = list(bin.ells), [ell if np.ndim(ell) else int(ell) for ell in ellsin]
     columns = [(int(ell[0]), int(ell[1]), False) if np.ndim(ell) else (ell, 0, True) for ell in ellsin]   # theory columns (L', M', Legendre?)
@@ -1632,27 +1643,30 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     basis = _get_scoccimarro_theory_basis(edgesin[0] if isinstance(edgesin, (tuple, list)) else edgesin, basis='cubic')
     nnode = len(basis['knodes'])
 
-    # 2. Window multipoles: the measured ones, plus the transpose (l2, l1, L) of any not measured
-    s = np.asarray(next(iter(window)).coords()['s1'])
-    parts = []  # (l1, l2, L, Q)
-    for ell in window.ells:
-        Q = np.asarray(window.get(tuple(ell)).value()).real
-        parts.append(tuple(ell) + (Q,))
-        if ell[0] != ell[1] and (ell[1], ell[0], ell[2]) not in [tuple(e) for e in window.ells]:
-            parts.append((ell[1], ell[0], ell[2], Q.T))
-    if not any(part[:3] == (0, 0, 0) for part in parts): raise ValueError('window must contain Q000')
     # quadrature rules per multipole
     def get_rules(ell):
         return default_scoccimarro_rules_iso if ell == (0, 0, 0) else default_scoccimarro_rules_aniso
 
-    passes = {}  # multipoles with the same rules are integrated in one pass (one set of compiled kernels)
-    for part in parts:
-        passes.setdefault(tuple(sorted(get_rules(part[:3]).items())), []).append(part)
+    rows_fn = []
+    if not periodic:
+        # 2. Window multipoles: the measured ones, plus the transpose (l2, l1, L) of any not measured
+        s = np.asarray(next(iter(window)).coords()['s1'])
+        parts = []  # (l1, l2, L, Q)
+        for ell in window.ells:
+            Q = np.asarray(window.get(tuple(ell)).value()).real
+            parts.append(tuple(ell) + (Q,))
+            if ell[0] != ell[1] and (ell[1], ell[0], ell[2]) not in [tuple(e) for e in window.ells]:
+                parts.append((ell[1], ell[0], ell[2], Q.T))
+        if not any(part[:3] == (0, 0, 0) for part in parts): raise ValueError('window must contain Q000')
 
-    # 3. Kernel magnitudes, from the window extent and the theory grid
-    Q000 = next(part[3] for part in parts if part[:3] == (0, 0, 0))
-    qgrid = _get_scoccimarro_qgrid(s, Q000, basis, kmax=np.max(bin.edges))
-    rows_fn = [_get_scoccimarro_window_rows(group, s, qgrid, ells, columns, basis, dict(key), batch_size=batch_size) for key, group in passes.items()]
+        passes = {}  # multipoles with the same rules are integrated in one pass (one set of compiled kernels)
+        for part in parts:
+            passes.setdefault(tuple(sorted(get_rules(part[:3]).items())), []).append(part)
+
+        # 3. Kernel magnitudes, from the window extent and the theory grid
+        Q000 = next(part[3] for part in parts if part[:3] == (0, 0, 0))
+        qgrid = _get_scoccimarro_qgrid(s, Q000, basis, kmax=np.max(bin.edges))
+        rows_fn = [_get_scoccimarro_window_rows(group, s, qgrid, ells, columns, basis, dict(key), batch_size=batch_size) for key, group in passes.items()]
 
     # 4. Rows, split over the jax processes. The identity row is the q = 0 limit: the basis averaged over the output bin
     #    (Legendre L' = L block only)
@@ -1660,7 +1674,8 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     selected = np.arange(len(edges)) if rows is None else np.asarray(rows)
     mine = selected[jax.process_index()::jax.process_count()]
     value = np.zeros((len(mine), len(ellsin) * nnode))   # columns: theory multipole, then node
-    identity = np.zeros_like(value) if return_identity else None
+    # For a periodic box, the rows of the window matrix are those of the identity matrix
+    identity = value if periodic else np.zeros_like(value) if return_identity else None
     rules_identity, inodes, shape = get_rules((0, 0, 0)), basis['inodes'], basis['shape']
     if pbar and jax.process_index() == 0:
         from tqdm import tqdm
@@ -1669,8 +1684,8 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
         mine_iter = mine
     for irow, row in enumerate(mine_iter):
         ell, edge = edges[row]
-        value[irow] = sum(fn(edge, ell) for fn in rows_fn).T.ravel()
-        if return_identity and ell in ellsin:
+        if rows_fn: value[irow] = sum(fn(edge, ell) for fn in rows_fn).T.ravel()
+        if identity is not None and ell in ellsin:
             points, weights = _get_scoccimarro_bin_rule(edge, rules_identity['nbin'], rules_identity['ntet'])
             box = np.einsum('p,px,py,pz->xyz', weights, *[np.asarray(_get_scoccimarro_basis_weights(jnp.asarray(points[:, axis]), basis, shape[axis])) for axis in range(3)])
             identity[irow, ellsin.index(ell) * nnode:(ellsin.index(ell) + 1) * nnode] = box.ravel()[(inodes[:, 0] * shape[1] + inodes[:, 1]) * shape[2] + inodes[:, 2]]
@@ -1729,7 +1744,7 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     return value, identity[0] if return_identity else None, kpoints, None, list(ellsin), [(0, 0)] * len(ellsin)
 
 
-def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=None, batch_size=None, pbar=False, wide_angle=False, flags=()):
+def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=None, batch_size=None, pbar=False, wide_angle=False, flags=('quadrature',)):
     """Sugiyama window through the harmonic (TripoSH) convolution: (matrix, None, theory k, theory k edges, theory ells, wide-angle orders)."""
     ells = bin.ells
     if isinstance(edgesin, ObservableTree):
@@ -1756,6 +1771,34 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
         edgesin = jnp.stack([_cproduct([edge[..., iedge] for edge in grid_edgesin]) for iedge in range(2)], axis=-1)
 
     ellsin = [(ellin[0], tuple(ellin[1])) if isinstance(ellin[0], tuple) else (ellin, (0, 0)) for ellin in ellsin]
+
+    def get_passes(ellin, wain, ell):
+        # Theory multipoles contributing to the observed `ell`: `ellin` itself, plus its
+        # k1 <-> k2 swap wherever that swap is not already a requested theory multipole.
+        # Returned as (theory ell, swap, coeffs), coeff-less pairs dropped -- so the progress
+        # bar below counts exactly the passes the loop then runs.
+        ellin_swap = tuple(ellin[1::-1]) + ellin[2:]
+        toret = [(ellin, False)]
+        if ellin[1] != ellin[0] and (ellin_swap, wain) not in ellsin:
+            toret.append((ellin_swap, True))
+        return [(ellt, swap, coeffs) for ellt, swap in toret
+                if (coeffs := get_wide_angle3_window_coeffs(ell, ellt, wain=wain, wide_angle=wide_angle))]
+
+    if isinstance(window, MeshAttrs):
+        # Fraction of the k-space volume of each output bin that lies in each theory bin, product of the two legs, (nbins, nbinsin)
+        out_edges, in_edges = np.asarray(bin.edges)[:, None], np.asarray(edgesin)[None]
+        binning = {}
+        for swap in [False, True]:  # with swap, the first leg of the output bin reads the second leg of the theory bin
+            leg_edges = in_edges[:, :, ::-1] if swap else in_edges
+            overlap = np.minimum(out_edges[..., 1], leg_edges[..., 1])**3 - np.maximum(out_edges[..., 0], leg_edges[..., 0])**3
+            binning[swap] = np.prod(np.clip(overlap, 0., None) / (out_edges[..., 1]**3 - out_edges[..., 0]**3), axis=-1)
+        wmat = np.zeros((len(ells), len(bin.edges), len(ellsin), len(edgesin)))
+        for (ill, ell), (illin, (ellin, wain)) in itertools.product(enumerate(ells), enumerate(ellsin)):
+            for _, swap, coeffs in get_passes(ellin, wain, ell):
+                # Only Q_000 = 1 contributes, the other window multipoles being zero
+                wmat[ill, :, illin] += sum(coeff for q, n, coeff in coeffs if tuple(q) == (0, 0, 0) and tuple(n) == (0, 0)) * binning[swap]
+        wmat = wmat.reshape(len(ells) * len(bin.edges), -1)
+        return wmat, None, jnp.mean(edgesin, axis=-1), edgesin, [ell[0] for ell in ellsin], [ell[1] for ell in ellsin]
 
     kout = bin.xavg
 
@@ -1943,19 +1986,6 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
         from tqdm import tqdm
         return tqdm(total=total, desc='window terms',
                     bar_format='{l_bar}{bar}| {n:.0f}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]')
-
-
-    def get_passes(ellin, wain, ell):
-        # Theory multipoles contributing to the observed `ell`: `ellin` itself, plus its
-        # k1 <-> k2 swap wherever that swap is not already a requested theory multipole.
-        # Returned as (theory ell, swap, coeffs), coeff-less pairs dropped -- so the progress
-        # bar below counts exactly the passes the loop then runs.
-        ellin_swap = tuple(ellin[1::-1]) + ellin[2:]
-        toret = [(ellin, False)]
-        if ellin[1] != ellin[0] and (ellin_swap, wain) not in ellsin:
-            toret.append((ellin_swap, True))
-        return [(ellt, swap, coeffs) for ellt, swap in toret
-                if (coeffs := get_wide_angle3_window_coeffs(ell, ellt, wain=wain, wide_angle=wide_angle))]
 
     passes = {(ellin, wain, ell): get_passes(ellin, wain, ell) for ellin, wain in ellsin for ell in ells}
     progress = make_pbar(sum(map(len, passes.values())))

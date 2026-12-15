@@ -1083,15 +1083,37 @@ def _get_window_quadrature_nodes(s, profile, kmax, nquad=6, dlnsmin=0.05):
     return integ.x().ravel(), (integ.w * integ.x()**2).ravel()  # s^2 ds of the Hankel transforms
 
 
-def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=None, bin: BinMesh2SpectrumPoles=None, flags=('fftlog',),
+def _get_smooth_window_flags(flags):
+    """
+    Check the ``flags`` of the smooth windows (:func:`compute_smooth2_spectrum_window`, :func:`compute_smooth3_spectrum_window`) and return them as a tuple,
+    with the method explicit: ``'quadrature'`` (if no flag is given), or ``'fftlog'`` (implied by its options ``'tophat'`` and ``'cubic'``).
+    """
+    flags = (flags,) if isinstance(flags, str) else tuple(flags or ())
+    unknown = [flag for flag in flags if flag not in ['quadrature', 'fftlog', 'tophat', 'cubic']]
+    if unknown:
+        raise ValueError(f"unknown flags {unknown}: choose 'quadrature', or 'fftlog' with options 'tophat' and 'cubic'")
+    if not flags:
+        return ('quadrature',)
+    if 'quadrature' in flags:
+        if len(set(flags)) > 1:
+            raise ValueError(f"'quadrature' comes alone, found {flags}: 'tophat' and 'cubic' are options of 'fftlog'")
+        return flags
+    return flags if 'fftlog' in flags else ('fftlog',) + flags
+
+
+def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=None, bin: BinMesh2SpectrumPoles=None, flags: tuple=('quadrature',),
                                     batch_size=None, wide_angle: bool=False, **kwargs) -> WindowMatrix:
     """
     Compute the "smooth" (no binning effect) power spectrum window matrix.
 
     Parameters
     ----------
-    window : ObservableTree
+    window : ObservableTree, MeshAttrs
         Configuration-space window function.
+        A :class:`MeshAttrs` instance can be directly provided, in case the selection function is trivial (constant), i.e. a periodic box.
+        The window matrix then only accounts for the binning, for a theory constant in each theory bin. It averages the theory over each output
+        bin with the measure :math:`k^2`, and does not mix multipoles. Modes are continuous. The average over the discrete modes of the mesh
+        is given by :func:`compute_mesh2_spectrum_window`.
     edgesin : np.ndarray
         Input bin edges.
     ellsin : tuple, optional
@@ -1107,7 +1129,8 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         2 -> 2 by 7%, 4 -> 4 by 17%, Kaiser P4 by 1.6% at k = 0.1).
     bin : BinMesh2SpectrumPoles
         Output binning.
-    flags : tuple, default=('fftlog',)
+    flags : tuple, default=('quadrature',)
+        Same flags as :func:`compute_smooth3_spectrum_window`: ``'quadrature'``, or ``'fftlog'`` with options ``'tophat'`` and ``'cubic'``.
         ``'fftlog'``: FFTlog transforms, ``window`` must be sampled on a log-spaced :math:`s` grid
         (see :func:`interpolate_window_function`).
         ``'tophat'`` (with ``'fftlog'``): each theory bin is the top hat over its edges, transformed to configuration space
@@ -1161,6 +1184,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
     from .utils import BesselIntegral
     ninsub, noutsub = kwargs.pop('ninsub', 1), kwargs.pop('noutsub', 1)
     if kwargs: raise TypeError(f'unexpected arguments {list(kwargs)}')
+    flags = _get_smooth_window_flags(flags)
     ells = bin.ells
 
     # theory line of sight: the first point, or 'local' with ellsin=(ellsin, 'local'), as compute_mesh2_spectrum_window
@@ -1193,18 +1217,36 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
 
     wmat_tmp = {}
     interp_order = 1
+    periodic = isinstance(window, MeshAttrs)
+    out_edges = np.asarray(bin.edges)
+    if out_edges.ndim == 1: out_edges = np.column_stack([out_edges[:-1], out_edges[1:]])
 
-    if 'quadrature' in flags:
+    if periodic:
+        # Fraction of the k-space volume of each output bin that lies in each theory bin, (nbins, nbinsin)
+        in_edges = np.asarray(edgesin)
+        overlap = np.minimum(out_edges[:, None, 1], in_edges[None, :, 1])**3 - np.maximum(out_edges[:, None, 0], in_edges[None, :, 0])**3
+        binning = np.clip(overlap, 0., None) / (out_edges[:, 1:]**3 - out_edges[:, :1]**3)
+        # Coupling of the multipoles for Q_0 = 1, the other window multipoles being zero
+        coeffs = np.zeros((len(ells), len(ellsin)))
+        if theory_los == 'local':  # The two lines of sight are the same, so the theory is a product of two Legendre polynomials of the same angle
+            for (ell1, ell2), columns in _get_local_theory_coefficients(ellsin).items():
+                for (ill, ell), (icol, coeff) in itertools.product(enumerate(ells), columns):
+                    coeffs[ill, icol] += coeff * (2 * ell + 1) * legendre_product(ell1, ell2, ell)
+        else:
+            for (ill, ell), (icol, ellin) in itertools.product(enumerate(ells), enumerate(ellsin)):
+                coeffs[ill, icol] = sum(coeff for q, n, coeff in get_window_coeffs(ell, ellin) if (q, n) == (0, 0))
+                if ell % 2: coeffs[ill, icol] *= -1  # This is the odd-multipole phase of the survey window, see below
+        wmat = jnp.asarray(np.kron(coeffs, binning))
+
+    elif 'quadrature' in flags:
         from .utils import get_spherical_jn_tophat_integral
         swindow = np.asarray(next(iter(window)).coords('s'))
-        out_edges = np.asarray(bin.edges)
-        if out_edges.ndim == 1: out_edges = np.column_stack([out_edges[:-1], out_edges[1:]])
         # envelope of the window multipoles, each relative to its maximum
         profile = np.max([np.abs(np.asarray(pole.value())) / np.abs(np.asarray(pole.value())).max() for pole in window if np.any(pole.value())], axis=0)
         squad, wquad = _get_window_quadrature_nodes(swindow, profile, out_edges.max() + float(jnp.max(edgesin)))
         squad, wquad = jnp.asarray(squad), jnp.asarray(wquad)
 
-    if theory_los == 'local':
+    if theory_los == 'local' and not periodic:
         from scipy.interpolate import make_interp_spline
         if any(ell % 2 for ell in ells):
             raise NotImplementedError('the local theory line of sight: only even output multipoles')
@@ -1241,7 +1283,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
             rows.append(jnp.concatenate(row, axis=1))
         wmat = jnp.concatenate(rows, axis=0)
 
-    for ellin, wain in (ellsin if theory_los == 'firstpoint' else []):
+    for ellin, wain in (ellsin if theory_los == 'firstpoint' and not periodic else []):
         wmat_tmp[ellin, wain] = []
         for ill, ell in enumerate(ells):
 
@@ -1349,7 +1391,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
             wmat_tmp[ellin, wain].append(tmp)
         wmat_tmp[ellin, wain] = jnp.concatenate(wmat_tmp[ellin, wain], axis=0)
 
-    if theory_los == 'firstpoint':
+    if theory_los == 'firstpoint' and not periodic:
         wmat = jnp.concatenate(list(wmat_tmp.values()), axis=1)
 
     observable = []
