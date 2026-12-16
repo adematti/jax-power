@@ -63,6 +63,7 @@ runs with ``fft_backend='jax'`` or ``'jaxdecomp'``, on one or several devices.
 
 import operator
 import functools
+import itertools
 from functools import partial
 from dataclasses import dataclass
 from collections.abc import Callable
@@ -73,10 +74,10 @@ from jax import numpy as jnp
 
 from .mesh import BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, staticarray, __format_meshes
 from .mesh2 import BinMesh2SpectrumPoles, _format_los as _format_los2
-from .mesh3 import BinMesh3SpectrumPoles, _format_los as _format_los3, _iter_triposh
+from .mesh3 import BinMesh3SpectrumPoles, _format_los as _format_los3
 from .types import (Mesh2SpectrumPole, Mesh2SpectrumPoles, Mesh3SpectrumPole, Mesh3SpectrumPoles,
                     CovarianceMatrix, ObservableTree)
-from .utils import get_legendre, get_Ylm, register_pytree_dataclass
+from .utils import get_legendre, get_Ylm, wigner_3j, register_pytree_dataclass
 
 
 prod = partial(functools.reduce, operator.mul)
@@ -675,6 +676,37 @@ def _distinct_correction(legs, kernels, xfactors, contacts, fields, cattrs):
         triple = cattrs.c2r(contacts[3] * cattrs.r2c(kernels[0] * kernels[1] * kernels[2])) * xfactors[0] * xfactors[1] * xfactors[2]
         correction = correction - 2. * triple
     return correction
+
+
+def _iter_triposh(*ells, los='local'):
+    """Iterate over allowed m combinations for Gaunt coefficients."""
+    ell1, ell2, ell3 = ells
+    ms = [np.arange(-ell, ell + 1) for ell in ells]
+    if los == 'z':
+        ms[-1] = [0]
+    toret, acc = [], []
+    for m1, m2, m3 in itertools.product(*ms):
+        # In https://arxiv.org/pdf/1803.02132, the total coefficient is
+        # H(ell1 ell2, L) wigner_3j(ell1, ell2, L, m1, m2, M) (2ell1 + 1) (2ell2 + 1) (2L + 1)
+        # i.e. (2ell1 + 1) (2ell2 + 1) (2L + 1) wigner_3j(ell1, ell2, L, 0, 0, 0) wigner_3j(ell1 ell2 L, m1, m2, M)
+        # Gaunt below is:
+        # sqrt((2ell1 + 1) (2ell2 + 1) (2L + 1) / 4pi) wigner_3j(ell1, ell2, L, 0, 0, 0) wigner_3j(ell1 ell2 L, m1, m2, M)
+        # The ratio between the 2 is compensated by our definition of Spherical Harmonics, which includes coefficents sqrt((2ell + 1) / 4 pi)
+        #gaunt = real_gaunt((ell1, im1), (ell2, im2), (ell3, im3))
+        gaunt = (2 * ell1 + 1) * (2 * ell2 + 1) * (2 * ell3 + 1) * wigner_3j(ell1, ell2, ell3, 0, 0, 0) * wigner_3j(ell1, ell2, ell3, m1, m2, m3)
+        if abs(gaunt) < 1e-7:
+            continue
+        sym = 0.
+        neg = (-m1, -m2, -m3)
+        if neg in acc:
+            idx = acc.index(neg)
+            toret[idx][-1] = (-1)**ell3
+            continue
+        toret.append([m1 + ell1, m2 + ell2, m3 + ell3, gaunt, sym])  # m indexing starting from 0
+        acc.append(toret[-1][:3])
+    if toret:
+        return [np.array(xx) for xx in zip(*toret)]
+    return [np.zeros((0,), dtype=int) for _ in range(5)]
 
 
 def compute_mesh3_collapsed(*meshes: RealMeshField | ComplexMeshField, bin: BinMesh3SpectrumPoles=None, soft: BinSoftModes=None,

@@ -1,16 +1,31 @@
 """
 Implementation of various resamplers, with attributes ``read``, ``paint`` and ``compensate``.
 
+Painting and reading run either in JAX (``backend='jax'``) or, for 3D meshes on the GPU, in CUDA kernels (``backend='cuda'``).
+The CUDA kernels can be differentiated once, in reverse mode, with respect to the mesh, the weights and the positions.
+
 Reference
 ---------
 https://arxiv.org/pdf/1512.07295
 """
 
+import numbers
 from functools import partial
 
 import numpy as np
 import jax
 from jax import numpy as jnp
+
+
+# Register the CUDA kernels with XLA. A build without a CUDA compiler has no extension, and backend='cuda' is then unavailable.
+try:
+    from . import _cuda
+except ImportError:
+    _cuda = None
+else:
+    for _name, _capsule in _cuda.registrations().items():
+        jax.ffi.register_ffi_target(_name, _capsule, platform='CUDA')
+    del _name, _capsule
 
 
 def _compensate_tophat_convolution_kernel(order: int):
@@ -101,15 +116,186 @@ def _get_index_dtype(size):
     return np.int32 if size <= np.iinfo(np.int32).max else np.int64
 
 
-def paint(mesh: tuple | jax.Array, positions, weights=1., order: int=2):
+def _get_resampler_backend(backend, ndim):
+    """
+    Return the painting and reading backend.
+
+    Parameters
+    ----------
+    backend : str
+        'jax', 'cuda', or 'auto', which is 'cuda' for a 3D mesh on the GPU when the CUDA extension is built, else 'jax'.
+    ndim : int
+        Number of dimensions of the mesh.
+
+    Returns
+    -------
+    backend : str
+        'jax' or 'cuda'.
+    """
+    if backend == 'auto':
+        backend = 'cuda' if _cuda is not None and ndim == 3 and jax.default_backend() == 'gpu' else 'jax'
+    if backend not in ['jax', 'cuda']:
+        raise ValueError(f'unknown backend {backend}, choose from [\'auto\', \'jax\', \'cuda\']')
+    if backend == 'cuda' and ndim != 3:
+        raise NotImplementedError(f'backend = \'cuda\' paints and reads 3D meshes only, not {ndim}D')
+    return backend
+
+
+def _ffi_call(name, dtype, result_shape_dtypes, **kwargs):
+    """
+    Return the XLA FFI call to a CUDA kernel.
+
+    Parameters
+    ----------
+    name : str
+        Kernel name, 'paint', 'read', 'read_gradient' or 'readkick'.
+    dtype : np.dtype
+        Floating-point type, 'f4' or 'f8', which selects the precision of the kernel.
+    result_shape_dtypes : jax.ShapeDtypeStruct
+        Shape and type of the output.
+    **kwargs : dict
+        Other arguments of :func:`jax.ffi.ffi_call`, e.g. ``input_output_aliases`` for an output written in place of an input.
+
+    Returns
+    -------
+    call : Callable
+    """
+    if _cuda is None:
+        raise RuntimeError('jaxpower was installed without its CUDA extension: reinstall it where nvcc is available, or use backend = \'jax\'')
+    precision = {np.dtype('f4'): 'f32', np.dtype('f8'): 'f64'}[np.dtype(dtype)]
+    return jax.ffi.ffi_call(f'jaxpower_{name}_{precision}', result_shape_dtypes, vmap_method='sequential', **kwargs)
+
+
+def _vary_like(value, *likes):
+    """
+    Inside a ``shard_map``, mark ``value`` as varying over the manual axes that the arrays ``likes`` vary over.
+    The outputs of an FFI call vary over no axis, and a cotangent must have the type of its primal.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Array to mark.
+    likes : jax.Array
+        Arrays whose varying axes ``value`` takes.
+
+    Returns
+    -------
+    value : jax.Array
+    """
+    axes = set()
+    for like in likes:
+        axes |= set(getattr(jax.typeof(like), 'vma', ()))
+    axes -= set(getattr(jax.typeof(value), 'vma', ()))
+    if not axes:
+        return value
+    return jax.lax.pcast(value, tuple(sorted(axes)), to='varying')
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(0, 3))
+def _cuda_paint(shape, positions, weights, order):
+    """Paint positions (N, 3), in cell units, with weights (N,) (or ``None`` for 1) on a zero mesh of ``shape``, with the CUDA kernel."""
+    dtype = positions.dtype
+    call = _ffi_call('paint', dtype, jax.ShapeDtypeStruct(shape, dtype))
+    has_weights = weights is not None
+    if not has_weights: weights = jnp.zeros((1,), dtype=dtype)
+    # the geometry is offset 0 and cell size 1, as the positions are in cell units
+    return _vary_like(call(positions, weights, jnp.array([0., 0., 0., 1., 1., 1.], dtype=dtype), order=np.int64(order), has_weights=np.int64(has_weights), runs=np.int64(0)), positions, weights)
+
+
+def _cuda_paint_fwd(shape, positions, weights, order):
+    return _cuda_paint(shape, positions, weights, order), (positions, weights)
+
+
+def _cuda_paint_bwd(shape, order, residuals, cotangent):
+    # the transpose of painting is reading: the weights get the cotangent mesh read at the positions, the positions its gradient
+    positions, weights = residuals
+    gradient = _cuda_read_gradient(cotangent, positions, order)
+    if weights is None:
+        return _vary_like(gradient, positions), None
+    return _vary_like(gradient * weights[:, None], positions), _vary_like(_cuda_read(cotangent, positions, order), weights)
+
+
+_cuda_paint.defvjp(_cuda_paint_fwd, _cuda_paint_bwd)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _cuda_read(mesh, positions, order):
+    """Read the 3D ``mesh`` at positions (N, 3), in cell units, with the CUDA kernel."""
+    dtype = mesh.dtype
+    call = _ffi_call('read', dtype, jax.ShapeDtypeStruct((positions.shape[0], 1), dtype))
+    return _vary_like(call(mesh[..., None], positions, jnp.array([0., 0., 0., 1., 1., 1.], dtype=dtype), order=np.int64(order), planar=np.int64(0))[:, 0], mesh, positions)
+
+
+def _cuda_read_fwd(mesh, positions, order):
+    return _cuda_read(mesh, positions, order), (mesh, positions)
+
+
+def _cuda_read_bwd(order, residuals, cotangent):
+    # the transpose of reading is painting the cotangent values
+    mesh, positions = residuals
+    return _vary_like(_cuda_paint(mesh.shape, positions, cotangent, order), mesh), _vary_like(cotangent[:, None] * _cuda_read_gradient(mesh, positions, order), positions)
+
+
+_cuda_read.defvjp(_cuda_read_fwd, _cuda_read_bwd)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _cuda_read_gradient(mesh, positions, order):
+    """Gradient (N, 3) with respect to the positions (N, 3), in cell units, of the 3D ``mesh`` read at them, with the CUDA kernel."""
+    dtype = mesh.dtype
+    call = _ffi_call('read_gradient', dtype, jax.ShapeDtypeStruct((positions.shape[0], 1, 3), dtype))
+    return _vary_like(call(mesh[..., None], positions, jnp.array([0., 0., 0., 1., 1., 1.], dtype=dtype), order=np.int64(order))[:, 0], mesh, positions)
+
+
+def _cuda_read_gradient_fwd(mesh, positions, order):
+    return _cuda_read_gradient(mesh, positions, order), None
+
+
+def _cuda_read_gradient_bwd(order, residuals, cotangent):
+    raise NotImplementedError('backend = \'cuda\' gives first derivatives with respect to the positions only: use backend = \'jax\' for higher orders')
+
+
+_cuda_read_gradient.defvjp(_cuda_read_gradient_fwd, _cuda_read_gradient_bwd)
+
+
+def paint(mesh: tuple | jax.Array, positions, weights=1., order: int=2, backend: str='auto'):
     """
     Paint the positions onto the mesh.
-    If mesh is a tuple, paint on a zero mesh with such shape.
+
+    Parameters
+    ----------
+    mesh : tuple, jax.Array
+        Mesh to paint onto. If a tuple, paint onto a zero mesh of this shape.
+    positions : jax.Array
+        Positions (N, ndim), in cell units.
+    weights : float, jax.Array, default=1.
+        Weights, a scalar or an array (N,).
+    order : int, default=2
+        Resampler order, 1 (NGP), 2 (CIC), 3 (TSC) or 4 (PCS).
+    backend : str, default='auto'
+        'jax', 'cuda' (for 3D meshes on the GPU) or 'auto' ('cuda' when available).
+
+    Returns
+    -------
+    mesh : jax.Array
     """
     if isinstance(mesh, tuple):
         mesh = jnp.zeros(mesh)
     else:
         mesh = jnp.asarray(mesh)
+    if _get_resampler_backend(backend, mesh.ndim) == 'cuda':
+        if jnp.iscomplexobj(mesh):  # the CUDA kernels are for real meshes
+            if weights is None: weights = 1.
+            return jax.lax.complex(*[paint(part(mesh), positions, part(weights), order=order, backend=backend) for part in [jnp.real, jnp.imag]])
+        dtype = mesh.dtype
+        positions = positions.astype(dtype)
+        if weights is None or isinstance(weights, numbers.Number):  # a scalar weight multiplies the mesh, no weight array
+            painted = _cuda_paint(mesh.shape, positions, None, order)
+            if weights is not None and weights != 1.: painted = painted * weights
+        else:
+            weights = jnp.broadcast_to(jnp.asarray(weights, dtype=dtype), positions.shape[:1])
+            painted = _cuda_paint(mesh.shape, positions, weights, order)
+        return mesh + painted  # the zero mesh is simplified away
 
     shape = np.asarray(mesh.shape, dtype='i8')
     idtype = _get_index_dtype(np.prod(shape))
@@ -127,8 +313,34 @@ def paint(mesh: tuple | jax.Array, positions, weights=1., order: int=2):
     return mesh.reshape(tuple(shape))
 
 
-def read(mesh: jax.Array, positions, order: int=2, out=None):
-    """Read the value at the positions from the mesh."""
+def read(mesh: jax.Array, positions, order: int=2, out=None, backend: str='auto'):
+    """
+    Read the mesh at the positions.
+
+    Parameters
+    ----------
+    mesh : jax.Array
+        Mesh to read.
+    positions : jax.Array
+        Positions (N, ndim), in cell units.
+    order : int, default=2
+        Resampler order, 1 (NGP), 2 (CIC), 3 (TSC) or 4 (PCS).
+    out : jax.Array, default=None
+        If provided, add the values read to this array (N,).
+    backend : str, default='auto'
+        'jax', 'cuda' (for 3D meshes on the GPU) or 'auto' ('cuda' when available).
+
+    Returns
+    -------
+    values : jax.Array
+        Values (N,) read at the positions.
+    """
+    if _get_resampler_backend(backend, mesh.ndim) == 'cuda':
+        if jnp.iscomplexobj(mesh):  # the CUDA kernels are for real meshes
+            values = jax.lax.complex(*[read(part(mesh), positions, order=order, backend=backend) for part in [jnp.real, jnp.imag]])
+        else:
+            values = _cuda_read(mesh, positions.astype(mesh.dtype), order)
+        return values if out is None else out + values
     shape = np.asarray(mesh.shape, dtype='i8')
     idtype = _get_index_dtype(np.prod(shape))
     dtype = 'int16' # int16 -> +/- 32_767, should be enough
@@ -158,3 +370,8 @@ for i, name in enumerate(['ngp', 'cic', 'tsc', 'pcs']):
 
 def get_resampler(resampler):
     return globals().get(resampler, resampler)
+
+
+def _is_builtin(resampler):
+    """Return whether ``resampler`` is one of the namespaces above, whose paint and read take ``backend``, rather than a user-supplied one."""
+    return any(resampler is globals()[name] for name in ['ngp', 'cic', 'tsc', 'pcs'])

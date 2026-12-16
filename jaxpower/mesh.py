@@ -15,7 +15,7 @@ from jax import shard_map
 from jax.sharding import PartitionSpec as P
 
 from dataclasses import dataclass, field, fields, asdict
-from . import resamplers, utils
+from . import kernels, resamplers, utils
 
 try:
     import jaxdecomp
@@ -364,7 +364,7 @@ def _get_freq_mesh(*freqs, sparse=None, sharding_mesh: jax.sharding.Mesh=None):
 
 @default_sharding_mesh
 def fftfreq(shape: tuple, kind: str='separation', sparse: bool | None=None,
-            hermitian: bool=False, spacing: np.ndarray | float=1., dtype=None,
+            hermitian: bool | int=False, spacing: np.ndarray | float=1., dtype=None,
             axis_order: tuple=None, sharding_mesh: jax.sharding.Mesh=None):
     r"""
     Return mesh frequencies.
@@ -377,8 +377,10 @@ def fftfreq(shape: tuple, kind: str='separation', sparse: bool | None=None,
         If ``None``, return a tuple of 1D-arrays.
         If ``True``, return a tuple of broadcastable arrays.
         If ``False``, return a tuple of broadcastable arrays of same shape.
-    hermitian : bool, default=False
+    hermitian : bool, int, default=False
         If ``True``, last axis is of size ``shape[-1] // 2 + 1``.
+        If an integer, last axis is of that size, at least ``shape[-1] // 2 + 1``: the frequencies go on beyond the Nyquist frequency,
+        as in the padded Hermitian axis of a sharded transform (see :meth:`MeshAttrs.r2c`).
     spacing : float, default=1.
         Sampling spacing, typically ``cellsize`` (real space) or ``kfun`` (Fourier space).
 
@@ -396,7 +398,11 @@ def fftfreq(shape: tuple, kind: str='separation', sparse: bool | None=None,
             toret.append(k)
     elif kind == 'separation':
         for axis, s in enumerate(shape):
-            k = (jnp.fft.rfftfreq if axis == ndim - 1 and hermitian else jnp.fft.fftfreq)(s) * spacing[axis] * s
+            if axis == ndim - 1 and hermitian:
+                size = s // 2 + 1 if hermitian is True else hermitian
+                k = jnp.arange(size) * spacing[axis]
+            else:
+                k = jnp.fft.fftfreq(s) * spacing[axis] * s
             toret.append(k)
 
     ndim = len(toret)
@@ -417,11 +423,11 @@ def mesh_shard_shape(shape: tuple, sharding_mesh: jax.sharding.Mesh=None):
 
 
 @default_sharding_mesh
-#@partial(jax.jit, static_argnames=['halo_size', 'factor', 'sharding_mesh'])
-def pad_halo(value, halo_size=0, factor=2, sharding_mesh: jax.sharding.Mesh=None):
-
-    """Pad halo regions to a sharded mesh `` value``. ``factor`` gives the multiple of ``halo_size`` to pad on each side of the mesh axis; 1 when reading, 2 when painting."""
-
+def pad_halo(value, halo_size=0, factor=1, sharding_mesh: jax.sharding.Mesh=None):
+    """
+    Pad each block of a sharded mesh ``value`` with ``factor * halo_size`` zero cells on each side, along the sharded axes
+    (those over more than one device). Return the padded mesh and the offset of the block in the padded block.
+    """
     pad_width = [(factor * halo_size if sharding_mesh.devices.shape[axis] > 1 else 0,) * 2 for axis in range(len(sharding_mesh.axis_names))]
     pad_width += [(0,) * 2] * len(value.shape[len(sharding_mesh.axis_names):])
 
@@ -433,24 +439,26 @@ def pad_halo(value, halo_size=0, factor=2, sharding_mesh: jax.sharding.Mesh=None
 
 
 @default_sharding_mesh
-#@partial(jax.jit, static_argnames=['halo_size', 'sharding_mesh'])
+@partial(jax.jit, static_argnames=['halo_size', 'sharding_mesh'])
 def unpad_halo(value, halo_size=0, sharding_mesh=None):
-    """Unpad halo regions of a sharded mesh `` value``, summing halo regions. Typically after distributed paint."""
-
+    """
+    Add the halos of a sharded mesh padded by :func:`pad_halo` (``factor=1``) into the blocks of the neighbouring devices (periodically),
+    and crop them. Typically after a distributed paint.
+    """
     def unpad(value):
-        crop = []
-        for axis in range(len(sharding_mesh.axis_names)):
-            if sharding_mesh.devices.shape[axis] > 1:
-                slices = [slice(None) for i in range(value.ndim)]
-                slices_add = list(slices)
-                slices[axis], slices_add[axis] = slice(2 * halo_size, 3 * halo_size), slice(0, halo_size)
-                value = value.at[tuple(slices)].add(value[tuple(slices_add)])
-                slices[axis], slices_add[axis] = slice(value.shape[axis] - 3 * halo_size, value.shape[axis] - 2 * halo_size), slice(value.shape[axis] - halo_size, value.shape[axis])
-                value = value.at[tuple(slices)].add(value[tuple(slices_add)])
-                crop.append(slice(2 * halo_size, value.shape[axis] - 2 * halo_size))
-            else:
-                crop.append(slice(None))
-        return value[tuple(crop)]
+        for axis, (name, size) in enumerate(zip(sharding_mesh.axis_names, sharding_mesh.devices.shape)):
+            if size == 1: continue
+            block = value.shape[axis] - 2 * halo_size
+            lower = jax.lax.slice_in_dim(value, 0, halo_size, axis=axis)
+            upper = jax.lax.slice_in_dim(value, block + halo_size, block + 2 * halo_size, axis=axis)
+            # the axes not yet cropped keep their halos, which carry the corners on to the next axis
+            value = jax.lax.slice_in_dim(value, halo_size, block + halo_size, axis=axis)
+            index_lower, index_upper = [slice(None)] * value.ndim, [slice(None)] * value.ndim
+            index_lower[axis], index_upper[axis] = slice(0, halo_size), slice(block - halo_size, block)
+            # the upper halo goes to the next device, the lower halo to the previous one (periodically)
+            value = value.at[tuple(index_lower)].add(jax.lax.ppermute(upper, name, perm=[(index, (index + 1) % size) for index in range(size)]))
+            value = value.at[tuple(index_upper)].add(jax.lax.ppermute(lower, name, perm=[(index, (index - 1) % size) for index in range(size)]))
+        return value
 
     return shard_map(unpad, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),), out_specs=P(*sharding_mesh.axis_names))(value)
 
@@ -458,9 +466,22 @@ def unpad_halo(value, halo_size=0, sharding_mesh=None):
 @default_sharding_mesh
 @partial(jax.jit, static_argnames=['halo_size', 'sharding_mesh'])
 def exchange_halo(value, halo_size=0, sharding_mesh: jax.sharding.Mesh=None):
-    """Exchange halo regions of a sharded mesh `` value``. Uses jaxdecomp.halo_exchange."""
-    extents = (halo_size,) * len(sharding_mesh.axis_names)
-    return jaxdecomp.halo_exchange(value, halo_extents=tuple(extents), halo_periods=(True,) * len(extents))
+    """
+    Fill the halos of a sharded mesh padded by :func:`pad_halo` (``factor=1``) with the edges of the blocks of the neighbouring devices
+    (periodically), as ``jaxdecomp.halo_exchange``. Typically before a distributed read.
+    """
+    def exchange(value):
+        for axis, (name, size) in enumerate(zip(sharding_mesh.axis_names, sharding_mesh.devices.shape)):
+            if size == 1: continue
+            block = value.shape[axis] - 2 * halo_size
+            # the lower halo receives the upper edge of the previous device, the upper halo the lower edge of the next one (periodically)
+            lower = jax.lax.ppermute(jax.lax.slice_in_dim(value, block, block + halo_size, axis=axis), name, perm=[(index, (index + 1) % size) for index in range(size)])
+            upper = jax.lax.ppermute(jax.lax.slice_in_dim(value, halo_size, 2 * halo_size, axis=axis), name, perm=[(index, (index - 1) % size) for index in range(size)])
+            interior = jax.lax.slice_in_dim(value, halo_size, block + halo_size, axis=axis)
+            value = jnp.concatenate([lower, interior, upper], axis=axis)
+        return value
+
+    return shard_map(exchange, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),), out_specs=P(*sharding_mesh.axis_names))(value)
 
 
 def _get_pad_constant_numpy(constant_values):
@@ -603,7 +624,7 @@ def _identity_fn(x):
   return x
 
 
-def make_array_from_single_device_arrays(sharding, per_device_arrays, return_slices=False, pad=None):
+def make_array_from_single_device_arrays(sharding, per_device_arrays, return_slices=False, pad=None, size=None):
     """
     Create a global array from single-device arrays, padding to equal size if needed.
     Calls :func:`jax.make_array_from_single_device_arrays`.
@@ -621,6 +642,10 @@ def make_array_from_single_device_arrays(sharding, per_device_arrays, return_sli
         They must exist globally.
     return_slices : bool, default=False
         If True, also return the list of slices corresponding to each device data in the global array.
+    pad : callable or str or float, default=None
+        Padding function or specification, see :func:`make_array_from_process_local_data`. If ``None``, pad with NaN.
+    size : int, default=None
+        If given, pad the array of each device to this size. Else, pad to the maximum size across all devices.
 
     Returns
     -------
@@ -672,7 +697,7 @@ def make_array_from_single_device_arrays(sharding, per_device_arrays, return_sli
         else:  # constant value
             pad = _get_pad_constant_jax(pad)
 
-    max_size = all_size.max().item()
+    max_size = all_size.max().item() if size is None else size
     if not np.all(all_size == max_size):
         per_device_arrays = [pad(per_device_chunk, [(0, max_size - per_device_chunk.shape[0])] + [(0, 0)] * (ndim - 1)) for per_device_chunk in per_device_arrays]
     array = _make_array(per_device_arrays)
@@ -683,80 +708,231 @@ def make_array_from_single_device_arrays(sharding, per_device_arrays, return_sli
     return array
 
 
-def _allgather_single_device_arrays(sharding, arrays, return_slices=False, **kwargs):
-    tmp, slices = make_array_from_single_device_arrays(sharding, arrays, return_slices=True, **kwargs)
-    # Line below fails with no attribute .with_spec for jax 0.6.2
-    #tmp = jax.jit(_identity_fn, out_shardings=sharding.with_spec(P()))(tmp).addressable_data(0)  # replicated accross all devices
-    tmp = jax.jit(_identity_fn, out_shardings=jax.sharding.NamedSharding(sharding.mesh, P()))(tmp).addressable_data(0)
-    tmp = jnp.concatenate([tmp[sl] for sl in slices], axis=0)
-    if return_slices:
-        sizes = np.cumsum([0] + [sl.stop - sl.start for sl in slices])
-        slices = [slice(start, stop) for start, stop in zip(sizes[:-1], sizes[1:])]
-        return tmp, slices
-    return tmp
+def _round_size(size, nbits=4):
+    """
+    Round an array size up, such that arrays of similar sizes share the compiled functions.
+
+    Parameters
+    ----------
+    size : int
+        Size.
+    nbits : int, default=4
+        The size increases by at most a fraction ``1 / 2**nbits``.
+
+    Returns
+    -------
+    size : int
+        Rounded size, at least 1.
+    """
+    step = max(2**(int(size).bit_length() - 1 - nbits), 1)
+    return max(math.ceil(size / step) * step, 1)
 
 
-def _exchange_array_jax(array, device, pad=0, return_indices=False):
-    # Exchange array along the first (0) axis
-    # TODO: generalize to any axis
-    sharding = array.sharding
-    ndevices = sharding.num_devices
-    per_host_arrays = [_.data for _ in array.addressable_shards]
-    per_host_devices = [_.data for _ in device.addressable_shards]
-    devices = sharding.mesh.devices.ravel().tolist()
-    local_devices = [_.device for _ in per_host_arrays]
-    per_device_final_arrays = [None] * len(local_devices)
-    per_host_indices = [[] for i in range(len(local_devices))]
-    slices = [None] * ndevices
+# The functions below are called from a single place, but stay at the module level: defined in _exchange_particles_jax, they would be compiled at each call
+@partial(jax.jit, static_argnames=['shape_devices', 'sharding_mesh'])
+def _get_routing_jax(positions, sizes, boxsize, boxcenter, shape_devices, sharding_mesh):
+    """
+    Return the routing of particles to devices according to their positions. All arrays exchanged with these particles share it.
 
-    for idevice in range(ndevices):
-        # single-device arrays
-        per_device_chunks = []
-        for ilocal_device, (per_host_array, per_host_device, local_device) in enumerate(zip(per_host_arrays, per_host_devices, local_devices)):
-            mask_idevice = per_host_device == idevice
-            per_device_chunks.append(jax.device_put(per_host_array[mask_idevice], local_device, donate=True))
-            if return_indices: per_host_indices[ilocal_device].append(jax.device_put(np.flatnonzero(mask_idevice), local_device, donate=True))
-        # create a global array, then replicate on all devices (gather would be better, but isn't available in JAX)
-        tmp, slices[idevice] = _allgather_single_device_arrays(sharding, per_device_chunks, return_slices=True)
-        del per_device_chunks
-        if devices[idevice] in local_devices:
-            per_device_final_arrays[local_devices.index(devices[idevice])] = jax.device_put(tmp, devices[idevice], donate=True)
-        del tmp
+    Parameters
+    ----------
+    positions : jax.Array
+        Sharded positions, of shape (N_particles, ndim).
+    sizes : jax.Array
+        Number of particles on each device. The rows that follow them are ignored.
+    boxsize, boxcenter : array_like
+        Box size and center.
+    shape_devices : tuple
+        Number of devices along each axis of the box.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh.
 
-    final = make_array_from_single_device_arrays(sharding, per_device_final_arrays, pad=pad)
-    if return_indices:
-        for ilocal_device, local_device in enumerate(local_devices):
-            per_host_indices[ilocal_device] = jax.device_put(jnp.concatenate(per_host_indices[ilocal_device]), local_device, donate=True)
-        return final, (per_host_indices, slices)
-    return final
+    Returns
+    -------
+    device : jax.Array
+        Destination device of each particle. It is the number of devices for the rows to ignore.
+    rank : jax.Array
+        Rank of each particle among those that have the same origin and the same destination.
+    counts : jax.Array
+        Number of particles for each (origin, destination).
+    noutside : jax.Array
+        Number of particles out of the box.
+    """
+    axis_names = sharding_mesh.axis_names
+    ndevices = sharding_mesh.devices.size
+
+    def route(positions, size):
+        # Device index along each axis of the box
+        idx_axes = jnp.floor((positions + boxsize / 2. - boxcenter) / (boxsize / jnp.array(shape_devices)))
+        is_particle = jnp.arange(positions.shape[0]) < size[0]
+        # The comparison is made on floats, such that NaN positions are out of the box
+        noutside = jnp.sum(is_particle & ~jnp.all((idx_axes >= 0) & (idx_axes < jnp.array(shape_devices)), axis=-1))
+        device = jnp.ravel_multi_index(jnp.unstack(idx_axes.astype('i4'), axis=-1), shape_devices, mode='clip')
+        device = jnp.where(is_particle, device, ndevices)
+        # A cumulative sum for each destination gives the ranks without sorting the particles
+        rank, counts = jnp.zeros(positions.shape[0], dtype='i4'), []
+        for idevice in range(ndevices):
+            is_destination = device == idevice
+            cumulative_count = jnp.cumsum(is_destination, dtype='i4')
+            rank = jnp.where(is_destination, cumulative_count - 1, rank)
+            counts.append(cumulative_count[-1])
+        # Gather the counts of all origins. JAX does not know that the output of all_gather is the same on all devices, but knows it for psum
+        counts = jnp.zeros((ndevices, ndevices), dtype='i4').at[jax.lax.axis_index(axis_names)].set(jnp.stack(counts))
+        return device.astype('i2'), rank, jax.lax.psum(counts, axis_names), jax.lax.psum(noutside, axis_names)
+
+    return shard_map(route, mesh=sharding_mesh, in_specs=(P(axis_names), P(axis_names)), out_specs=(P(axis_names), P(axis_names), P(), P()))(positions, sizes)
 
 
-def _exchange_inverse_jax(array, indices):
-    # Reciprocal exchange
-    per_host_indices, slices = indices
-    sharding = array.sharding
-    ndevices = sharding.num_devices
-    per_device_arrays = [_.data for _ in array.addressable_shards]
-    devices = sharding.mesh.devices.ravel().tolist()
-    local_devices = [_.device for _ in per_device_arrays]
-    per_device_final_arrays = [None] * len(local_devices)
+def _get_block_slots(device, rank, idevice, ndevices, block_size):
+    """
+    Return the position of particles in the blocks that a device sends, one block for each destination.
 
-    for idevice in range(ndevices):
-        per_device_chunks = []
-        for ilocal_device, (per_host_array, local_device) in enumerate(zip(per_device_arrays, local_devices)):
-            sl = slices[devices.index(local_device)][idevice]
-            per_device_chunks.append(jax.device_put(per_host_array[sl], local_device, donate=True))
-        tmp = _allgather_single_device_arrays(sharding, per_device_chunks, return_slices=False)
-        del per_device_chunks
-        if devices[idevice] in local_devices:
-            ilocal_device = local_devices.index(devices[idevice])
-            indices = per_host_indices[ilocal_device]
-            tmp = jax.device_put(tmp, devices[idevice], donate=True)
-            tmp = jnp.empty_like(tmp).at[indices].set(tmp)
-            per_device_final_arrays[local_devices.index(devices[idevice])] = jax.device_put(tmp, devices[idevice], donate=True)
-        del tmp
+    Parameters
+    ----------
+    device, rank : jax.Array
+        Destination and rank of the particles of this device, see :func:`_get_routing_jax`.
+    idevice : int
+        Index of this device.
+    ndevices : int
+        Number of devices.
+    block_size : int
+        Number of rows of each block.
 
-    return make_array_from_single_device_arrays(sharding, per_device_final_arrays)
+    Returns
+    -------
+    slots : jax.Array
+        Index of each particle in the concatenated blocks. It is past their end for the particles that are not sent.
+    """
+    is_sent = (device < ndevices) & (device != idevice)
+    # The product is computed with 32-bit integers, as device is stored with 16 bits
+    return jnp.where(is_sent, device.astype('i4') * block_size + rank, ndevices * block_size + jnp.arange(rank.size, dtype='i4'))
+
+
+@partial(jax.jit, static_argnames=['block_size', 'size', 'sharding_mesh'])
+def _exchange_array_jax(array, device, rank, counts, pad, block_size, size, sharding_mesh):
+    """
+    Send the rows of an array to their destination devices. On each device, rows are ordered by device of origin, then as in the input.
+
+    Parameters
+    ----------
+    array : jax.Array
+        Sharded array.
+    device, rank, counts : jax.Array
+        Routing, see :func:`_get_routing_jax`.
+    pad : jax.Array
+        Value of the rows that complete the output. It is either constant, or a sharded array of the same shape as the output.
+    block_size : int
+        Number of rows of the blocks exchanged between devices. It is at least the largest number of particles sent from one device to another.
+    size : int
+        Number of rows of the output on each device.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh.
+
+    Returns
+    -------
+    array : jax.Array
+        Sharded array.
+    """
+    axis_names = sharding_mesh.axis_names
+    ndevices = sharding_mesh.devices.size
+
+    def exchange(array, device, rank, pad):
+        idevice, shape_row = jax.lax.axis_index(axis_names), array.shape[1:]
+        # Pack the rows to send in one block for each destination, then exchange the blocks
+        blocks = jnp.zeros((ndevices * block_size,) + shape_row, dtype=array.dtype)
+        blocks = blocks.at[_get_block_slots(device, rank, idevice, ndevices, block_size)].set(array, mode='drop', unique_indices=True)
+        blocks = jax.lax.all_to_all(blocks.reshape((ndevices, block_size) + shape_row), axis_names, split_axis=0, concat_axis=0)
+        blocks = blocks.reshape((ndevices * block_size,) + shape_row)
+        # Rows received from each origin follow one another in the output: find the origin of each output row, then its place in the block of this origin
+        stops = jnp.cumsum(counts[:, idevice])
+        starts = stops - counts[:, idevice]
+        idx_output = jnp.arange(size, dtype='i4')
+        origin = jnp.minimum(jnp.searchsorted(stops, idx_output, side='right'), ndevices - 1)
+        output = blocks[jnp.minimum(origin * block_size + idx_output - starts[origin], ndevices * block_size - 1)]
+        is_particle = idx_output < stops[-1]
+        output = jnp.where(is_particle.reshape((size,) + (1,) * len(shape_row)), output, pad)
+        # Rows that stay on this device are not in the blocks: the memory of the blocks is then small when most particles are on their device already
+        idx_stay = jnp.where(device == idevice, starts[idevice] + rank, size + jnp.arange(rank.size, dtype='i4'))
+        return output.at[idx_stay].set(array, mode='drop', unique_indices=True)
+
+    spec_pad = P(axis_names) if pad.ndim == array.ndim else P()
+    return shard_map(exchange, mesh=sharding_mesh, in_specs=(P(axis_names),) * 3 + (spec_pad,), out_specs=P(axis_names))(array, device, rank, pad)
+
+
+@partial(jax.jit, static_argnames=['block_size', 'sharding_mesh'])
+def _exchange_inverse_jax(array, device, rank, counts, block_size, sharding_mesh):
+    """
+    Send the rows of an array back to their devices of origin, in their original order. This is the inverse of :func:`_exchange_array_jax`.
+
+    Parameters
+    ----------
+    array : jax.Array
+        Sharded array, in the order of the output of :func:`_exchange_array_jax`.
+    device, rank, counts : jax.Array
+        Routing, see :func:`_get_routing_jax`.
+    block_size : int
+        Number of rows of the blocks exchanged between devices, as in :func:`_exchange_array_jax`.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh.
+
+    Returns
+    -------
+    array : jax.Array
+        Sharded array. The rows that the routing ignores are zero.
+    """
+    axis_names = sharding_mesh.axis_names
+    ndevices = sharding_mesh.devices.size
+
+    def exchange(array, device, rank):
+        idevice, shape_row = jax.lax.axis_index(axis_names), array.shape[1:]
+        # Rows received from each origin follow one another: pack them in one block for each origin, then exchange the blocks
+        starts = jnp.cumsum(counts[:, idevice]) - counts[:, idevice]
+        idx_blocks = starts[:, None] + jnp.arange(block_size, dtype='i4')
+        blocks = jax.lax.all_to_all(array[jnp.minimum(idx_blocks, array.shape[0] - 1)], axis_names, split_axis=0, concat_axis=0)
+        blocks = blocks.reshape((ndevices * block_size,) + shape_row)
+        # Each particle reads its row where it was packed, or directly in the input if it stayed on this device
+        output = blocks.at[_get_block_slots(device, rank, idevice, ndevices, block_size)].get(mode='fill', fill_value=0)
+        output_stay = array[jnp.minimum(starts[idevice] + rank, array.shape[0] - 1)]
+        return jnp.where((device == idevice).reshape((device.size,) + (1,) * len(shape_row)), output_stay, output)
+
+    return shard_map(exchange, mesh=sharding_mesh, in_specs=(P(axis_names),) * 3, out_specs=P(axis_names))(array, device, rank)
+
+
+@partial(jax.jit, static_argnames=['size', 'shape_devices', 'dtype', 'sharding_mesh'])
+def _get_uniform_positions(boxsize, boxcenter, size, shape_devices, dtype, sharding_mesh, seed=42):
+    """
+    Return positions that are uniform in the domain of each device.
+
+    Parameters
+    ----------
+    boxsize, boxcenter : array_like
+        Box size and center.
+    size : int
+        Number of positions on each device.
+    shape_devices : tuple
+        Number of devices along each axis of the box.
+    dtype : dtype
+        Type of the positions.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh.
+    seed : int, default=42
+        Random seed.
+
+    Returns
+    -------
+    positions : jax.Array
+        Sharded positions.
+    """
+    axis_names = sharding_mesh.axis_names
+
+    def get_positions(idevice):
+        idx_axes = jnp.stack(jnp.unravel_index(idevice[0], shape_devices))
+        key = jax.random.fold_in(jax.random.key(seed), idevice[0])
+        # Positions are kept away from the edges of the domain, such that rounding errors do not move them to another device
+        uniform = jax.random.uniform(key, (size, len(shape_devices)), dtype=dtype, minval=0.01, maxval=0.99)
+        return ((idx_axes + uniform) / jnp.array(shape_devices) * boxsize + boxcenter - boxsize / 2.).astype(dtype)
+
+    return shard_map(get_positions, mesh=sharding_mesh, in_specs=P(axis_names), out_specs=P(axis_names))(jnp.arange(sharding_mesh.devices.size))
 
 
 @default_sharding_mesh
@@ -782,50 +958,75 @@ def _check_device_layout(shape, sharding_mesh=None):
 
 @default_sharding_mesh
 def _exchange_particles_jax(attrs, positions: jax.Array | np.ndarray=None, return_inverse=False, sharding_mesh=None):
-
-    # In jitted function, positions.sharding is None, so first need to check it exists
-    def array_is_not_sharded(array):
-        return (getattr(array, 'sharding', None) is not None) and (getattr(array.sharding, 'mesh', None) is None)
-
-    def get(array, pad=None):
-        array = jnp.asarray(array)
-        if array_is_not_sharded(array):
-            array = make_array_from_process_local_data(array, pad=pad)
-        return array
-
-    positions = jnp.asarray(positions)
-    input_is_not_sharded = array_is_not_sharded(positions)
-    input_slice = slice(None)
-    if input_is_not_sharded:
-        positions, input_slice = make_array_from_process_local_data(positions, return_slice=True, pad=_get_pad_uniform_jax(attrs))
-
+    """Exchange particles between devices. Parameters and outputs are those of :func:`exchange_particles`."""
     _check_device_layout(attrs.meshsize, sharding_mesh=sharding_mesh)
-    shape_devices = np.array(sharding_mesh.devices.shape + (1,) * (attrs.ndim - sharding_mesh.devices.ndim))
-    #size_devices = shape_devices.prod(dtype='i4')
-    idx_out_devices = (positions + attrs.boxsize / 2. - attrs.boxcenter) / (attrs.boxsize / shape_devices)
-    idx_out_devices = jnp.floor(idx_out_devices).astype('i4')
-    assert jnp.all((idx_out_devices >= 0) & (idx_out_devices < shape_devices)), 'some particles are out of the box; wrap particle positions: (positions - (mattrs.boxcenter - mattrs.boxsize / 2.)) % mattrs.boxsize + (mattrs.boxcenter - mattrs.boxsize / 2.)'
-    idx_out_devices = jnp.ravel_multi_index(jnp.unstack(idx_out_devices, axis=-1), tuple(shape_devices))
+    shape_devices = sharding_mesh.devices.shape + (1,) * (attrs.ndim - sharding_mesh.devices.ndim)
+    sharding = jax.sharding.NamedSharding(sharding_mesh, P(sharding_mesh.axis_names,))
+    devices = sharding_mesh.devices.ravel().tolist()
+    local_devices = sharding_mesh.local_devices
+    ndevices = len(devices)
 
-    positions = _exchange_array_jax(positions, idx_out_devices, pad=_get_pad_uniform_jax(attrs), return_indices=return_inverse)
-    #positions = _exchange_array_jax(positions, idx_out_devices, pad=0., return_indices=return_inverse)
-    if return_inverse:
-        positions, indices = positions
+    def get_shards(array):
+        shards = {shard.device: shard.data for shard in array.addressable_shards}
+        return [shards[local_device] for local_device in local_devices]
+
+    def split(array):
+        # One array for each local device. An array that is not sharded is that of this process
+        if is_array_sharded(array): return get_shards(array)
+        if isinstance(array, np.ndarray): return np.array_split(array, len(local_devices))
+        return jnp.array_split(jnp.asarray(array), len(local_devices))
+
+    input_is_sharded = is_array_sharded(positions)
+    input_sizes = np.array([len(array) for array in split(positions)], dtype='i4')
+    sizes = jax.make_array_from_process_local_data(sharding, input_sizes)
+    input_size = sizes.max().item()
+    if not input_is_sharded: input_size = _round_size(input_size)
+
+    def get(array):
+        # Sharded array with input_size rows on each device. The routing ignores those added here
+        per_device_arrays = []
+        for per_device_array, local_device in zip(split(array), local_devices, strict=True):
+            per_device_array = jax.device_put(per_device_array[:input_size], local_device)
+            pad_size = input_size - per_device_array.shape[0]
+            if pad_size: per_device_array = jnp.pad(per_device_array, [(0, pad_size)] + [(0, 0)] * (per_device_array.ndim - 1))
+            per_device_arrays.append(per_device_array)
+        global_shape = (ndevices * input_size,) + per_device_arrays[0].shape[1:]
+        return jax.make_array_from_single_device_arrays(global_shape, sharding, per_device_arrays)
+
+    positions = get(positions)
+    device, rank, counts, noutside = _get_routing_jax(positions, sizes, attrs.boxsize, attrs.boxcenter, shape_devices=shape_devices, sharding_mesh=sharding_mesh)
+    assert noutside == 0, 'some particles are out of the box; wrap particle positions: (positions - (mattrs.boxcenter - mattrs.boxsize / 2.)) % mattrs.boxsize + (mattrs.boxcenter - mattrs.boxsize / 2.)'
+
+    # Sizes of the output and of the blocks. They set the shapes of the arrays, so they must be known outside of the compiled functions
+    host_counts = np.asarray(counts.addressable_data(0))
+    output_sizes = host_counts.sum(axis=0)
+    size = _round_size(output_sizes.max())
+    # Particles that stay on their device are not in the blocks
+    block_size = _round_size(np.where(np.eye(ndevices, dtype='?'), 0, host_counts).max())
+    assert max(ndevices * block_size, size) + input_size < 2**31, 'too many particles per device for 32-bit indices'
 
     def exchange(values, pad=0):
-        values = get(values, pad=pad)
-        return _exchange_array_jax(values, idx_out_devices, pad=pad, return_indices=False)
+        values = get(values)
+        if pad is None: pad = jnp.nan
+        if not isinstance(pad, str) and not callable(pad):
+            return _exchange_array_jax(values, device, rank, counts, jnp.asarray(pad).astype(values.dtype), block_size=block_size, size=size, sharding_mesh=sharding_mesh)
+        # The padding depends on the exchanged values
+        values = _exchange_array_jax(values, device, rank, counts, jnp.zeros((), dtype=values.dtype), block_size=block_size, size=size, sharding_mesh=sharding_mesh)
+        per_device_arrays = [value[:output_sizes[devices.index(local_device)]] for value, local_device in zip(get_shards(values), local_devices, strict=True)]
+        return make_array_from_single_device_arrays(sharding, per_device_arrays, pad=pad, size=size)
 
     exchange.backend = 'jax'
+
+    # The positions that complete the output are uniform: if they were all the same, they would fall in a single cell of the pair counts
+    pad_positions = _get_uniform_positions(attrs.boxsize, attrs.boxcenter, size=size, shape_devices=shape_devices, dtype=positions.dtype, sharding_mesh=sharding_mesh)
+    positions = _exchange_array_jax(positions, device, rank, counts, pad_positions, block_size=block_size, size=size, sharding_mesh=sharding_mesh)
 
     if return_inverse:
 
         def inverse(values):
-            exchanged = _exchange_inverse_jax(values, indices)
-            if input_is_not_sharded:
-                exchanged = np.concatenate([shard.data for shard in exchanged.addressable_shards])
-                exchanged = exchanged[input_slice]
-            return exchanged
+            values = _exchange_inverse_jax(values, device, rank, counts, block_size=block_size, sharding_mesh=sharding_mesh)
+            if input_is_sharded: return values
+            return np.concatenate([value[:local_size] for value, local_size in zip(get_shards(values), input_sizes, strict=True)])
 
         inverse.backend = 'jax'
 
@@ -836,13 +1037,13 @@ def _exchange_particles_jax(attrs, positions: jax.Array | np.ndarray=None, retur
 def _all_to_all_mpi(data, counts=None, mpicomm=None, return_recvcounts=False):
     """
     All-to-all communication.
-    This uses ``Scatterv``, which avoids mpi4py pickling, and also
+    This uses ``Alltoallv``, which avoids mpi4py pickling, and also
     avoids the 2 GB mpi4py limit for bytes using a custom datatype
 
     Parameters
     ----------
-    data : array_like or None
-        On `mpiroot`, this gives the data to split and scatter.
+    data : array_like
+        Local data, with the chunks to send to each rank one after the other.
     counts : array, default=None
         Size of data chunks to send to each rank.
         An array or list of size ``mpicomm.size``.
@@ -908,7 +1109,7 @@ def _all_to_all_mpi(data, counts=None, mpicomm=None, return_recvcounts=False):
 
     # the return array
     recvbuffer = np.empty(newshape, dtype=dtype, order='C')
-    # do the scatter
+    # do the all-to-all
     mpicomm.Barrier()
     mpicomm.Alltoallv([data, (sendcounts, sendoffsets), dt], [recvbuffer, (recvcounts, recvoffsets), dt])
     dt.Free()
@@ -1058,7 +1259,54 @@ def _scatter_mpi(data, local_slice, mpiroot=0, mpicomm=None):
     return recv
 
 
-def _exchange_array_mpi(array, device, local_devices=None, return_indices=False, mpicomm=None):
+def _get_routing_mpi(device, local_devices=None, mpicomm=None):
+    """
+    Routing of rows to MPI ranks according to their destination `device`, to be shared by all arrays exchanged
+    with the same `device` (see :func:`_exchange_array_mpi`).
+
+    Parameters
+    ----------
+    device : np.ndarray[int]
+        Per-row destination *device identifier*. Must be comparable to entries in local_devices.
+    local_devices : array-like[int] or None
+        The device ids owned by this rank. If None, assumes a single "device id" == mpicomm.rank.
+
+    Returns
+    -------
+    routing : dict
+        'order': local row indices in rank-major order (rows keep their local order within a rank; rows whose
+        device no rank owns are dropped), 'counts': number of rows sent to each rank, 'local_devices': device ids of this rank,
+        'single_device': whether every rank owns at most one device, 'exchanged_device': if not, the device of each received row.
+    """
+    if local_devices is None:
+        local_devices = np.asarray([mpicomm.rank], dtype=np.int32)
+    else:
+        local_devices = np.asarray(np.ravel(local_devices), dtype=np.int32)
+
+    # Gather device ownership lists for routing (rank -> list(device_ids))
+    all_local_devices = mpicomm.allgather(local_devices)
+    # Fast path: if every rank has <=1 device id, you don't need per-device splitting.
+    single_device = max(devices.size for devices in all_local_devices) <= 1
+
+    # Rank owning the device of each row, -1 if none
+    owned_devices = np.concatenate(all_local_devices)
+    owner_ranks = np.concatenate([np.full(devices.size, rank, dtype=np.int16) for rank, devices in enumerate(all_local_devices)])
+    sorter = np.argsort(owned_devices)
+    owned_devices, owner_ranks = owned_devices[sorter], owner_ranks[sorter]
+    position = np.clip(np.searchsorted(owned_devices, device), 0, owned_devices.size - 1)
+    rank = np.where(owned_devices[position] == device, owner_ranks[position], -1)
+    # A stable (radix) sort of the 16-bit ranks keeps rows in their local order within each rank,
+    # the same rows and order as one np.isin(device, rank devices) mask per rank
+    order = np.argsort(rank, kind='stable')
+    order = order[np.searchsorted(rank[order], 0):]
+    counts = np.bincount(rank[order], minlength=mpicomm.size)
+    routing = dict(order=order, counts=counts, local_devices=local_devices, single_device=single_device, exchanged_device=None)
+    if not single_device:
+        routing['exchanged_device'] = _all_to_all_mpi(device[order], counts=counts, mpicomm=mpicomm, return_recvcounts=False)
+    return routing
+
+
+def _exchange_array_mpi(array, device, local_devices=None, return_indices=False, mpicomm=None, routing=None):
     """
     Exchange rows of `array` (axis=0) according to `device` assignment.
 
@@ -1073,39 +1321,22 @@ def _exchange_array_mpi(array, device, local_devices=None, return_indices=False,
         The device ids owned by THIS rank. If None, assumes a single "device id" == mpicomm.rank.
     return_indices : bool
         If True, also return metadata for inverse.
+    routing : dict, optional
+        Output of :func:`_get_routing_mpi` for `device` and `local_devices`, to exchange several arrays with one routing.
     """
-    if local_devices is None:
-        local_devices = np.asarray([mpicomm.rank], dtype=np.int32)
-    else:
-        local_devices = np.asarray(np.ravel(local_devices), dtype=np.int32)
-
-    # Gather device ownership lists for routing (rank -> list(device_ids))
-    all_local_devices = mpicomm.allgather(local_devices)
-
-    # Fast path: if every rank has <=1 device id, you don't need per-device splitting.
-    single_device = max(local_devices.size for local_devices in all_local_devices) <= 1
-
-    per_rank_arrays, per_host_indices, per_host_devices = [], [], []
+    if routing is None:
+        routing = _get_routing_mpi(device, local_devices=local_devices, mpicomm=mpicomm)
+    order, counts, local_devices, single_device = routing['order'], routing['counts'], routing['local_devices'], routing['single_device']
 
     # Pack sendbuf in rank-major order
-    for rank in range(mpicomm.size):
-        # rows destined to any device owned by rank
-        mask = np.isin(device, all_local_devices[rank])
-        per_rank_arrays.append(array[mask])
-        if return_indices:
-            per_host_indices.append(np.flatnonzero(mask))
-        if not single_device:
-            per_host_devices.append(device[mask])
-
-    counts = [array.shape[0] for array in per_rank_arrays]
-    exchanged_array, recvcounts = _all_to_all_mpi(np.concatenate(per_rank_arrays, axis=0), counts=counts, mpicomm=mpicomm, return_recvcounts=True)
+    exchanged_array, recvcounts = _all_to_all_mpi(array[order], counts=counts, mpicomm=mpicomm, return_recvcounts=True)
+    per_host_indices = order
 
     # Now split locally by *this rank's* devices
     per_device_arrays = []
     if single_device:
         per_device_arrays = [exchanged_array]
         if return_indices:
-            per_host_indices = np.concatenate(per_host_indices, axis=0)
             host_offsets = np.insert(np.cumsum(recvcounts), 0, 0)
             per_host_slices = [slice(start, stop) for start, stop in zip(host_offsets[:-1], host_offsets[1:])]
             # device-level metadata is empty in single_device mode
@@ -1113,7 +1344,7 @@ def _exchange_array_mpi(array, device, local_devices=None, return_indices=False,
         return per_device_arrays
 
     # multi-device per rank
-    exchanged_device = _all_to_all_mpi(np.concatenate(per_host_devices, axis=0), counts=counts, mpicomm=mpicomm, return_recvcounts=False)
+    exchanged_device = routing['exchanged_device']
     per_device_indices = []
     for device in local_devices:
         mask = exchanged_device == device
@@ -1127,8 +1358,7 @@ def _exchange_array_mpi(array, device, local_devices=None, return_indices=False,
         # device slices into the device-major packed buffer
         per_device_slices = [slice(0, array.shape[0]) for array in per_device_arrays]
 
-        # rank reorder metadata (undo rank-major packing back to original local order)
-        per_host_indices = np.concatenate(per_host_indices, axis=0)
+        # rank reorder metadata (undo rank-major packing back to original local order): per_host_indices
         host_offsets = np.insert(np.cumsum(recvcounts), 0, 0)
         per_host_slices = [slice(start, stop) for start, stop in zip(host_offsets[:-1], host_offsets[1:])]
         return per_device_arrays, (per_device_indices, per_device_slices, per_host_indices, per_host_slices)
@@ -1205,14 +1435,20 @@ def _exchange_particles_mpi(attrs, positions: jax.Array | np.ndarray=None, retur
     shape_devices = np.array(sharding_mesh.devices.shape + (1,) * (attrs.ndim - sharding_mesh.devices.ndim))
 
     positions = get(positions)
-    idx_out_devices = (positions + attrs.boxsize / 2. - attrs.boxcenter) / (attrs.boxsize / shape_devices)
-    idx_out_devices = np.floor(idx_out_devices).astype('i4')
-    assert all(mpicomm.allgather(np.all((idx_out_devices >= 0) & (idx_out_devices < shape_devices)))), 'some particles are out of the box; wrap particle positions: (positions - (mattrs.boxcenter - mattrs.boxsize / 2.)) % mattrs.boxsize + (mattrs.boxcenter - mattrs.boxsize / 2.)'
-    idx_out_devices = np.ravel_multi_index(tuple(idx_out_devices.T), tuple(shape_devices))
+    # Device index along each axis, one column at a time on the host (numpy reduces an (N, 3) array along axis 0 ~8x
+    # slower than its columns), with the same operations as (positions + boxsize / 2 - boxcenter) / (boxsize / shape_devices)
+    half_boxsize, boxcenter = np.asarray(attrs.boxsize / 2.), np.asarray(attrs.boxcenter)
+    device_cellsize = np.asarray(attrs.boxsize / shape_devices)
+    idx_out_devices = [np.floor((positions[:, axis] + half_boxsize[axis] - boxcenter[axis]) / device_cellsize[axis]).astype('i4') for axis in range(attrs.ndim)]
+    inside = all(np.all((idx >= 0) & (idx < size)) for idx, size in zip(idx_out_devices, shape_devices))
+    assert all(mpicomm.allgather(inside)), 'some particles are out of the box; wrap particle positions: (positions - (mattrs.boxcenter - mattrs.boxsize / 2.)) % mattrs.boxsize + (mattrs.boxcenter - mattrs.boxsize / 2.)'
+    idx_out_devices = np.ravel_multi_index(tuple(idx_out_devices), tuple(shape_devices))
     sharding = jax.sharding.NamedSharding(sharding_mesh, P(sharding_mesh.axis_names,))
     devices = sharding.mesh.devices.ravel().tolist()
     idx_local_devices = [devices.index(local_device) for local_device in sharding.mesh.local_devices]
-    positions = _exchange_array_mpi(positions, idx_out_devices, local_devices=idx_local_devices, return_indices=return_inverse, mpicomm=mpicomm)
+    # One routing for the positions and every other column exchanged with them
+    routing = _get_routing_mpi(idx_out_devices, local_devices=idx_local_devices, mpicomm=mpicomm)
+    positions = _exchange_array_mpi(positions, idx_out_devices, return_indices=return_inverse, mpicomm=mpicomm, routing=routing)
 
     if return_inverse:
         positions, indices = positions
@@ -1222,7 +1458,7 @@ def _exchange_particles_mpi(attrs, positions: jax.Array | np.ndarray=None, retur
 
     def exchange(values, pad=0):
         values = get(values)
-        per_device_arrays = _exchange_array_mpi(values, idx_out_devices, local_devices=idx_local_devices, return_indices=False, mpicomm=mpicomm)
+        per_device_arrays = _exchange_array_mpi(values, idx_out_devices, return_indices=False, mpicomm=mpicomm, routing=routing)
         if return_type == 'jax':
             return make_array_from_single_device_arrays(sharding, per_device_arrays, pad=pad)
         return per_device_arrays
@@ -1244,12 +1480,7 @@ def _exchange_particles_mpi(attrs, positions: jax.Array | np.ndarray=None, retur
 
 
 @default_mpicomm
-def _get_distributed_backend(array, backend='auto', mpicomm=None, **kwargs):
-
-    if backend == 'auto' and isinstance(array, np.ndarray):
-        if jax.distributed.is_initialized():
-            if mpicomm is not None and all(mpicomm.allgather(len(jax.local_devices()) == 1)):
-                backend = 'mpi'
+def _get_distributed_backend(backend='auto', mpicomm=None, **kwargs):
     if backend == 'auto':
         backend = 'jax'
     if backend == 'mpi':
@@ -1271,18 +1502,22 @@ def exchange_particles(attrs, positions: jax.Array | np.ndarray=None, return_inv
     return_inverse : bool, default=False
         If ``True``, also return the inverse exchange function.
     backend : str, default='auto'
-        Distributed backend to use. Either 'auto', 'jax' or 'mpi'.
+        Distributed backend to use. Either 'jax', to exchange particles between devices, 'mpi', to exchange them between processes
+        through the memory of the host, or 'auto', which is 'jax'. Both backends return particles in the same order.
     **kwargs : keyword arguments
         If the MPI backend is used, the MPI communicator ``mpicomm``.
 
     Returns
     -------
     positions : jax.Array or np.ndarray
-        Exchanged particle positions.
+        Exchanged particle positions. Random positions complete them, such that all devices have the same number of rows. With the 'jax'
+        backend, this number is rounded up by at most 1 / 16, and the random positions are in the domain of their device.
     exchange : callable
-        Function to exchange other particle attributes according to the same scheme.
+        Function to exchange other particle attributes according to the same scheme. Its argument ``pad`` (default is 0) sets the values of
+        the rows that complete the array, see :func:`make_array_from_process_local_data`.
     inverse : callable, optional
-        Inverse exchange function, if ``return_inverse`` is ``True``.
+        Inverse exchange function, if ``return_inverse`` is ``True``. It returns the numpy array of this process, except with the 'jax' backend
+        for sharded input positions, for which it returns a sharded array.
     """
     if not len(sharding_mesh.axis_names):
 
@@ -1296,7 +1531,7 @@ def exchange_particles(attrs, positions: jax.Array | np.ndarray=None, return_inv
             return positions, exchange, inverse
         return positions, exchange
 
-    backend, kwargs = _get_distributed_backend(positions, backend=backend, **kwargs)
+    backend, kwargs = _get_distributed_backend(backend=backend, **kwargs)
     if backend == 'jax':
         kwargs.pop('return_type', None)
         return _exchange_particles_jax(attrs, positions, return_inverse=return_inverse, sharding_mesh=sharding_mesh, **kwargs)
@@ -1359,104 +1594,231 @@ def scatter_array(array, sharding_mesh=None, spec=None, mpiroot=0, mpicomm=None)
 
 @default_mpicomm
 @default_sharding_mesh
-def _save(fn, state, attrs=None, sharding_mesh=None, mpicomm=None, **kwargs):
+def save(fn, state, attrs=None, sharding_mesh=None, mpicomm=None, **kwargs):
+    """
+    Save (sharded) arrays to one file, each array in its global order, whatever the devices it is sharded over. To be called by all processes.
+
+    Parameters
+    ----------
+    fn : str, Path
+        Output file, '.h5' / '.hdf5' or '.npz'. With '.h5' and h5py built with MPI, each process writes the blocks of its own devices.
+        Otherwise, the arrays are gathered on the first process.
+    state : dict
+        Arrays, by name.
+    attrs : dict, default=None
+        Attributes to save along with the arrays.
+    sharding_mesh : jax.sharding.Mesh, default=None
+        Device mesh. Defaults to the current one.
+    mpicomm : MPI communicator, default=None
+        MPI communicator. Defaults to the world communicator if mpi4py is available.
+    **kwargs : dict
+        Arguments for :class:`h5py.File`.
+    """
     fn = str(fn)
     utils.mkdir(os.path.dirname(fn))
-    names = list(state)
     attrs = dict(attrs or {})
 
-    if fn.endswith('.npz'):
-        for name in names:
-            exists, state[name] = gather_array(state[name], sharding_mesh=sharding_mesh)
-        state['attrs'] = attrs
-        if exists:
-            np.savez(fn, **state)
+    def gather():
+        # All processes take part, the first one gets the arrays
+        arrays, exists = {}, False
+        for name, value in state.items():
+            exists, arrays[name] = gather_array(value, sharding_mesh=sharding_mesh, mpicomm=mpicomm)
+        return exists, arrays
 
-    elif any(fn.endswith(ext) for ext in ['h5', 'hdf5']):  # h5py
+    if fn.endswith('.npz'):
+        exists, arrays = gather()
+        if exists:
+            np.savez(fn, attrs=attrs, **arrays)
+
+    elif any(fn.endswith(ext) for ext in ['h5', 'hdf5']):
         import h5py
-        if h5py.get_config().mpi:
+        if h5py.get_config().mpi and mpicomm is not None:
             with h5py.File(fn, 'w', driver='mpio', comm=mpicomm, **kwargs) as file:
-                for name in names:
-                    dset = file.create_dataset(name, shape=tuple(state[name].shape), dtype=state[name].dtype)
-                    # Each rank writes its slab
-                    for shard in state[name].addressable_shards:
+                for name, value in state.items():
+                    dset = file.create_dataset(name, shape=value.shape, dtype=value.dtype)
+                    for shard in value.addressable_shards:  # each process writes its own blocks
                         dset[shard.index] = np.asarray(shard.data)
                 file.attrs.update(attrs)
         else:
-            for name in names:
-                exists, state[name] = gather_array(state[name], sharding_mesh=sharding_mesh)
+            exists, arrays = gather()
             if exists:
                 with h5py.File(fn, 'w', **kwargs) as file:
-                    for name in names:
-                        dset = file.create_dataset(name, shape=tuple(state[name].shape), dtype=state[name].dtype)
-                        dset[...] = state[name]
-                    if attrs is not None:
-                        file.attrs.update(attrs)
+                    for name, value in arrays.items():
+                        file.create_dataset(name, data=value)
+                    file.attrs.update(attrs)
     else:
         raise ValueError('extension not known')
 
 
 @default_mpicomm
 @default_sharding_mesh
-def _load(fn, names, sharding_mesh=None, mpicomm=None, **kwargs):
-    fn = str(fn)
-    state = {}
-    specs = names
-    if isinstance(names, str):  # single string
-        names = [names]
-    if isinstance(names, (tuple, list)):  # list of strings
-        specs = {name: P(None) for name in names}
-    if isinstance(names, dict):  # dict of name -> sharding spec
-        names = list(names)
-    if isinstance(names, P):
-        names = None
+def load(fn, names=P(), sharding_mesh=None, mpicomm=None, **kwargs):
+    """
+    Load the arrays written by :func:`save`, on any device mesh. To be called by all processes.
 
+    Parameters
+    ----------
+    fn : str, Path
+        Input file, '.h5' / '.hdf5' or '.npz'. With '.h5', each device reads its own block only.
+    names : jax.sharding.PartitionSpec, str, list, dict, default=P()
+        Sharding of the arrays, the same for all the arrays of the file, or a dictionary of shardings by name, for these arrays only.
+        With sharding ``None``, each process gets its share of the rows (first axis), as a numpy array.
+        A name or a list of names for arrays that are not sharded.
+    sharding_mesh : jax.sharding.Mesh, default=None
+        Device mesh. Defaults to the current one.
+    mpicomm : MPI communicator, default=None
+        MPI communicator. Defaults to the world communicator if mpi4py is available.
+    **kwargs : dict
+        Arguments for :class:`h5py.File`.
+
+    Returns
+    -------
+    state : dict
+        Arrays, by name, and the attributes 'attrs'.
+    """
+    fn = str(fn)
+    if isinstance(names, str):
+        names = [names]
+    if isinstance(names, (tuple, list)) and not isinstance(names, P):
+        names = {name: P() for name in names}
+
+    def get_specs(all_names):
+        return {name: names for name in all_names} if isinstance(names, P) else names
+
+    def get_process_rows(shape):
+        # Contiguous share of the rows read by this process
+        start = shape[0] * jax.process_index() // jax.process_count()
+        stop = shape[0] * (jax.process_index() + 1) // jax.process_count()
+        return slice(start, stop)
+
+    state = {}
     if fn.endswith('.npz'):
         file = np.load(fn, allow_pickle=True)
-        state = {}
         state['attrs'] = file['attrs'][()]
-        if names is None:
-            names = [name for name in file.files if name != 'attrs']
-            specs = {name: specs for name in names}
-        for name in specs:
-            if mpicomm is not None:
-                array = scatter_array(file[name] if mpicomm.rank == 0 else None, sharding_mesh=sharding_mesh, spec=specs[name], mpiroot=0, mpicomm=mpicomm)
+        for name, spec in get_specs([name for name in file.files if name != 'attrs']).items():
+            if spec is None:
+                state[name] = file[name][get_process_rows(file[name].shape)]
+            elif mpicomm is not None:
+                state[name] = scatter_array(file[name] if mpicomm.rank == 0 else None, sharding_mesh=sharding_mesh, spec=spec, mpiroot=0, mpicomm=mpicomm)
+            elif sharding_mesh.axis_names:
+                array = file[name]
+                state[name] = jax.make_array_from_callback(array.shape, jax.sharding.NamedSharding(sharding_mesh, spec=spec), lambda index: array[index])
             else:
-                sharding = jax.NamedSharding(sharding_mesh, spec=specs[name])
-                array = jax.make_array_from_callback(file[name].shape, sharding, lambda index: file[name][index])
-            state[name] = array
+                state[name] = jnp.asarray(file[name])
 
-    elif any(fn.endswith(ext) for ext in ['h5', 'hdf5']):  # h5py
-        shapes = {}
+    elif any(fn.endswith(ext) for ext in ['h5', 'hdf5']):
         import h5py
-        kw = {}
         if h5py.get_config().mpi and mpicomm is not None:
-            kw.update(driver='mpio', comm=mpicomm)
-        # Open with MPI-IO here too (collective, all processes call _load): with the default driver, multi-node runs on Lustre
+            kwargs = dict(driver='mpio', comm=mpicomm) | kwargs
+        # Open with MPI-IO here too (collective, all processes call load): with the default driver, multi-node runs on Lustre
         # read a stale, short size for large files just written with MPI-IO ("truncated file: eof = ..."), even minutes after the write.
-        with h5py.File(fn, 'r', **kw, **kwargs) as file:
+        with h5py.File(fn, 'r', **kwargs) as file:
             state['attrs'] = dict(file.attrs)
-            if names is None:
-                names = [name for name in file.keys()]
-                specs = {name: specs for name in names}
-            for name in specs:
-                shapes[name] = file[name].shape
-
-        def callback(name, index):
-            with h5py.File(fn, 'r', **kw, **kwargs) as file:
+            for name, spec in get_specs(list(file)).items():
                 dset = file[name]
-                return np.asarray(dset[index])
-
-        if sharding_mesh.axis_names:
-            for name in specs:
-                sharding = jax.sharding.NamedSharding(sharding_mesh, spec=specs[name])
-                state[name] = jax.make_array_from_callback(shapes[name], sharding, partial(callback, name))
-        else:
-            for name in specs:
-                state[name] = jnp.asarray(callback(name, Ellipsis))
+                if spec is None:
+                    state[name] = dset[get_process_rows(dset.shape)]
+                elif sharding_mesh.axis_names:
+                    state[name] = jax.make_array_from_callback(dset.shape, jax.sharding.NamedSharding(sharding_mesh, spec=spec), lambda index: dset[index])
+                else:
+                    state[name] = jnp.asarray(dset[...])
     else:
         raise ValueError('extension not known')
     return state
+
+
+@partial(jax.jit, static_argnames=['meshsize', 'hermitian_size', 'inverse', 'axes', 'sharding_mesh'])
+def _pencil_fft3(value, meshsize, hermitian_size=None, inverse=False, axes=(0, 1, 2), sharding_mesh=None):
+    """
+    Fourier transform a 3D mesh sharded over a 2D device grid, with a pencil decomposition.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Mesh to transform. In configuration space, its shape is ``meshsize`` (n0, n1, n2).
+        In Fourier space, its axes are (ky, kz, kx), and kz is of size ``hermitian_size`` for a real field.
+    meshsize : tuple
+        Size (n0, n1, n2) of the mesh in configuration space.
+    hermitian_size : int, default=None
+        Size of the kz axis of the Fourier transform of a real field, n2 // 2 + 1 padded with zero modes to a multiple of the
+        number of devices along the second axis of ``sharding_mesh``. ``None`` for a complex field.
+    inverse : bool, default=False
+        If ``True``, transform from Fourier to configuration space.
+    axes : tuple, default=(0, 1, 2)
+        Axes to transform, all by default. The inverse transform can be made in two parts: (0,) returns the mesh in configuration space
+        along x only, of axes (x, kz, ky), and (1, 2) starts from that mesh.
+    sharding_mesh : jax.sharding.Mesh
+        Sharding mesh, with two axes.
+
+    Returns
+    -------
+    value : jax.Array
+        Transformed mesh, with the normalization of :func:`jax.numpy.fft.fftn` and :func:`jax.numpy.fft.ifftn`.
+    """
+    n0, n1, n2 = meshsize
+    name0, name1 = sharding_mesh.axis_names
+    ndevices0, ndevices1 = sharding_mesh.devices.shape
+    hermitian = hermitian_size is not None
+    assert axes == (0, 1, 2) or (inverse and axes in [(0,), (1, 2)]), 'only the inverse transform can be made in two parts, (0,) then (1, 2)'
+    if n0 % ndevices0 or n1 % ndevices1 or n1 % ndevices0 or (not hermitian and n2 % ndevices1):
+        raise ValueError(f'the pencil transform of a mesh {tuple(meshsize)} over {tuple(sharding_mesh.devices.shape)} devices requires meshsize[0] and meshsize[1] '
+                         f'to be multiples of {ndevices0}, meshsize[1]{"" if hermitian else " and meshsize[2]"} of {ndevices1}')
+    # Each device holds a block (n0 / P0, n1 / P1, n2). The z axis is transformed first, then an all-to-all over the second device
+    # axis makes y local, then an all-to-all over the first makes x local. Every FFT runs along the last (contiguous) axis, with
+    # explicit transposes next to the all-to-alls. The Fourier block is (n1 / P0, hermitian_size / P1, n0), as jaxdecomp's layout.
+
+    def forward(value):
+        if hermitian:
+            value = jnp.fft.rfft(value, axis=2)
+            value = jnp.pad(value, ((0, 0), (0, 0), (0, hermitian_size - value.shape[2])))  # (n0 / P0, n1 / P1, hermitian_size)
+        else:
+            value = jnp.fft.fft(value, axis=2)
+        if ndevices1 > 1:
+            value = jax.lax.all_to_all(value, name1, split_axis=2, concat_axis=1, tiled=True)  # (n0 / P0, n1, hermitian_size / P1)
+        value = jnp.fft.fft(jnp.transpose(value, (0, 2, 1)), axis=2)  # (n0 / P0, hermitian_size / P1, n1)
+        if ndevices0 > 1:
+            value = jax.lax.all_to_all(value, name0, split_axis=2, concat_axis=0, tiled=True)  # (n0, hermitian_size / P1, n1 / P0)
+        return jnp.fft.fft(jnp.transpose(value, (2, 1, 0)), axis=2)  # (n1 / P0, hermitian_size / P1, n0)
+
+    def backward(value):
+        if 0 in axes:
+            value = jnp.transpose(jnp.fft.ifft(value, axis=2), (2, 1, 0))  # (n0, hermitian_size / P1, n1 / P0)
+            if ndevices0 > 1:
+                value = jax.lax.all_to_all(value, name0, split_axis=0, concat_axis=2, tiled=True)  # (n0 / P0, hermitian_size / P1, n1)
+        if axes == (0,):
+            return value
+        value = jnp.transpose(jnp.fft.ifft(value, axis=2), (0, 2, 1))  # (n0 / P0, n1, hermitian_size / P1)
+        if ndevices1 > 1:
+            value = jax.lax.all_to_all(value, name1, split_axis=1, concat_axis=2, tiled=True)  # (n0 / P0, n1 / P1, hermitian_size)
+        if hermitian:
+            return jnp.fft.irfft(value[..., :n2 // 2 + 1], n=n2, axis=2)
+        return jnp.fft.ifft(value, axis=2)
+
+    spec = P(name0, name1)
+    return shard_map(backward if inverse else forward, mesh=sharding_mesh, in_specs=(spec,), out_specs=spec)(value)
+
+
+def _get_fft_backend(backend):
+    """
+    Return the FFT backend.
+
+    Parameters
+    ----------
+    backend : str
+        'jax', 'jaxdecomp', or 'auto', which is 'jax'.
+
+    Returns
+    -------
+    backend : str
+        'jax' or 'jaxdecomp'.
+    """
+    if backend == 'auto':
+        backend = 'jax'
+    if backend not in ['jax', 'jaxdecomp']:
+        raise ValueError(f'unknown fft_backend {backend}, choose from [\'auto\', \'jax\', \'jaxdecomp\']')
+    if backend == 'jaxdecomp' and jaxdecomp is None:
+        raise ImportError('fft_backend = \'jaxdecomp\' requires jaxdecomp')
+    return backend
 
 
 @jax.tree_util.register_pytree_node_class
@@ -1477,15 +1839,22 @@ class MeshAttrs(object):
     dtype : data-type, default=float
         Data type of the mesh.
     fft_backend : str, default='auto'
-        FFT engine to use. Either 'auto', 'jax' or 'jaxdecomp'.
+        FFT engine to use. Either 'auto' (same as 'jax'), 'jax' or 'jaxdecomp'.
+        With 'jax', a 3D mesh sharded over several devices is transformed with a pencil decomposition, which keeps half of the
+        modes of a real field. With 'jaxdecomp', jaxdecomp transforms it and keeps all modes.
+    nyquist : str, default='zero'
+        Modes on the Nyquist planes (|k_i| = k_nyq, for even mesh sizes) of interlaced meshes and of the 3PCF leg kernels:
+        'zero' sets them to zero, so that results do not depend on the layout of the modes (``fft_backend``, sharding);
+        'keep' keeps them, as jaxpower did before 2026-12-13, and their content then depends on the layout (see :func:`_get_nyquist_mask`).
     """
     meshsize: staticarray = None
     boxsize: jax.Array = None
     boxcenter: jax.Array = 0.
     dtype: Any = None
     fft_backend: str = None
+    nyquist: str = None
 
-    def __init__(self, meshsize=None, boxsize=None, boxcenter=0., dtype=float, fft_backend='auto'):
+    def __init__(self, meshsize=None, boxsize=None, boxcenter=0., dtype=float, fft_backend='auto', nyquist='zero'):
         ndim = _get_ndim(*[meshsize, boxsize, boxcenter])
         if meshsize is not None:  # meshsize may not be provided (e.g. for particles) and it is fine
             meshsize = staticarray.fill(meshsize, ndim, dtype='i4')
@@ -1494,10 +1863,9 @@ class MeshAttrs(object):
         self.__dict__.update(dtype=dtype)
         if boxsize is not None: boxsize = _jnp_array_fill(boxsize, ndim, dtype=self.rdtype)
         if boxcenter is not None: boxcenter = _jnp_array_fill(boxcenter, ndim, dtype=self.rdtype)
-        if fft_backend == 'auto':
-            fft_backend = 'jaxdecomp' if ndim == 3 and jaxdecomp is not None else 'jax'
-        assert fft_backend in ['jax', 'jaxdecomp']
-        self.__dict__.update(meshsize=meshsize, boxsize=boxsize, boxcenter=boxcenter, fft_backend=fft_backend)
+        if nyquist not in ['zero', 'keep']:
+            raise ValueError(f'unknown nyquist {nyquist}, choose from [\'zero\', \'keep\']')
+        self.__dict__.update(meshsize=meshsize, boxsize=boxsize, boxcenter=boxcenter, fft_backend=_get_fft_backend(fft_backend), nyquist=nyquist)
 
     @property
     def rdtype(self):
@@ -1523,6 +1891,33 @@ class MeshAttrs(object):
     def is_hermitian(self):
         """Whether mesh Fourier modes have Hermitian symmetry. Not available (yet) for jaxdecomp FFTs."""
         return self.fft_backend != 'jaxdecomp' and self.is_real
+
+    @property
+    def is_pencil(self):
+        """
+        Whether the Fourier transform is the pencil transform of a 3D mesh sharded over several devices (``fft_backend='jax'``).
+        The complex mesh then has axes (ky, kz, kx), as with jaxdecomp. For a real field, its kz axis is of size :attr:`hermitian_size`.
+        """
+        return self.fft_backend == 'jax' and self.ndim == 3 and self.sharding_mesh.devices.size > 1
+
+    @property
+    def hermitian_size(self):
+        """
+        Size of the kz axis of the complex mesh of a real field. It is ``meshsize[-1] // 2 + 1``, padded with zero modes to a multiple
+        of the number of devices along the second axis of the sharding mesh for the pencil transform (:attr:`is_pencil`).
+        """
+        size = self.meshsize[-1] // 2 + 1
+        if self.is_pencil:
+            ndevices = self.sharding_mesh.devices.shape[1]
+            size = -(-size // ndevices) * ndevices
+        return size
+
+    @property
+    def complex_axis_order(self):
+        """Order of the axes of the complex mesh, which is (1, 2, 0) for jaxdecomp and the pencil transform, ``None`` (natural order) otherwise."""
+        if self.fft_backend == 'jaxdecomp' or self.is_pencil:
+            return tuple(np.roll(np.arange(self.ndim), shift=2).tolist())
+        return None
 
     def __getstate__(self):
         state = asdict(self)
@@ -1586,7 +1981,9 @@ class MeshAttrs(object):
         Parameters
         ----------
         kind : str, default='position'.
-            Either 'index' (index on mesh) or 'position' (spatial coordinates).
+            Either 'index' (index on mesh), 'position' (spatial coordinates), 'separation' (separations, the coordinates of the
+            correlation function on the mesh) or 'sepindex' (separations in units of the cell size, i.e. the signed indices
+            0, 1, ..., -1; as floats).
 
         sparse : bool, default=None
             If ``None``, return a tuple of 1D-arrays.
@@ -1606,6 +2003,9 @@ class MeshAttrs(object):
             spacing = 1
             kind = 'position'
             dtype = jnp.int32
+        if kind == 'sepindex':
+            spacing = 1
+            kind = 'separation'
         toret = fftfreq(self.meshsize, kind=kind, sparse=sparse, hermitian=False, spacing=spacing, sharding_mesh=self.sharding_mesh, dtype=dtype)
         if offset is not None:
             toret = tuple(tmp + off for off, tmp in zip(offset, toret))
@@ -1639,10 +2039,8 @@ class MeshAttrs(object):
         if kind == 'index':
             spacing = 1
             kind = 'separation'
-        axis_order = None
-        if self.fft_backend == 'jaxdecomp':
-            axis_order = tuple(np.roll(np.arange(self.ndim), shift=2))
-        return fftfreq(self.meshsize, kind=kind, sparse=sparse, hermitian=self.is_hermitian, spacing=spacing, axis_order=axis_order, sharding_mesh=self.sharding_mesh, dtype=self.rdtype)
+        hermitian = self.hermitian_size if self.is_hermitian else False
+        return fftfreq(self.meshsize, kind=kind, sparse=sparse, hermitian=hermitian, spacing=spacing, axis_order=self.complex_axis_order, sharding_mesh=self.sharding_mesh, dtype=self.rdtype)
 
     xcoords = rcoords
     kcoords = ccoords
@@ -1669,9 +2067,10 @@ class MeshAttrs(object):
         shape = tuple(self.meshsize)
         if 'complex' in name:
             if self.is_hermitian:
-                shape = shape[:-1] + (shape[-1] // 2 + 1,)
-            if self.fft_backend == 'jaxdecomp':
-                shape = tuple(np.roll(shape, shift=2))
+                shape = shape[:-1] + (self.hermitian_size,)
+            axis_order = self.complex_axis_order
+            if axis_order is not None:
+                shape = tuple(shape[axis] for axis in axis_order)
         itemsize = jnp.zeros((), dtype=self.dtype).real.dtype.itemsize
         dtype = jnp.dtype('c{:d}'.format(2 * itemsize) if 'complex' in name else 'f{:d}'.format(itemsize))
         if callable(fill):
@@ -1692,6 +2091,8 @@ class MeshAttrs(object):
             if self.sharding_mesh.axis_names:
                 value = jax.lax.with_sharding_constraint(value, jax.sharding.NamedSharding(self.sharding_mesh, spec=P(*self.sharding_mesh.axis_names)))
             value = fft(value)
+        elif self.is_pencil:
+            value = _pencil_fft3(value, meshsize=self.meshsize, hermitian_size=self.hermitian_size if self.is_hermitian else None, sharding_mesh=self.sharding_mesh)
         else:
             if self.is_hermitian:
                 value = jnp.fft.rfftn(value)
@@ -1714,6 +2115,8 @@ class MeshAttrs(object):
             value = fft(value)
             if self.is_real:
                 value = value.real.astype(self.dtype)
+        elif self.is_pencil:
+            value = _pencil_fft3(value, meshsize=self.meshsize, hermitian_size=self.hermitian_size if self.is_hermitian else None, inverse=True, sharding_mesh=self.sharding_mesh)
         else:
             if self.is_hermitian:
                 value = jnp.fft.irfftn(value, s=tuple(self.meshsize))
@@ -1791,19 +2194,15 @@ class BaseMeshField(object):
         return np.array(self.value)
 
     def save(self, fn, **kwargs):
-        """Save mesh to file."""
-        state = {name: getattr(self, name) for name in ['value']}
-        _save(fn, state, attrs=self.attrs.__getstate__(), sharding_mesh=self.attrs.sharding_mesh, **kwargs)
+        """Save mesh to file, see :func:`save`. The file does not depend on the devices the mesh is sharded over."""
+        save(fn, {'value': self.value}, attrs=self.attrs.__getstate__(), sharding_mesh=self.attrs.sharding_mesh, **kwargs)
 
     @classmethod
     @default_sharding_mesh
     def load(cls, fn, sharding_mesh=None, **kwargs):
-        """Load mesh from file."""
-        state = _load(fn, names={name: P(*sharding_mesh.axis_names) for name in ['value']}, sharding_mesh=sharding_mesh, **kwargs)
-        state['attrs'] = MeshAttrs.from_state(state['attrs'])
-        new = cls.__new__(cls)
-        new.__dict__.update(**state)
-        return new
+        """Load mesh from file, see :func:`load`, sharded over the current device mesh."""
+        state = load(fn, names={'value': P(*sharding_mesh.axis_names)}, sharding_mesh=sharding_mesh, **kwargs)
+        return cls(state['value'], attrs=MeshAttrs.from_state(state['attrs']))
 
 
 def _set_property(base, name: str):
@@ -1966,6 +2365,86 @@ for name in ['set',
     _set_binary_at(_UpdateRef, name)
 
 
+def _mirror_frequencies(value, axes):
+    """
+    Return the mesh ``value`` at the opposite wavevector along ``axes``.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Mesh, with frequencies in fftfreq order along ``axes``.
+    axes : iterable
+        Axes to mirror.
+
+    Returns
+    -------
+    value : jax.Array
+        Mesh, whose index i along each of ``axes`` holds the input index (n - i) % n.
+    """
+    for axis in axes:
+        value = jnp.roll(jnp.flip(value, axis=axis), 1, axis=axis)
+    return value
+
+
+def _complex_to_natural(value, mattrs):
+    """
+    Return a complex mesh of ``mattrs`` in the natural layout, the inverse of :func:`_complex_from_natural`.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Complex mesh, in the layout of the complex meshes of ``mattrs``.
+    mattrs : MeshAttrs
+        Mesh attributes.
+
+    Returns
+    -------
+    value : jax.Array
+        Complex mesh with axes (kx, ky, kz), sharded over the first ones. For a real field, it holds the modes 0 <= kz <= meshsize[-1] // 2 only.
+    """
+    if mattrs.complex_axis_order is not None:
+        value = jnp.transpose(value, np.argsort(mattrs.complex_axis_order))
+    if mattrs.is_real:  # the modes beyond are the padding of the pencil transform, or the conjugates stored by jaxdecomp
+        value = value[..., :mattrs.meshsize[-1] // 2 + 1]
+    sharding_mesh = mattrs.sharding_mesh
+    if sharding_mesh.axis_names:
+        value = jax.lax.with_sharding_constraint(value, jax.sharding.NamedSharding(sharding_mesh, P(*sharding_mesh.axis_names)))
+    return value
+
+
+def _complex_from_natural(value, mattrs):
+    """
+    Return a complex mesh in the layout of the complex meshes of ``mattrs``.
+
+    Parameters
+    ----------
+    value : jax.Array
+        Complex mesh with axes (kx, ky, kz). For a real field, it holds the modes 0 <= kz <= meshsize[-1] // 2 only.
+    mattrs : MeshAttrs
+        Mesh attributes.
+
+    Returns
+    -------
+    value : jax.Array
+        Complex mesh, with the axis order (:attr:`MeshAttrs.complex_axis_order`), size and sharding of the complex meshes of ``mattrs``.
+    """
+    if mattrs.is_hermitian:
+        value = jnp.pad(value, [(0, 0)] * (value.ndim - 1) + [(0, mattrs.hermitian_size - value.shape[-1])])
+    elif mattrs.is_real:
+        # jaxdecomp stores all modes. The negative kz are the conjugates of the positive ones, at the opposite (kx, ky)
+        size = mattrs.meshsize[-1]
+        nnegative = (size - 1) // 2
+        negative = _mirror_frequencies(value[..., 1:nnegative + 1][..., ::-1], axes=range(value.ndim - 1)).conj()
+        value = jnp.concatenate([value, negative], axis=-1)
+    axis_order = mattrs.complex_axis_order
+    if axis_order is not None:
+        value = jnp.transpose(value, axis_order)
+    sharding_mesh = mattrs.sharding_mesh
+    if sharding_mesh.axis_names:
+        value = jax.lax.with_sharding_constraint(value, jax.sharding.NamedSharding(sharding_mesh, P(*sharding_mesh.axis_names)))
+    return value
+
+
 @jax.tree_util.register_pytree_node_class
 @dataclass(init=False, frozen=True)
 class RealMeshField(BaseMeshField):
@@ -2000,6 +2479,21 @@ class RealMeshField(BaseMeshField):
     def r2c(self):
         """FFT, from real to complex."""
         return ComplexMeshField(self.attrs.r2c(self.value), self.attrs)
+
+    def resize(self, meshsize):
+        """
+        Resample this mesh on a mesh of size ``meshsize`` in the same box, by truncating or zero-padding its Fourier modes.
+
+        Parameters
+        ----------
+        meshsize : int, array_like
+            New mesh size.
+
+        Returns
+        -------
+        mesh : RealMeshField
+        """
+        return self.r2c().resize(meshsize).c2r()
 
     def apply(self, fn: Callable, kind: str=Ellipsis, sparse: bool | None=False):
         """
@@ -2052,6 +2546,10 @@ class RealMeshField(BaseMeshField):
         compensate : bool, default=False
             If ``True``, applies compensation to the mesh before reading.
 
+        backend : str, default='auto'
+            Reading kernel, either 'jax', 'cuda' (for 3D meshes on the GPU) or 'auto' ('cuda' when available).
+            Use 'jax' for forward-mode derivatives, or for derivatives of order > 1 with respect to the positions.
+
         Returns
         -------
         values : jax.Array
@@ -2072,8 +2570,8 @@ class RealMeshField(BaseMeshField):
 
 
 # Avoid this as this accumulates in the GPU memory (jax.clear_caches() to clear the cache)
-@partial(jax.jit, static_argnames=['resampler', 'compensate', 'halo_add'])
-def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensate: bool=False, halo_add: int=0):
+@partial(jax.jit, static_argnames=['resampler', 'compensate', 'halo_add', 'backend'])
+def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensate: bool=False, halo_add: int=0, backend: str='auto'):
     """WARNING: in case of multiprocessing, positions and weights are assumed to be exchanged!"""
 
     resampler = resamplers.get_resampler(resampler)
@@ -2094,7 +2592,8 @@ def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensat
 
     positions = (positions + attrs.boxsize / 2. - attrs.boxcenter) / attrs.cellsize
     out = jnp.zeros_like(positions, shape=positions.shape[:1], dtype=mesh.value.dtype)
-    _read = lambda mesh, positions, out: resampler.read(mesh, positions, out=out)
+    read_kwargs = dict(backend=backend) if resamplers._is_builtin(resampler) else {}  # a user resampler may not know the backend
+    _read = lambda mesh, positions, out: resampler.read(mesh, positions, out=out, **read_kwargs)
 
     #order = resampler.order
     #ishifts = np.arange(order) - (order - 1) // 2
@@ -2110,7 +2609,7 @@ def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensat
         positions = shard_map(s, mesh=sharding_mesh, in_specs=(P(sharding_mesh.axis_names),) * 2, out_specs=P(sharding_mesh.axis_names))(positions, jnp.arange(sharding_mesh.devices.size))
 
         kw_sharding = dict(halo_size=halo_add + resampler.order, sharding_mesh=sharding_mesh)
-        value, offset = pad_halo(value, **kw_sharding, factor=1)
+        value, offset = pad_halo(value, **kw_sharding)
         positions = positions + offset
         #idx = jnp.round(positions[12]).astype(int)
         #idx = idx + jnp.array([44, 0, 0], dtype=int)
@@ -2169,6 +2668,83 @@ class ComplexMeshField(BaseMeshField):
         """FFT, from complex to real. Return :class:`RealMeshField`."""
         return RealMeshField(self.attrs.c2r(self.value), attrs=self.attrs)
 
+    def save(self, fn, **kwargs):
+        """
+        Save mesh to file, see :func:`save`. The file holds the modes in the natural layout (kx, ky, kz), with 0 <= kz <= meshsize[-1] // 2
+        for a real field, as :func:`numpy.fft.rfftn`. It does not depend on the FFT backend, nor on the devices the mesh is sharded over.
+        """
+        value = _complex_to_natural(self.value, self.attrs)
+        save(fn, {'value': value}, attrs=self.attrs.__getstate__(), sharding_mesh=self.attrs.sharding_mesh, **kwargs)
+
+    @classmethod
+    @default_sharding_mesh
+    def load(cls, fn, sharding_mesh=None, **kwargs):
+        """Load mesh from file, see :func:`load`, in the layout of the complex meshes of the current device mesh."""
+        state = load(fn, names={'value': P(*sharding_mesh.axis_names)}, sharding_mesh=sharding_mesh, **kwargs)
+        attrs = MeshAttrs.from_state(state['attrs'])
+        shape = tuple(attrs.meshsize)
+        if attrs.is_real:
+            shape = shape[:-1] + (shape[-1] // 2 + 1,)
+        if state['value'].shape != shape:
+            raise ValueError(f'{fn} holds a complex mesh of shape {state["value"].shape}, not {shape}: it was saved before 2026-12-15, in the layout of its devices')
+        with sharding_mesh:
+            return cls(_complex_from_natural(state['value'], attrs), attrs=attrs)
+
+    def resize(self, meshsize):
+        """
+        Resample this mesh on a mesh of size ``meshsize`` in the same box, by truncating or zero-padding its Fourier modes.
+        The modes common to both meshes keep their values, up to the normalization of ``r2c``. The Nyquist modes are treated as in
+        :func:`scipy.signal.resample`, so that shrinking, growing back and shrinking again gives the first shrunk mesh.
+
+        Parameters
+        ----------
+        meshsize : int, array_like
+            New mesh size.
+
+        Returns
+        -------
+        mesh : ComplexMeshField
+        """
+        attrs = self.attrs
+        meshsize = staticarray.fill(meshsize, attrs.ndim, dtype='i4')
+        if np.all(meshsize == attrs.meshsize):
+            return self
+        ndim = attrs.ndim
+        value = _complex_to_natural(self.value, attrs)
+        for axis, (new, old) in enumerate(zip(meshsize, attrs.meshsize)):
+            if new == old: continue
+            if attrs.is_real and axis == ndim - 1:
+                # The kz axis holds 0 ... n // 2. The opposite kz are the conjugates of these modes at the opposite (kx, ky)
+                keep = min(new, old) // 2 + 1
+                value = jax.lax.slice_in_dim(value, 0, keep, axis=axis)
+                nyquist = value[..., keep - 1:]
+                if new < old and new % 2 == 0:  # the new Nyquist plane also receives the mode -n / 2, which is its alias
+                    value = value.at[..., keep - 1:].set(nyquist + _mirror_frequencies(nyquist, axes=range(ndim - 1)).conj())
+                if new > old:
+                    if old % 2 == 0:  # the old Nyquist plane is split equally between +n / 2 and -n / 2
+                        value = value.at[..., keep - 1:].set(nyquist / 2)
+                    value = jnp.pad(value, [(0, 0)] * (ndim - 1) + [(0, new // 2 + 1 - keep)])
+            else:
+                # In fftfreq order, the (n + 1) // 2 frequencies >= 0 come first, and the n // 2 negative ones last
+                nlow, nhigh = min((new + 1) // 2, (old + 1) // 2), min(new // 2, old // 2)
+                low, high = jax.lax.slice_in_dim(value, 0, nlow, axis=axis), jax.lax.slice_in_dim(value, old - nhigh, old, axis=axis)
+                shape = list(value.shape)
+                shape[axis] = new - nlow - nhigh
+                middle = jnp.zeros(shape, dtype=value.dtype)
+                first = [slice(None)] * ndim
+                first[axis] = slice(0, 1)
+                first = tuple(first)
+                if new < old and new % 2 == 0:  # the new Nyquist mode -new / 2, first of high, also receives +new / 2
+                    high = high.at[first].add(jax.lax.slice_in_dim(value, new // 2, new // 2 + 1, axis=axis))
+                if new > old and old % 2 == 0:  # the old Nyquist mode -old / 2, first of high, is split with +old / 2, first of middle
+                    high = high.at[first].multiply(0.5)
+                    middle = middle.at[first].set(high[first])
+                value = jnp.concatenate([low, middle, high], axis=axis)
+        new_attrs = attrs.clone(meshsize=meshsize)
+        # r2c is unnormalized: the amplitudes scale with the number of cells. Cast, or the float64 ratio would promote a float32 mesh
+        value = value * np.asarray(np.prod(meshsize) / np.prod(attrs.meshsize), dtype=attrs.rdtype)
+        return ComplexMeshField(_complex_from_natural(value, new_attrs), attrs=new_attrs)
+
     def apply(self, fn, sparse=False, kind=Ellipsis):
         """
         Apply input kernel ``fn`` to mesh.
@@ -2209,14 +2785,11 @@ def _get_extent(*positions, mpicomm=None):
     """Return minimum physical extent (min, max) corresponding to input positions."""
     if not positions:
         raise ValueError('positions must be provided if boxsize and boxcenter are not specified, or check is True')
-    backend, kw = _get_distributed_backend(positions[0], mpicomm=mpicomm)
-    if backend == 'jax' and isinstance(positions[0], np.ndarray) and jax.process_count() > 1:
-        # 'jax' is chosen for numpy arrays when a process has several devices; but numpy arrays are process-local,
-        # so the jnp reductions below would give each process its own extent (and its own mesh): reduce over MPI
-        backend, kw = 'mpi', {'mpicomm': mpicomm if mpicomm is not None else get_mpicomm()}
+    # numpy arrays are process-local, so jnp reductions would give each process its own extent (and its own mesh): reduce over MPI
+    with_mpi = isinstance(positions[0], np.ndarray) and jax.process_count() > 1
     # Find bounding coordinates
     nonempty_positions = [pos for pos in positions if pos.size]
-    if backend == 'jax':
+    if not with_mpi:
         if nonempty_positions:
             pos_min = jnp.array([jnp.min(p, axis=0) for p in nonempty_positions]).min(axis=0)
             pos_max = jnp.array([jnp.max(p, axis=0) for p in nonempty_positions]).max(axis=0)
@@ -2225,11 +2798,10 @@ def _get_extent(*positions, mpicomm=None):
     else:
         pos_min, pos_max = None, None
         if nonempty_positions:
-            pos_min = np.array([np.min(p, axis=0) for p in nonempty_positions]).min(axis=0)
-            pos_max = np.array([np.max(p, axis=0) for p in nonempty_positions]).max(axis=0)
-        # the communicator resolved by default_mpicomm inside _get_distributed_backend, which
-        # defaults to MPI.COMM_WORLD; the local `mpicomm` is still whatever the caller passed
-        mpicomm = kw['mpicomm']
+            # One column at a time: numpy reduces an (N, 3) array along axis 0 ~8x slower than its columns
+            pos_min = np.array([[p[..., axis].min() for axis in range(p.shape[-1])] for p in nonempty_positions]).min(axis=0)
+            pos_max = np.array([[p[..., axis].max() for axis in range(p.shape[-1])] for p in nonempty_positions]).max(axis=0)
+        if mpicomm is None: mpicomm = get_mpicomm()
         pos_min, pos_max = mpicomm.allgather(pos_min), mpicomm.allgather(pos_max)
         pos_min, pos_max = [p for p in pos_min if p is not None], [p for p in pos_max if p is not None]
         if not pos_min or not pos_max:
@@ -2424,7 +2996,7 @@ class ParticleField(object):
 
     Warning
     -------
-    When particles are exchanged (`exchange=True`), positions (and weights) array may be reordered and resized such that their shards are of the same size (per JAX design). To resize positions and weights, positions are filled with the mean position, and weights by 0.
+    When particles are exchanged (`exchange=True`), positions (and weights) array may be reordered and resized such that their shards are of the same size (per JAX design). To resize positions and weights, positions are filled with random positions, and weights by 0. The attribute :attr:`size` includes these particles.
     Therefore, whenever particles are exchanged, please use the column :attr:`weights` (even if no input weights were given / all input weights were 1). To exchange particles they must sit within the box extent.
     Also *never ever* apply periodic wrapping to sharded positions, as they will not match their spatial shard anymore. Periodic wrapping is already enforced in the :meth:`paint` operation anyway.
     If you really have to do periodic wrapping, then you have to re-exchange particles, ``particles.exchange``.
@@ -2444,7 +3016,7 @@ class ParticleField(object):
     exchange : bool, default=False
         If ``True``, perform particle exchange for distributed computation.
     backend : {'auto', 'jax', 'mpi'}, default='auto'
-        Backend particle exchange.
+        Backend of the particle exchange, see :func:`exchange_particles`.
     **kwargs : keyword arguments
         If the MPI backend is used in the particle exchange, the MPI communicator ``mpicomm``.
 
@@ -2470,6 +3042,9 @@ class ParticleField(object):
     weights: jax.Array = field(repr=False)
     extra: dict = field(repr=False)
     attrs: MeshAttrs | None = field(init=False, repr=False)
+    # Not fields: particles that were not exchanged here (loaded, or rebuilt by a jax transformation) have none
+    exchange_direct = None
+    exchange_inverse = None
 
     def __init__(
         self,
@@ -2488,7 +3063,7 @@ class ParticleField(object):
         sharding_mesh = attrs.sharding_mesh
         with_sharding = bool(sharding_mesh.axis_names)
         if with_sharding:
-            backend, kwargs = _get_distributed_backend(positions, backend=backend, **kwargs)
+            backend, kwargs = _get_distributed_backend(backend=backend, **kwargs)
         positions = jnp.asarray(positions)
         if weights is None:
             # do not pass shape, as sharding is lost
@@ -2641,6 +3216,9 @@ class ParticleField(object):
         out : str, default='real'
             If 'real', return a :class:`RealMeshField`, else :class:`ComplexMeshField`
             or :class:`ComplexMeshField` if ``dtype`` is complex.
+        backend : str, default='auto'
+            Painting kernel, either 'jax', 'cuda' (for 3D meshes on the GPU) or 'auto' ('cuda' when available).
+            Use 'jax' for forward-mode derivatives, or for derivatives of order > 1 with respect to the positions.
 
         Returns
         -------
@@ -2663,7 +3241,7 @@ class ParticleField(object):
         #print(f'exchange {t1 - t0:.2f} painting {time.time() - t1:.2f}', positions.shape[0] / size, _paint._cache_size())
 
     def save(self, fn, **kwargs):
-        """Save particles to file."""
+        """Save particles to file, see :func:`save`, the particles of each device one after the other."""
         state = {name: getattr(self, name) for name in ['positions', 'weights']}
         for name in self.extra:
             if name in state:
@@ -2671,26 +3249,47 @@ class ParticleField(object):
             state[name] = self.extra[name]
         attrs = self.attrs.__getstate__()
         if self.extra:
-            attrs['extra'] = list(self.extra.keys())
-        _save(fn, state, attrs=attrs,
-              sharding_mesh=self.attrs.sharding_mesh,
-              **kwargs)
+            attrs['extra'] = list(self.extra)
+        sharding_mesh = self.attrs.sharding_mesh
+        attrs['devices'] = sharding_mesh.devices.shape if sharding_mesh.axis_names else (1, 1)
+        save(fn, state, attrs=attrs, sharding_mesh=sharding_mesh, **kwargs)
 
     @classmethod
     @default_sharding_mesh
-    def load(cls, fn, sharding_mesh=None, **kwargs):
-        """Load particles from file."""
-        state = _load(fn, names=P(sharding_mesh.axis_names), sharding_mesh=sharding_mesh, **kwargs)
-        extra_names = state['attrs'].pop('extra', [])
-        state['extra'] = {name: state.pop(name) for name in extra_names}
-        state['attrs'] = MeshAttrs.from_state(state['attrs'])
-        new = cls.__new__(cls)
-        new.__dict__.update(**state)
-        return new
+    def load(cls, fn, exchange=True, sharding_mesh=None, **kwargs):
+        """
+        Load particles from file, see :func:`load`, sharded over the current device mesh.
+
+        Parameters
+        ----------
+        fn : str, Path
+            Input file.
+        exchange : bool, default=True
+            If ``True``, and the particles were saved from another device grid, send them to the devices that own their region, as required by
+            :meth:`paint`. Their order then changes, and their number too, with particles of zero weight.
+            From the same device grid, the particles are on the devices they were saved from, in the same order.
+        **kwargs : dict
+            Arguments for :func:`load`.
+
+        Returns
+        -------
+        particles : ParticleField
+        """
+        kwargs.update(sharding_mesh=sharding_mesh)
+        attrs = load(fn, names=[], **kwargs)['attrs']
+        extra_names = list(attrs.pop('extra', []))
+        devices = tuple(attrs.pop('devices', ()))
+        exchange = exchange and bool(sharding_mesh.axis_names) and devices != sharding_mesh.devices.shape
+        # Before an exchange, each process reads its share of the particles, whose number may not be a multiple of that of the devices
+        spec = None if exchange else P(sharding_mesh.axis_names)
+        state = load(fn, names={name: spec for name in ['positions', 'weights'] + extra_names}, **kwargs)
+        with sharding_mesh:
+            return cls(state['positions'], weights=state['weights'], extra={name: state[name] for name in extra_names},
+                       attrs=MeshAttrs.from_state(attrs), exchange=exchange)
 
 
-@partial(jax.jit, static_argnames=['resampler',  'interlacing', 'compensate', 'out', 'halo_add'])
-def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', interlacing: int=0, compensate: bool=False, out: str='real', halo_add: int=0):
+@partial(jax.jit, static_argnames=['resampler',  'interlacing', 'compensate', 'out', 'halo_add', 'backend'])
+def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', interlacing: int=0, compensate: bool=False, out: str='real', halo_add: int=0, backend: str='auto'):
     """WARNING: in case of multiprocessing, positions and weights are assumed to be exchanged!"""
 
     resampler = resamplers.get_resampler(resampler)
@@ -2712,7 +3311,7 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
     else:
         kernel_compensate = compensate
 
-    _paint = resampler.paint
+    _paint = partial(resampler.paint, backend=backend) if resamplers._is_builtin(resampler) else resampler.paint  # a user resampler may not know the backend
     if with_sharding:
         shard_shifts = jnp.array(_get_device_origin(attrs.meshsize, sharding_mesh=sharding_mesh))
 
@@ -2733,14 +3332,9 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
             kw_sharding = dict(halo_size=halo_add + resampler.order + interlacing, sharding_mesh=sharding_mesh)
             #print(value.shape)
             value, offset = pad_halo(value, **kw_sharding)
-            #print('padded', value.shape, offset)
             positions = positions + offset
             #print(positions.min(axis=0), positions.max(axis=0), value.shape)
             value = _paint(value, positions, w)
-            #hs = kw_sharding['halo_size']
-            #print(value[:2 * hs].std(), value[-2 * hs:].std(), value[:, :2 * hs].std(), value[:, -2 * hs:].std())
-            value = exchange_halo(value, **kw_sharding)
-            #print('exchanged', value[:2 * hs].std(), value[-2 * hs:].std(), value[:, :2 * hs].std(), value[:, -2 * hs:].std())
             value = unpad_halo(value, **kw_sharding)
             #print('unpadded', value.shape)
         else:
@@ -2764,6 +3358,9 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
             return carry, shift
 
         toret = jax.lax.scan(paint_with_interlacing, init=attrs.create(kind='complex', fill=0.), xs=interlacing_shifts)[0]
+        # The phase of the shifts is not defined on the Nyquist planes (+-k_nyq), and interlacing cannot cancel aliasing there: with
+        # attrs.nyquist == 'zero', they are zeroed, so that the painted mesh is the same whatever the layout of the modes
+        toret = toret.clone(value=jnp.where(_get_nyquist_mask(attrs), toret.value, 0.))
         #toret = attrs.create(kind='complex', fill=0.)
         #for shift in interlacing_shifts: toret, _ = paint_with_interlacing(toret, shift)
         if kernel_compensate is not None:
@@ -2796,6 +3393,45 @@ def apply(mesh: RealMeshField | ComplexMeshField,
     return mesh.apply(fn, sparse=sparse, **kwargs)
 
 
+def iter_gradient(mesh: ComplexMeshField, kernel: Callable=kernels.gradient):
+    r"""
+    Yield the components of the gradient in configuration space, one after the other, as ``mesh.apply(kernel(axis), sparse=True).c2r()``.
+
+    With the pencil transform (:attr:`MeshAttrs.is_pencil`), the y and z components share the transform along x, with its all-to-all:
+    their kernels do not depend on :math:`k_{x}`, and are applied after it.
+
+    Parameters
+    ----------
+    mesh : ComplexMeshField
+        Field in Fourier space.
+    kernel : callable, default=kernels.gradient
+        ``kernel(axis)`` returns the kernel to pass to :meth:`ComplexMeshField.apply` for the component along ``axis``,
+        which depends on the wavenumber along this axis only.
+
+    Yields
+    ------
+    mesh : RealMeshField
+    """
+    attrs = mesh.attrs
+    if not attrs.is_pencil:
+        for axis in range(attrs.ndim):
+            yield mesh.apply(kernel(axis), sparse=True).c2r()
+        return
+    # Under jit, without the barrier, XLA computes the y and z spectra before transforming x, which holds one more mesh
+    component, value = jax.lax.optimization_barrier((mesh.apply(kernel(0), sparse=True).c2r().value, mesh.value))
+    yield RealMeshField(component, attrs=attrs)
+    del component
+    hermitian_size = attrs.hermitian_size if attrs.is_hermitian else None
+    inverse = partial(_pencil_fft3, meshsize=attrs.meshsize, hermitian_size=hermitian_size, inverse=True, sharding_mesh=attrs.sharding_mesh)
+    value = inverse(value, axes=(0,))  # (x, kz, ky)
+    for axis in [1, 2]:
+        fn = kernel(axis)
+        spacing = {'circular': 2. * np.pi / attrs.meshsize, 'wavenumber': attrs.kfun}[fn.kind]
+        kvec = fftfreq(attrs.meshsize, sparse=True, hermitian=hermitian_size or False, spacing=spacing, axis_order=(0, 2, 1),
+                       sharding_mesh=attrs.sharding_mesh, dtype=attrs.rdtype)
+        yield RealMeshField(inverse(fn(value, (None,) + kvec[1:]), axes=(1, 2)), attrs=attrs)
+
+
 def read(mesh: RealMeshField, positions: jax.Array, *args, **kwargs) -> jax.Array:
     return mesh.read(positions, *args, **kwargs)
 
@@ -2804,8 +3440,19 @@ def paint(mesh: ParticleField, *args, **kwargs) -> RealMeshField | ComplexMeshFi
     return mesh.paint(*args, **kwargs)
 
 
+
+def _is_same_spacing(mattrs, kind='complex'):
+    """
+    Whether the spacing of the wavevectors ('complex': the box size) or separations ('real': the cell size) is the same along all axes,
+    so that their norm depends only on the integer i^2 + j^2 + k^2.
+    """
+    spacing = np.asarray(mattrs.kfun if kind == 'complex' else mattrs.cellsize)
+    return np.allclose(spacing, spacing[0], rtol=1e-12, atol=0.)
+
+
 @default_sharding_mesh
 def _find_unique_edges(xvec, x0, xmin=0., xmax=np.inf, sharding_mesh=None):
+    """Edges around each distinct norm of the vectors ``xvec`` (spacing ``x0``) between ``xmin`` and ``xmax``."""
     x2 = sum(xx**2 for xx in xvec).ravel()
 
     def get_x(x2):
@@ -2828,37 +3475,34 @@ def _find_unique_edges(xvec, x0, xmin=0., xmax=np.inf, sharding_mesh=None):
     return edges
 
 
-@default_sharding_mesh
-@partial(jax.jit, static_argnames=('meshsize', 'sharding_mesh'))
-def _get_hermitian_weights(coords, meshsize, sharding_mesh=None):
+def _get_hermitian_weights(mattrs):
     r"""
-    Weight of each mode of the Hermitian (rfft) layout in a sum over the full Fourier grid.
+    Weight of each mode of the Hermitian (rfft) layout in a sum over the full Fourier grid, as an integer array varying along the
+    last axis only (broadcastable against the complex mesh, whatever its sharding).
 
-    The rfft stores the last axis for :math:`0 \leq k_z \leq N/2` only. A plane
-    :math:`0 < k_z < N/2` stands for itself and its conjugate, so has weight 2. The plane
-    :math:`k_z = 0`, and for even :math:`N` the Nyquist plane :math:`k_z = N/2`, are their own
-    conjugates up to a permutation of :math:`(k_x, k_y)`, so every one of their modes is already
-    stored once and has weight 1. ``meshsize`` is needed because, from the coordinates alone, the last
-    stored plane of an even grid (Nyquist) cannot be told from the last positive plane of an odd one.
+    The rfft stores the last axis for :math:`0 \leq k_z \leq N/2` only. A plane :math:`0 < k_z < N/2` stands for itself and its
+    conjugate, so has weight 2. The plane :math:`k_z = 0`, and for even :math:`N` the Nyquist plane :math:`k_z = N/2`, are their own
+    conjugates up to a permutation of :math:`(k_x, k_y)`, so every one of their modes is already stored once and has weight 1.
+    The padding of the pencil transform beyond :math:`N/2` (:attr:`MeshAttrs.hermitian_size`) has weight 0.
     """
-    shape = np.broadcast_shapes(*[xx.shape for xx in coords])
-    nyquist_plane = int(np.asarray(meshsize)[-1]) % 2 == 0
+    kz = jnp.rint(mattrs.kcoords(kind='index', sparse=True)[-1]).astype('i4')
+    n = int(mattrs.meshsize[-1])
+    return jnp.where(kz > n // 2, 0, jnp.where((kz > 0) & ((kz < n // 2) if n % 2 == 0 else True), 2, 1))
 
-    def get_nonsingular(zvec):
-        nonsingular = jnp.ones(shape, dtype='i4')
-        # Positive frequencies along the symmetry axis (-1) count twice, except the self-conjugate Nyquist plane
-        doubled = zvec > 0.
-        if nyquist_plane:
-            doubled &= zvec < jnp.max(zvec)
-        nonsingular += doubled
-        return nonsingular.ravel()
 
-    if sharding_mesh.axis_names:
-        shape = jax.sharding.NamedSharding(sharding_mesh, spec=P(*sharding_mesh.axis_names)).shard_shape(shape)
-        get_nonsingular = shard_map(get_nonsingular, mesh=sharding_mesh,
-                                    in_specs=P(*[axis if coords[-1].shape[iaxis] else None for iaxis, axis in enumerate(sharding_mesh.axis_names)]),
-                                    out_specs=P(sharding_mesh.axis_names))
-    return get_nonsingular(coords[-1])
+def _get_nyquist_mask(mattrs):
+    r"""
+    Mask of the Fourier modes off the Nyquist planes, :math:`|k_i| \neq N_i / 2` (for even :math:`N_i`), broadcastable against the complex mesh.
+    A mode on a Nyquist plane stands for both :math:`\pm k_{\mathrm{nyq}}`: a factor odd in :math:`k_i` (odd spherical harmonics, the phase
+    of interlacing) has no definite value there, and each layout of the modes (rfft, pencil, jaxdecomp) completes it differently.
+    Zeroing these modes, as for odd-order spectral derivatives, makes the result independent of the layout.
+    With ``mattrs.nyquist == 'keep'``, the mask keeps all modes.
+    """
+    mask = True
+    if mattrs.nyquist == 'keep': return mask
+    for index, size in zip(mattrs.kcoords(kind='index', sparse=True), mattrs.meshsize):
+        if size % 2 == 0: mask = mask & (jnp.abs(jnp.rint(index)) != size // 2)
+    return mask
 
 
 def _slab_bincount(ibin, weights, length, nslabs=1):
@@ -2886,60 +3530,20 @@ def _slab_bincount(ibin, weights, length, nslabs=1):
 
 
 @default_sharding_mesh
-@partial(jax.jit, static_argnames=('sharding_mesh', 'ravel'))  # if we want to save some memory, consider linear binning
-def _get_bin_attrs(coords, edges: jax.Array, weights: None | jax.Array=None, sharding_mesh=None, ravel=True):
-
-    def _get_attrs(coords, edges, weights):
-        r"""Return bin index, binned number of modes and coordinates."""
-        shape = coords.shape
-        coords = coords.ravel()
-
-        ibin = jnp.digitize(coords, edges, right=False)
-        x = _slab_bincount(ibin, coords if weights is None else coords * weights, length=len(edges) + 1, nslabs=shape[0])[1:-1]
-        del coords
-        nmodes = _slab_bincount(ibin, weights, length=len(edges) + 1, nslabs=shape[0])[1:-1]
-        if not ravel:
-            ibin = ibin.reshape(shape)
-        return ibin, nmodes, x
-
-    get_attrs = _get_attrs
-
-    if sharding_mesh.axis_names and sharding_mesh.devices.size > 1:  # sharding_mesh.devices.size > 1, otherwise, obscure error...
-
-        def get_attrs(coords, edges, weights):
-            r"""Return bin index, binned number of modes and coordinates."""
-            ibin, nmodes, x = _get_attrs(coords, edges, weights)
-            nmodes = jax.lax.psum(nmodes, sharding_mesh.axis_names)
-            x = jax.lax.psum(x, sharding_mesh.axis_names)
-            return ibin, nmodes, x
-
-        get_attrs = shard_map(get_attrs, mesh=sharding_mesh,
-                    in_specs=(P(*sharding_mesh.axis_names), P(None), P(sharding_mesh.axis_names)),
-                    out_specs=(P(sharding_mesh.axis_names) if ravel else P(*sharding_mesh.axis_names), P(None), P(None)))
-
-    return get_attrs(coords, edges, weights)
-
-
-@default_sharding_mesh
-def _get_bin_attrs_edges2d(coords, edges: jax.Array, weights: None | jax.Array=None, sharding_mesh=None, ravel=True):
-    edges_1d = jnp.unique(edges.ravel())
-    battrs = _get_bin_attrs(coords, edges_1d, weights=weights, sharding_mesh=sharding_mesh, ravel=ravel)
-    M = ((edges_1d[:-1] >= edges[:, [0]]) & (edges_1d[1:] <= edges[:, [1]])).astype(int)  # rebinning matrix
-    return battrs, edges_1d, M
-
-
-@default_sharding_mesh
 @partial(jax.jit, static_argnames=('length', 'sharding_mesh'))
 def _bincount(ibin, value, weights=None, length=None, sharding_mesh=None):
-
+    """
+    Sum of ``value`` (times the broadcastable ``weights``) over the modes of each of the ``length`` bins, ``ibin`` the bin index of each
+    mode (from 1; a list averages over several).
+    """
     if not isinstance(ibin, (tuple, list)):
         ibin = [ibin]
 
-    def _count(value, *ibin):
+    def _count(value, weights, *ibin):
         nslabs = value.shape[0] if value.ndim > 1 else 1
+        if weights is not None:  # broadcastable weights (e.g. _get_hermitian_weights), on this block
+            value = value * weights
         value = value.ravel()
-        if weights is not None:
-            value *= weights
 
         def count(ib):
             return _slab_bincount(ib, value, length=length + 2, nslabs=nslabs)
@@ -2956,16 +3560,217 @@ def _bincount(ibin, value, weights=None, length=None, sharding_mesh=None):
 
     if sharding_mesh.axis_names:
 
-        def count(value, *ibin):
-            value = _count(value, *ibin)
+        def count(value, weights, *ibin):
+            value = _count(value, weights, *ibin)
             return jax.lax.psum(value, sharding_mesh.axis_names)
 
-        in_specs = (P(*sharding_mesh.axis_names),)
+        # weights broadcast against the meshes: sharded along the axes where they are not broadcast
+        in_specs = (P(*sharding_mesh.axis_names), P(*[axis if weights.shape[iaxis] > 1 else None for iaxis, axis in enumerate(sharding_mesh.axis_names)]) if weights is not None else P())
         for ib in ibin:
             in_specs += (P(sharding_mesh.axis_names) if ib.ndim <= 1 else P(*sharding_mesh.axis_names),)
         count = shard_map(count, mesh=sharding_mesh, in_specs=in_specs, out_specs=P(None))
 
-    return count(value, *ibin)
+    return count(value, weights, *ibin)
+
+
+@partial(jax.jit, static_argnames=('length', 'kind'))
+def _bincount_same_spacing(ibin, value, weights=None, length=None, mattrs=None, kind='complex'):
+    """
+    Sum of ``value`` (times the broadcastable ``weights``) over the modes of each of the ``length`` bins, ``ibin`` the bin of each integer
+    i^2 + j^2 + k^2 of the wavevectors ('complex') or separations ('real') of the mesh (see :class:`BinMeshNorm`): sum per i^2 + j^2 + k^2
+    (each device its own block, floats in the widest float available), then per bin.
+    """
+    sharding_mesh = mattrs.sharding_mesh
+    if weights is not None: value = value * weights
+    # i^2 + j^2 + k^2 from the integer frequencies (rint: they come out of fftfreq as floats)
+    vec = mattrs.kcoords(kind='index', sparse=True) if kind == 'complex' else mattrs.xcoords(kind='sepindex', sparse=True)
+    index = sum(jnp.rint(xx).astype('i4')**2 for xx in vec)
+    # value may be broadcastable (e.g. a scalar): broadcast inside the jit, under the sharding constraint, so that each device
+    # only forms its own block
+    shape = jnp.broadcast_shapes(index.shape, value.shape)
+    index, value = jnp.broadcast_to(index, shape), jnp.broadcast_to(value, shape)
+    axes = tuple(sharding_mesh.axis_names)
+    if axes:
+        sharding = jax.sharding.NamedSharding(sharding_mesh, P(*axes))
+        index, value = jax.lax.with_sharding_constraint(index, sharding), jax.lax.with_sharding_constraint(value, sharding)
+
+    def add(index, values, size):
+        # Sum of values per index, in the widest float available. A complex scatter-add has no atomic add: its real and imaginary parts
+        # are summed apart (a complex sum of the 786433 i^2 + j^2 + k^2 of a 1024^3 mesh into 321 bins took 4.8 s on an A100, against 3 ms)
+        if jnp.iscomplexobj(values): return add(index, values.real, size) + 1j * add(index, values.imag, size)
+        dtype = values.dtype
+        if jnp.issubdtype(dtype, jnp.floating): dtype = jnp.promote_types(dtype, jax.dtypes.canonicalize_dtype(np.float64))
+        return jnp.zeros(size, dtype=dtype).at[index].add(values)
+
+    def per_block(index, value):
+        toret = add(index.ravel(), value.ravel(), ibin.size)
+        return jax.lax.psum(toret, axes) if axes else toret
+
+    if axes: per_block = shard_map(per_block, mesh=sharding_mesh, in_specs=(P(*axes), P(*axes)), out_specs=P())
+    per_index = per_block(index, value)
+    return add(ibin, per_index, length + 2)[1:-1].astype(value.dtype)
+
+
+@partial(utils.register_pytree_dataclass, meta_fields=['kind', 'shifted'])
+@dataclass(init=False, frozen=True)
+class BinMeshNorm(object):
+    """
+    Binning of the modes of a mesh by the norm of their wavevector (``kind='complex'``) or separation (``kind='real'``), counting the
+    conjugate modes the rfft does not store.
+
+    If the spacing is the same along all axes (and no ``shift`` is given), the norm only depends on the integer i^2 + j^2 + k^2, and the
+    binning is a table of the bin of each i^2 + j^2 + k^2 (~ 3/4 meshsize^2 entries): nothing mesh-sized is stored, and sums are faster
+    (x ~25 for the power spectrum binning at 512^3 - 750^3, compilation x ~10 - 35). Else, the bin index of each mode is stored.
+
+    Parameters
+    ----------
+    mattrs : MeshAttrs or BaseMeshField
+        Mesh attributes.
+    edges : array-like, dict, or None, optional
+        ``edges`` may be:
+        - an array of edges, of shape (nbins + 1,), or (nbins, 2) for contiguous bins;
+        - a dictionary, with keys 'min' (minimum norm, defaults to 0), 'max' (maximum norm, defaults to the Nyquist frequency, resp. half
+          the box size), 'step' (if not provided, edges around each distinct norm between 'min' and 'max');
+        - ``None``, defaults to empty dictionary.
+    kind : str, default='complex'
+        'complex' for the wavevectors, 'real' for the separations.
+    shift : tuple, optional
+        Offset of the coordinates of each mode (in their units) before taking the norm, for mode oversampling (per-mode binning).
+    """
+    edges: jax.Array = None  # (nbins + 1,)
+    nmodes: jax.Array = None  # (nbins,)
+    xavg: jax.Array = None  # (nbins,)
+    ibin: jax.Array = None  # bin (from 1, as np.digitize) of each i^2 + j^2 + k^2, (nsquared,); or of each mode, of the mesh shape
+    weights: jax.Array = None  # hermitian weights (broadcastable), or None
+    mattrs: MeshAttrs = None
+    kind: str = 'complex'
+    shifted: bool = False  # whether built with a shift of the coordinates
+
+    def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, kind: str='complex', shift: tuple=None):
+        if not isinstance(mattrs, MeshAttrs):
+            mattrs = mattrs.attrs
+        vec = mattrs.kcoords(kind='separation', sparse=True) if kind == 'complex' else mattrs.xcoords(kind='separation', sparse=True)
+        vec0 = (mattrs.kfun if kind == 'complex' else mattrs.cellsize).min()
+        weights = _get_hermitian_weights(mattrs) if kind == 'complex' and mattrs.is_hermitian else None
+        table = shift is None and _is_same_spacing(mattrs, kind)
+        if table:
+            # norm and number of modes of each i^2 + j^2 + k^2: the sum of ones per i^2 + j^2 + k^2, through the identity table
+            nsquared = int(np.sum((np.asarray(mattrs.meshsize) // 2)**2)) + 1  # number of possible i^2 + j^2 + k^2 (static)
+            norms = jnp.sqrt(jnp.arange(nsquared)) * (mattrs.kfun if kind == 'complex' else mattrs.cellsize)[0]  # (nsquared,)
+            ones = jnp.ones((), dtype='i8')  # (), broadcast to the mesh block by block
+            counts = _bincount_same_spacing(jnp.arange(1, nsquared + 1), ones, weights=weights, length=nsquared, mattrs=mattrs, kind=kind)  # (nsquared,)
+
+        if edges is None:
+            edges = {}
+        if isinstance(edges, dict):
+            step = edges.get('step', None)
+            if step is None:
+                xmin, xmax = edges.get('min', 0.), edges.get('max', np.inf)
+                if table:  # around the norms of the i^2 + j^2 + k^2 that have modes
+                    x = norms[(counts > 0) & (norms**2 >= xmin**2) & (norms**2 <= xmax**2)]  # (n,)
+                    mid = (x[:-1] + x[1:]) / 2.  # (n - 1,)
+                    edges = jnp.concatenate([mid[:1] - (x[1] - x[0]), mid, mid[-1:] + (x[-1] - x[-2])])  # (n + 1,)
+                else:
+                    edges = _find_unique_edges(vec, vec0, xmin=xmin, xmax=xmax)
+            else:
+                edges = jnp.arange(edges.get('min', 0.), edges.get('max', vec0 * np.min(mattrs.meshsize) / 2.), step)
+        edges = jnp.asarray(edges)
+        if edges.ndim == 2:  # contiguous bins, e.g. coming from ObservableTree
+            assert np.allclose(edges[1:, 0], edges[:-1, 1])
+            edges = jnp.append(edges[:, 0], edges[-1, 1])
+
+        if table:
+            ibin = jnp.digitize(norms, edges, right=False).astype('i4')  # (nsquared,), 0 below the first edge
+            nmodes = jnp.bincount(ibin, weights=counts, length=len(edges) + 1)[1:len(edges)].astype('i8')  # (nbins,)
+            xsum = jnp.bincount(ibin, weights=counts * norms, length=len(edges) + 1)[1:len(edges)]  # (nbins,)
+        else:
+            if shift is None: coords = jnp.sqrt(sum(xx**2 for xx in vec))
+            else: coords = jnp.sqrt(sum((xx + ss)**2 for xx, ss in zip(vec, shift)))
+            sharding_mesh = mattrs.sharding_mesh
+            axes = tuple(sharding_mesh.axis_names) if sharding_mesh.devices.size > 1 else ()  # with a single device, shard_map gives obscure errors
+
+            def get_attrs(coords, edges, weights):
+                # on each block: the bin index of each mode, and the number of modes and sum of the norms per bin (over all blocks)
+                shape = coords.shape
+                coords = coords.ravel()
+                if weights is not None: weights = jnp.broadcast_to(weights, shape).ravel()  # broadcastable weights, on this block
+                ibin = jnp.digitize(coords, edges, right=False)
+                xsum = _slab_bincount(ibin, coords if weights is None else coords * weights, length=len(edges) + 1, nslabs=shape[0])[1:-1]
+                nmodes = _slab_bincount(ibin, weights, length=len(edges) + 1, nslabs=shape[0])[1:-1]
+                if axes: nmodes, xsum = jax.lax.psum(nmodes, axes), jax.lax.psum(xsum, axes)
+                return ibin.reshape(shape), nmodes, xsum
+
+            if axes:
+                # weights broadcast against the meshes: sharded along the axes where they are not broadcast
+                weights_spec = P(*[axis if weights.shape[iaxis] > 1 else None for iaxis, axis in enumerate(axes)]) if weights is not None else P()
+                get_attrs = shard_map(get_attrs, mesh=sharding_mesh, in_specs=(P(*axes), P(None), weights_spec), out_specs=(P(*axes), P(None), P(None)))
+            ibin, nmodes, xsum = jax.jit(get_attrs)(coords, edges, weights)
+        self.__dict__.update(edges=edges, nmodes=nmodes, xavg=xsum / nmodes, ibin=ibin, weights=weights, mattrs=mattrs, kind=kind, shifted=shift is not None)
+
+    def sum(self, mesh):
+        """
+        Sum the mesh over the modes of each bin, counting the conjugate modes the rfft does not store; not divided by the number of modes.
+
+        Parameters
+        ----------
+        mesh : array-like or BaseMeshField
+            Input mesh.
+
+        Returns
+        -------
+        summed : array-like, (nbins,)
+        """
+        value = mesh.value if isinstance(mesh, BaseMeshField) else mesh
+        if self.ibin.ndim == 1:
+            return _bincount_same_spacing(self.ibin, value, weights=self.weights, length=len(self.nmodes), mattrs=self.mattrs, kind=self.kind)
+        return _bincount(self.ibin, value, weights=self.weights, length=len(self.nmodes))
+
+    def clone(self, mattrs: MeshAttrs | BaseMeshField):
+        """
+        Return this binning on the modes of another layout of the same mesh, e.g. with a real instead of a complex dtype.
+        Unlike :meth:`__init__`, it works under jit. Binnings built with ``shift`` are not supported.
+        The mesh size and box size must be the same (the box size is checked outside jit only).
+
+        Parameters
+        ----------
+        mattrs : MeshAttrs or BaseMeshField
+            Mesh attributes, with the same mesh size and box size.
+
+        Returns
+        -------
+        new : BinMeshNorm
+        """
+        if not isinstance(mattrs, MeshAttrs):
+            mattrs = mattrs.attrs
+        if self.shifted:
+            raise NotImplementedError('clone does not support binnings built with shift')
+        # the number of modes and mean norms are kept: the mesh must be the same
+        if not np.array_equal(mattrs.meshsize, self.mattrs.meshsize):
+            raise ValueError(f'clone requires the same mesh size, got {mattrs.meshsize} instead of {self.mattrs.meshsize}')
+        boxsizes = [mattrs.boxsize, self.mattrs.boxsize]
+        # the box sizes can only be compared outside jit
+        if not any(isinstance(boxsize, jax.core.Tracer) for boxsize in boxsizes) and not np.allclose(*boxsizes, rtol=1e-12, atol=0.):
+            raise ValueError(f'clone requires the same box size, got {mattrs.boxsize} instead of {self.mattrs.boxsize}')
+        new = self.__class__.__new__(self.__class__)
+        new.__dict__.update(self.__dict__)
+        weights = _get_hermitian_weights(mattrs) if self.kind == 'complex' and mattrs.is_hermitian else None
+        ibin = self.ibin
+        if ibin.ndim > 1:  # bin of each mode, on the new layout
+            vec = mattrs.kcoords(kind='separation', sparse=True) if self.kind == 'complex' else mattrs.xcoords(kind='separation', sparse=True)
+            ibin = jnp.digitize(jnp.sqrt(sum(xx**2 for xx in vec)), self.edges, right=False)
+        new.__dict__.update(mattrs=mattrs, weights=weights, ibin=ibin)
+        return new
+
+    def shell(self, ibin):
+        """Mask of the modes of bin ``ibin`` (from 0)."""
+        if self.ibin.ndim > 1: return self.ibin == ibin + 1
+        # the table is sorted (the norm increases with i^2 + j^2 + k^2), so the bin is a range [start, stop) of i^2 + j^2 + k^2
+        start, stop = jnp.searchsorted(self.ibin, jnp.stack([ibin + 1, ibin + 2]), side='left')
+        mattrs = self.mattrs
+        vec = mattrs.kcoords(kind='index', sparse=True) if self.kind == 'complex' else mattrs.xcoords(kind='sepindex', sparse=True)
+        index = sum(jnp.rint(xx).astype('i4')**2 for xx in vec)  # i^2 + j^2 + k^2
+        return (index >= start) & (index < stop)
+
 
 
 @partial(jax.tree_util.register_dataclass, data_fields=['data', 'randoms'], meta_fields=[])
@@ -3193,8 +3998,8 @@ def get_wide_angle_selection_mesh(mesh: RealMeshField, wa_order: int=1) -> RealM
 
     Used as the line-of-sight leg of the window correlation to obtain the order-:math:`n` window multipoles:
     the first mesh of :func:`compute_mesh2_correlation`, e.g.
-    ``compute_mesh2_correlation(get_wide_angle_selection_mesh(randoms), randoms, los='firstpoint')``,
-    or the third mesh of :func:`compute_mesh3_correlation`.
+    ``compute_mesh2_correlation(get_wide_angle_selection_mesh(randoms), randoms, los='firstpoint')``
+    (the second with ``los='endpoint'``), or the third mesh of :func:`compute_mesh3_correlation`.
     """
     xnorm = jnp.sqrt(sum(xx**2 for xx in mesh.attrs.rcoords(sparse=True)))
     # The observer may sit on a mesh node (e.g. at a box corner): 0 * inf would turn the whole window into NaN

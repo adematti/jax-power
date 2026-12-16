@@ -211,6 +211,35 @@ def test_no_gic():
     assert np.all(np.isfinite(pred))
 
 
+def test_model_cache():
+    """IC2Model(cache=): a model built from cached pair-count functions (the same maps, built anew; a smaller lmax than cached) is that built
+    from scratch, and does not recompute them."""
+    import time
+    from jaxpower import ic
+    redges, geometry, mean, norm = get_toy_geometry()
+
+    def build(lmax, cache=None):  # the maps rebuilt each time, as a new model of a pipeline would
+        geometry_copy = [ic.Template(np.array(reg.angular), np.array(reg.radial), redges) for reg in geometry]
+        templates = ic.ric_templates(geometry_copy, [ic.Template(np.array(m), reg.radial, redges) for m, reg in zip(mean, geometry_copy)])
+        t0 = time.time()
+        model = ic.IC2Model(geometry_copy, templates, norm=norm, lmax=lmax, cache=cache)
+        return model, time.time() - t0
+
+    cache = {}
+    first, t_first = build(30, cache=cache)
+    second, t_second = build(30, cache=cache)
+    smaller, _ = build(20, cache=cache)
+    reference, _ = build(20)
+    print(f'model built in {t_first:.1f} s, then {t_second:.1f} s from the cache')
+    for name in ['cross_pairs', 'auto_pairs']:
+        assert np.array_equal(first.pairs['f', 't'][name], second.pairs['f', 't'][name])
+        # relative to the largest value: elements down to 1e-26 of it differ by round-off (the sum over the pixels in another order)
+        assert np.allclose(smaller.pairs['f', 't'][name], reference.pairs['f', 't'][name], rtol=0., atol=1e-12 * np.max(np.abs(reference.pairs['f', 't'][name])))
+    edges, k = np.linspace(0., 0.3, 31), np.linspace(0.005, 0.15, 6)
+    windows = [np.asarray(ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2))['total'].value()) for model in [smaller, reference]]
+    assert np.allclose(*windows, rtol=1e-12, atol=0.)
+
+
 def test_gic():
     # alpha is the last template: the observed field integrates to zero over the survey, so its monopole vanishes at k -> 0,
     # P^obs_0(0) = 0, i.e. Delta P_0(0) = -P^{W delta W delta}_0(0) whatever the other templates. Alone (ic=[]), its amplitude is
@@ -695,7 +724,7 @@ def test_sketch_templates():
 
 
 def test_ellcut_rank_deficient():
-    """Angular cut on a footprint too small for its harmonics (rank below lcut^2): the orthonormal templates number the rank, and their
+    """Angular cut on a footprint too small for its harmonics (rank below lcut^2): the orthonormal templates (a frame, one per harmonic), their
     removal, sum_a Theta_a (U_a . d), is the footprint times epsilon of ellcut_fit, for any contrast d."""
     from jaxpower import ic
     import healpy as hp
@@ -720,7 +749,7 @@ def test_ellcut_rank_deficient():
     foot = counts[0] / (counts[0].sum() * pixarea)
     print(f'ellcut rank deficient: {len(pixels)} pixels, {lcut**2} harmonics, {len(templates)} templates; max |diff| / max',
           np.max(np.abs(got - foot * eps)) / np.max(np.abs(foot * eps)))
-    assert len(templates) <= min(len(pixels), lcut**2)
+    assert len(templates) == lcut**2  # one per harmonic (a Parseval frame of the span, of lower rank)
     assert np.allclose(got, foot * eps, rtol=0., atol=1e-8 * np.max(np.abs(foot * eps)))
 
 
@@ -950,6 +979,7 @@ if __name__ == '__main__':
     test_theory_multipoles()
     test_no_gic()
     test_gic()
+    test_model_cache()
     test_harmonic()
     test_harmonic_mixed()
     test_cross_identity()

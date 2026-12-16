@@ -27,7 +27,9 @@ and the 6-point :math:`\mathrm{Cov}[B, B]`. Two properties of the estimator matt
   the sample covariance itself.
 
 Multipoles are Legendre weights on the last leg with a global line of sight, as in the
-Scoccimarro basis of :mod:`mesh3`; the default is the monopole.
+Scoccimarro basis of :mod:`mesh3`; the default is the monopole. As there, all multipoles are binned
+in one pass: the shell-filtered meshes of the first :math:`n - 1` legs are shared, the last leg of
+each multipole is transformed in turn.
 
 The estimator normalization is the box one, :math:`N_\mathrm{mesh}^n / V^{n-1}`, the direct
 generalization of :func:`mesh3.compute_mesh3_spectrum` (:math:`N_\mathrm{mesh}^3 / V^2`).
@@ -43,7 +45,7 @@ import jax
 from jax import numpy as jnp
 from dataclasses import dataclass
 
-from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, _get_hermitian_weights, _find_unique_edges, _get_bin_attrs,
+from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, BinMeshNorm,
 compute_box_normalization, compute_normalization, split_particles, __format_meshes)
 from .mesh3 import _format_los
 from .types import MeshNSpectrumPole, MeshNSpectrumPoles
@@ -77,12 +79,7 @@ def _make_edgesn(mattrs, edges, ells, ndim, basis='scoccimarro', batch_size=None
     if isinstance(mask_edges, str):
         mask_edges = tuple(c for c in mask_edges.strip().split(';'))
 
-    vec = mattrs.kcoords(kind='separation', sparse=True)
-    vec0 = mattrs.kfun.min()
-    wmodes = None
-    if mattrs.is_hermitian:
-        wmodes = _get_hermitian_weights(vec, mattrs.meshsize, sharding_mesh=None)
-    vecmax = vec0 * np.min(mattrs.meshsize) / 2.
+    vecmax = mattrs.kfun.min() * np.min(mattrs.meshsize) / 2.
 
     if isinstance(mask_edges, (list, tuple)):
         mask_edges_list = mask_edges
@@ -103,33 +100,14 @@ def _make_edgesn(mattrs, edges, ells, ndim, basis='scoccimarro', batch_size=None
         edges = {}
     if not isinstance(edges, (tuple, list)):
         edges = [edges] * ndim
-    edges = list(edges)
-    for iedge, edge in enumerate(edges):
-        if isinstance(edge, dict):
-            step = edge.get('step', None)
-            if step is None:
-                edge = _find_unique_edges(vec, vec0, xmin=edge.get('min', 0.), xmax=edge.get('max', np.inf))
-            else:
-                edge = np.arange(edge.get('min', 0.), edge.get('max', vecmax), step)
-        else:
-            edge = np.asarray(edge)
-        if edge.ndim == 2:
-            assert np.allclose(edge[1:, 0], edge[:-1, 1])
-            edge = np.append(edge[:, 0], edge[-1, 1])
-        edges[iedge] = np.asarray(edge)
-    edges = edges + [edges[-1]] * (ndim - len(edges))
+    # the binning of the norm of the modes of each leg
+    bins1d = [BinMeshNorm(mattrs, edges=edge) for edge in list(edges)]
+    bins1d = tuple(bins1d + [bins1d[-1]] * (ndim - len(bins1d)))
+    edges = [np.asarray(bin.edges) for bin in bins1d]  # static, for the masks and the configurations
     same_edges = all(len(edge) == len(edges[0]) and np.allclose(edge, edges[0]) for edge in edges[1:])
-
-    coords = jnp.sqrt(sum(xx**2 for xx in vec))
-    ibin1d, nmodes1d, xavg1d, edges1d = [], [], [], []
-    for edge in edges:
-        ib, nm, x = _get_bin_attrs(coords, edge, wmodes, ravel=False)
-        ib = ib - 1
-        x /= nm
-        ibin1d.append(ib)
-        nmodes1d.append(nm)
-        xavg1d.append(x)
-        edges1d.append(np.column_stack([edge[:-1], edge[1:]]))
+    nmodes1d = [bin.nmodes for bin in bins1d]
+    xavg1d = [bin.xavg for bin in bins1d]
+    edges1d = [np.column_stack([edge[:-1], edge[1:]]) for edge in edges]
 
     # Configurations: (nconf, ndim) array of 1d bin indices. With the default mask and equal
     # edges on every axis the strictly-increasing condition is a combination, which is far
@@ -158,8 +136,8 @@ def _make_edgesn(mattrs, edges, ells, ndim, basis='scoccimarro', batch_size=None
     # (numpy) so that the python-level grouping of legs in bin_reduce_meshs works under jit.
     uiedges = [np.unique(iedges[:, axis]) for axis in range(ndim)]
 
-    return dict(edges=edges, ibin1d=tuple(ibin1d), edges1d=tuple(jnp.asarray(edge) for edge in edges1d), nmodes1d=tuple(nmodes1d), xavg1d=tuple(xavg1d),
-                nmodes=nmodes, xavg=xavg, wmodes=wmodes, mattrs=mattrs, basis=basis, batch_size=batch_size, buffer_size=buffer_size,
+    return dict(edges=edges, bins1d=bins1d, edges1d=tuple(jnp.asarray(edge) for edge in edges1d), nmodes1d=tuple(nmodes1d), xavg1d=tuple(xavg1d),
+                nmodes=nmodes, xavg=xavg, mattrs=mattrs, basis=basis, batch_size=batch_size, buffer_size=buffer_size,
                 _iedges=staticarray(iedges), _uiedges=tuple(staticarray(u) for u in uiedges),
                 _same_edges=same_edges, ells=ells, ndim=ndim)
 
@@ -211,10 +189,9 @@ class BinMeshNSpectrumPoles(object):
     nmodes1d: jax.Array = None
     edges1d: tuple = None
     xavg1d: tuple = None
-    ibin1d: tuple = None
+    bins1d: tuple = None
     nmodes: jax.Array = None
     xavg: jax.Array = None
-    wmodes: jax.Array = None
     _iedges: staticarray = None
     _uiedges: tuple = None
     _same_edges: bool = True
@@ -233,7 +210,7 @@ class BinMeshNSpectrumPoles(object):
 
         # Number of closed n-gons with one leg in each shell
         def bin(axis, ibin):
-            return mattrs.c2r((self.ibin1d[axis] == ibin).astype(mattrs.cdtype))
+            return mattrs.c2r(self.shell(axis, ibin).astype(mattrs.cdtype))
 
         def reduce(meshes):
             return prod(meshes).sum()
@@ -242,59 +219,87 @@ class BinMeshNSpectrumPoles(object):
         nmodes = [nmodes] * len(self.ells)
         self.__dict__.update(nmodes=nmodes)
 
-    def bin_reduce_meshs(self, bin, reduce, shared=None):
+    def shell(self, axis, ibin):
+        """Mask of the modes of 1d bin ``ibin`` on leg ``axis``."""
+        return self.bins1d[axis].shell(ibin)
+
+    def bin_reduce_meshs(self, bin, reduce, shared=None, nlast=None):
         """
         Reduce over mesh bins using provided binning and reduction functions.
 
         Parameters
         ----------
         bin : callable
-            Function ``bin(axis, ibin)`` returning the shell-filtered mesh of 1d bin ``ibin`` on leg ``axis``.
+            Function ``bin(leg, ibin)`` returning the shell-filtered mesh of 1d bin ``ibin`` on leg ``leg``. With ``nlast``,
+            legs ``ndim - 1`` to ``ndim - 2 + nlast`` are the last legs, all binned on the last axis.
         reduce : callable
-            Function to reduce the :math:`n` binned meshes.
+            Function to reduce the :math:`n` binned meshes: the first :math:`n - 1` and one last.
         shared : bool or list, optional
             Which legs share the same shell-filtered meshes (same input mesh and same edges):
-            ``True`` for all of them, or a list of group labels, one per leg. Defaults to
+            ``True`` for all of them, or a list of group labels, one per leg (the last legs included). Defaults to
             ``self._same_edges``, i.e. equal edges are taken to mean equal inputs.
+        nlast : int, optional
+            Number of last legs (e.g. one per multipole), each reduced with the same first :math:`n - 1` legs, whose
+            shell-filtered meshes are computed once; ``None`` for one last leg.
 
         Returns
         -------
         result : array-like
-            Reduced mesh values, one per configuration.
+            Reduced mesh values, one per configuration, of shape ``(nconf,)``, or ``(nconf, nlast)`` with ``nlast``.
         """
         ndim = self.ndim
+        # the axis of the configurations on which each leg is binned: the last legs all on the last one
+        axes = list(range(ndim - 1)) + [ndim - 1] * (1 if nlast is None else nlast)
+        nlegs = len(axes)
         if shared is None:
             shared = self._same_edges
         if isinstance(shared, bool):
-            shared = [0] * ndim if shared else list(range(ndim))
+            shared = [0] * nlegs if shared else list(range(nlegs))
         shared = list(shared)
+        assert len(shared) == nlegs, f'expected {nlegs} labels in shared, got {len(shared)}'
 
         if self.buffer_size is not None and self.buffer_size == 0:
 
             def f(ibin):
-                meshes = (bin(axis, ibin_) for axis, ibin_ in enumerate(ibin))
-                return reduce(meshes)
+                first = [bin(leg, ibin[leg]) for leg in range(ndim - 1)]
+                toret, previous = [], None
+                for leg in range(ndim - 1, nlegs):
+                    # one last leg at a time: through the barrier, it waits for the previous one (else XLA may run them all at once).
+                    # Its outputs serve this leg only, so that the barriers do not chain (see mesh3._compute_sugiyama_correlation_S113)
+                    (first_, ibin_), previous = jax.lax.optimization_barrier(((first, ibin), previous))
+                    toret.append(reduce(first_ + [bin(leg, ibin_[ndim - 1])]))
+                    previous = toret[-1]
+                return toret[0] if nlast is None else jnp.stack(toret)
 
             return jax.lax.map(f, jnp.asarray(self._iedges), batch_size=self.batch_size)
 
-        # Shell-filtered meshes, computed once per group of legs
+        # Shell-filtered meshes, computed once per group of legs; those of the last legs not shared with the first ones, in turn
         groups = {}
-        for axis, label in enumerate(shared):
-            groups.setdefault(label, []).append(axis)
-        stacks, labels, index = {}, [None] * ndim, [None] * ndim
-        for label, axes in groups.items():
-            uiedges = np.unique(np.concatenate([np.asarray(self._uiedges[axis]) for axis in axes]))
-            stacks[label] = jax.lax.map(partial(bin, axes[0]), jnp.asarray(uiedges), batch_size=self.batch_size)
-            for axis in axes:
-                labels[axis] = label
-                index[axis] = np.searchsorted(uiedges, np.asarray(self._iedges)[:, axis])
-        iedges = jnp.asarray(np.stack(index, axis=1))
+        for leg, label in enumerate(shared):
+            groups.setdefault(label, []).append(leg)
+        iedges = np.asarray(self._iedges)
+        uiedges = {label: np.unique(np.concatenate([np.asarray(self._uiedges[axes[leg]]) for leg in legs])) for label, legs in groups.items()}
+        index = jnp.asarray(np.stack([np.searchsorted(uiedges[shared[leg]], iedges[:, axes[leg]]) for leg in range(nlegs)], axis=1))
+        stacks = {label: jax.lax.map(partial(bin, groups[label][0]), jnp.asarray(uiedges[label]), batch_size=self.batch_size)
+                  for label in dict.fromkeys(shared[:ndim - 1])}
 
-        def f_reduce(idx):
-            meshes = (stacks[labels[axis]][idx[axis]] for axis in range(ndim))
-            return reduce(meshes)
+        toret, previous = [], None
+        for leg in range(ndim - 1, nlegs):
+            label = shared[leg]
+            if label in stacks:
+                stack = stacks[label]
+            else:
+                # one last leg at a time, so that one buffer of them only is kept in memory; the barrier's outputs serve this leg only
+                label_uiedges, previous = jax.lax.optimization_barrier((jnp.asarray(uiedges[label]), previous))
+                stack = jax.lax.map(partial(bin, groups[label][0]), label_uiedges, batch_size=self.batch_size)
 
-        return jax.lax.map(f_reduce, iedges, batch_size=self.batch_size)
+            def f_reduce(idx, stack=stack, leg=leg):
+                meshes = [stacks[shared[axis]][idx[axis]] for axis in range(ndim - 1)] + [stack[idx[leg]]]
+                return reduce(meshes)
+
+            toret.append(jax.lax.map(f_reduce, index, batch_size=self.batch_size))
+            previous = toret[-1]
+        return toret[0] if nlast is None else jnp.stack(toret, axis=-1)
 
     def __call__(self, *meshes, remove_zero=False, shared=None):
         """
@@ -303,41 +308,46 @@ class BinMeshNSpectrumPoles(object):
         Parameters
         ----------
         meshes : array-like or BaseMeshField
-            Input (Fourier-space) meshes, one per leg.
+            Input (Fourier-space) meshes, one per leg. The last one may be a list of meshes (e.g. one per multipole),
+            each binned with the same first :math:`n - 1`.
         remove_zero : bool, optional
             Whether to remove the zero mode.
         shared : bool or list, optional
-            See :meth:`bin_reduce_meshs`. Defaults to grouping legs whose input arrays are the
-            same object and whose edges are the same.
+            See :meth:`bin_reduce_meshs`: one label per leg, the last legs included. Defaults to grouping legs whose input
+            arrays are the same object and whose edges are the same.
 
         Returns
         -------
         binned : array-like
+            Binned values, of shape ``(nconf,)``, or ``(nconf, len(meshes[-1]))`` for a list of last meshes.
         """
-        values = []
         ndim = self.ndim
         assert len(meshes) == ndim, f'expected {ndim} meshes, got {len(meshes)}'
+        nlast = len(meshes[-1]) if isinstance(meshes[-1], (tuple, list)) else None
         norm = self.mattrs.meshsize.prod(dtype=self.mattrs.rdtype)**(ndim - 1)
-        for mesh in meshes:
+
+        def get_value(mesh):
             value = mesh.value if isinstance(mesh, BaseMeshField) else mesh
             if remove_zero:
                 value = value.at[(0,) * value.ndim].set(0.)
-            values.append(value)
+            return value
+
+        values = [get_value(mesh) for mesh in meshes[:-1]] + [get_value(mesh) for mesh in (meshes[-1] if nlast is not None else meshes[-1:])]
 
         if shared is None:
             shared, seen = [], []
-            for axis, value in enumerate(values):
-                key = (id(value), axis if not self._same_edges else 0)
+            for leg, value in enumerate(values):
+                key = (id(value), min(leg, ndim - 1) if not self._same_edges else 0)
                 if key not in seen: seen.append(key)
                 shared.append(seen.index(key))
 
-        def bin(axis, ibin):
-            return self.mattrs.c2r(values[axis] * (self.ibin1d[axis] == ibin))
+        def bin(leg, ibin):
+            return self.mattrs.c2r(values[leg] * self.shell(min(leg, ndim - 1), ibin))
 
         def reduce(meshes):
             return prod(meshes).sum()
 
-        return self.bin_reduce_meshs(bin, reduce, shared=shared) * norm
+        return self.bin_reduce_meshs(bin, reduce, shared=shared, nlast=nlast) * norm
 
 
 def compute_meshn_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMeshNSpectrumPoles=None, los: str | np.ndarray='z'):
@@ -384,22 +394,27 @@ def compute_meshn_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
     meshes = [_2c(mesh) for mesh in meshes]
     # Legs sharing the same field and the same edges share their shell-filtered meshes
     shared = [fields[axis] if bin._same_edges else axis for axis in range(ndim)]
-    shared_ell = list(shared[:-1]) + [max(shared) + 1]
 
     kvec = mattrs.kcoords(sparse=True)
     mu = None
     if any(ell != 0 for ell in ells):
         mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.sqrt(sum(kk**2 for kk in kvec)).at[(0,) * mattrs.ndim].set(1.)
 
-    num = []
+    # one last leg per multipole: the field itself for ell = 0 (shared as the field is), weighted by the Legendre polynomial otherwise
+    lasts, shared_lasts = [], []
     for ill, ell in enumerate(ells):
         if ell == 0:
-            tmp = bin(*meshes, shared=shared)
+            lasts.append(meshes[-1])
+            shared_lasts.append(shared[-1])
         else:
-            tmp = meshes[:-1] + [meshes[-1] * get_legendre(ell)(mu)]
-            tmp = (2 * ell + 1) * bin(*tmp, shared=shared_ell)
-        tmp = tmp / bin.nmodes[ill]
-        num.append(tmp.real if ell % 2 == 0 else tmp.imag)
+            lasts.append(meshes[-1] * get_legendre(ell)(mu))
+            shared_lasts.append(max(shared) + 1 + ill)
+    # all multipoles in one binning pass, sharing the shell-filtered meshes of the first n - 1 legs
+    binned = bin(*meshes[:-1], lasts, shared=shared[:-1] + shared_lasts)
+    num = []
+    for ill, ell in enumerate(ells):
+        value = (2 * ell + 1) * binned[:, ill] / bin.nmodes[ill]
+        num.append(value.real if ell % 2 == 0 else value.imag)
 
     spectrum = []
     for ill, ell in enumerate(ells):
