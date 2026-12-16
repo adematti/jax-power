@@ -1594,7 +1594,7 @@ def scatter_array(array, sharding_mesh=None, spec=None, mpiroot=0, mpicomm=None)
 
 @default_mpicomm
 @default_sharding_mesh
-def save(fn, state, attrs=None, sharding_mesh=None, mpicomm=None, **kwargs):
+def save(fn, state, attrs=None, atomic=True, sharding_mesh=None, mpicomm=None, **kwargs):
     """
     Save (sharded) arrays to one file, each array in its global order, whatever the devices it is sharded over. To be called by all processes.
 
@@ -1607,6 +1607,9 @@ def save(fn, state, attrs=None, sharding_mesh=None, mpicomm=None, **kwargs):
         Arrays, by name.
     attrs : dict, default=None
         Attributes to save along with the arrays.
+    atomic : bool, default=True
+        Write to a temporary file next to ``fn``, renamed to ``fn`` once all processes are done: ``fn`` is either complete or absent
+        (or its previous version), even if the job stops while writing.
     sharding_mesh : jax.sharding.Mesh, default=None
         Device mesh. Defaults to the current one.
     mpicomm : MPI communicator, default=None
@@ -1614,9 +1617,19 @@ def save(fn, state, attrs=None, sharding_mesh=None, mpicomm=None, **kwargs):
     **kwargs : dict
         Arguments for :class:`h5py.File`.
     """
-    fn = str(fn)
-    utils.mkdir(os.path.dirname(fn))
+    target = str(fn)
+    utils.mkdir(os.path.dirname(target))
     attrs = dict(attrs or {})
+    # in the same directory, so that the renaming is atomic; the extension sets the format
+    fn = '{}.tmp{}'.format(*os.path.splitext(target)) if atomic else target
+    is_root = mpicomm.rank == 0 if mpicomm is not None else jax.process_index() == 0
+
+    def barrier():
+        if mpicomm is not None:
+            mpicomm.Barrier()
+        elif jax.process_count() > 1:
+            from jax.experimental import multihost_utils
+            multihost_utils.sync_global_devices('jaxpower.save')
 
     def gather():
         # All processes take part, the first one gets the arrays
@@ -1625,29 +1638,40 @@ def save(fn, state, attrs=None, sharding_mesh=None, mpicomm=None, **kwargs):
             exists, arrays[name] = gather_array(value, sharding_mesh=sharding_mesh, mpicomm=mpicomm)
         return exists, arrays
 
-    if fn.endswith('.npz'):
-        exists, arrays = gather()
-        if exists:
-            np.savez(fn, attrs=attrs, **arrays)
-
-    elif any(fn.endswith(ext) for ext in ['h5', 'hdf5']):
-        import h5py
-        if h5py.get_config().mpi and mpicomm is not None:
-            with h5py.File(fn, 'w', driver='mpio', comm=mpicomm, **kwargs) as file:
-                for name, value in state.items():
-                    dset = file.create_dataset(name, shape=value.shape, dtype=value.dtype)
-                    for shard in value.addressable_shards:  # each process writes its own blocks
-                        dset[shard.index] = np.asarray(shard.data)
-                file.attrs.update(attrs)
-        else:
+    try:
+        if fn.endswith('.npz'):
             exists, arrays = gather()
             if exists:
-                with h5py.File(fn, 'w', **kwargs) as file:
-                    for name, value in arrays.items():
-                        file.create_dataset(name, data=value)
+                np.savez(fn, attrs=attrs, **arrays)
+
+        elif any(fn.endswith(ext) for ext in ['h5', 'hdf5']):
+            import h5py
+            if h5py.get_config().mpi and mpicomm is not None:
+                with h5py.File(fn, 'w', driver='mpio', comm=mpicomm, **kwargs) as file:
+                    for name, value in state.items():
+                        dset = file.create_dataset(name, shape=value.shape, dtype=value.dtype)
+                        for shard in value.addressable_shards:  # each process writes its own blocks
+                            dset[shard.index] = np.asarray(shard.data)
                     file.attrs.update(attrs)
-    else:
-        raise ValueError('extension not known')
+            else:
+                exists, arrays = gather()
+                if exists:
+                    with h5py.File(fn, 'w', **kwargs) as file:
+                        for name, value in arrays.items():
+                            file.create_dataset(name, data=value)
+                        file.attrs.update(attrs)
+        else:
+            raise ValueError('extension not known')
+    except BaseException:
+        if atomic and os.path.exists(fn):
+            try: os.remove(fn)
+            except OSError: pass
+        raise
+    if atomic:
+        barrier()
+        if is_root:
+            os.replace(fn, target)
+        barrier()
 
 
 @default_mpicomm
