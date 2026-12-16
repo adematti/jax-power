@@ -237,19 +237,22 @@ def test_mesh2_spectrum_mean(plot=False):
 
     f, b = 0.8, 1.5
     beta = f / b
-    poles = {0: lambda k: (1. + 2. / 3. * beta + 1. / 5. * beta ** 2) * pk(k),
-             2: lambda k: 0.9 * (4. / 3. * beta + 4. / 7. * beta ** 2) * pk(k),
-             4: lambda k: 8. / 35 * beta ** 2 * pk(k)}
+    # the theory in fine bins, constant in each
+    kedges = np.linspace(0., 0.4, 401)
+    kin = (kedges[:-1] + kedges[1:]) / 2.
+    poles = {0: (1. + 2. / 3. * beta + 1. / 5. * beta ** 2) * pk(kin),
+             2: 0.9 * (4. / 3. * beta + 4. / 7. * beta ** 2) * pk(kin),
+             4: 8. / 35 * beta ** 2 * pk(kin)}
 
     list_los = [('x', None), ('endpoint', None), ('endpoint', 'local')][1:2]
     mattrs = MeshAttrs(boxsize=1000., meshsize=64, boxcenter=1000.)
     bin = BinMesh2SpectrumPoles(mattrs, edges={'step': 0.01}, ells=(0, 2, 4))
 
-    @partial(jax.jit, static_argnames=['los', 'thlos'])
     def mean(los='x', thlos=None):
-        theory = poles
+        # not jitted: compute_mesh2_spectrum_mean runs the window engine eagerly, kernel by kernel
+        theory = (kedges, poles)
         if thlos is not None:
-            theory = (poles, thlos)
+            theory = theory + (thlos,)
         return compute_mesh2_spectrum_mean(mattrs, theory=theory, los=los, bin=bin)
 
     for los, thlos in list_los:
@@ -257,7 +260,7 @@ def test_mesh2_spectrum_mean(plot=False):
         #power_mock = mock(random.key(43), los=los)
         t0 = time.time()
         spectrum_mean = mean(los=los, thlos=thlos)
-        print(f'time for jit {time.time() - t0:.2f}')
+        print(f'time for the first call {time.time() - t0:.2f}')
         nmock = 2
         t0 = time.time()
         for i in range(nmock):
@@ -269,7 +272,7 @@ def test_mesh2_spectrum_mean(plot=False):
             ax = spectrum_mean.plot().axes[0]
             for ell in spectrum_mean.ells:
                 k = spectrum_mean.get(ells=ell).coords('k')
-                ax.plot(k, k * poles[ell](k), color='k', linestyle='--')
+                ax.plot(kin, kin * poles[ell], color='k', linestyle='--')
             ax.set_title(los)
             plt.show()
 
@@ -509,7 +512,7 @@ def test_window_box(plot=False):
     edgesin = theory.get(ells=0).edges('k')
     ellsin = (0, 2, 4)
     # bin is still the binning operator
-    for flags in [(), ('infinite',)][1:]:
+    for flags in [(), ('infinite',)]:
         wmat = compute_mesh2_spectrum_window(mattrs, edgesin=edgesin, ellsin=ellsin, bin=bin, los=los, flags=flags, pbar=True)
         test = wmat.dot(theory, return_type=None)
         #wmat_rebin = wmat.at.theory.select(k=slice(0, None, 2)).at.theory.select(k=slice(0, -1))
@@ -559,11 +562,11 @@ def test_window(plot=False):
     selection = gaussian_survey(mattrs, paint=True)
     norm = [compute_normalization(selection, selection)] * len(bin.ells)
 
-    for flag in ['smooth', 'infinite']:
+    for flags in [(), ('infinite',)]:
         for los, thlos in [('x', None), ('firstpoint', 'firstpoint'), ('firstpoint', 'local')]:
-            print(flag, los, thlos)
+            print(flags, los, thlos)
             mean = compute_mesh2_spectrum_mean(selection, theory=(theory, thlos) if thlos is not None else theory, bin=bin, los=los).clone(norm=norm)
-            wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, norm=norm, flags=(flag,))
+            wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, norm=norm, flags=flags)
             if plot:
                 from matplotlib import pyplot as plt
                 ax = plt.gca()
@@ -604,11 +607,11 @@ def test_window_timing():
     selection = gaussian_survey(mattrs, paint=True)
     norm = compute_normalization(selection, selection)
 
-    for flag in ['smooth', 'infinite'][-1:]:
+    for flags in [('infinite',)]:
         for los, thlos in [('x', None), ('firstpoint', 'firstpoint'), ('firstpoint', 'local')][-1:]:
-            print(flag, los, thlos)
+            print(flags, los, thlos)
             t0 = time.time()
-            wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, norm=norm, flags=(flag,))
+            wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=(ellsin, thlos) if thlos is not None else ellsin, bin=bin, los=los, pbar=True, norm=norm, flags=flags)
             print(f'{time.time() - t0:.2f}')
 
 
@@ -672,7 +675,7 @@ def test_smooth_window(plot=False):
         mean = compute_mesh2_spectrum_mean(selection, theory=(edgesin, list(poles)) if thlos is None else (edgesin, list(poles), thlos),
                                            bin=bin, los=los).clone(norm=[norm] * len(bin.ells))
         wmatrix = compute_mesh2_spectrum_window(selection, edgesin=edgesin, ellsin=ellsin if thlos is None else (ellsin, thlos),
-                                                bin=bin, los=los, norm=norm, flags=['smooth'])
+                                                bin=bin, los=los, norm=norm, flags=('infinite',))
         xi = compute_mesh2_correlation(selection, bin=sbin, los=los).clone(norm=[norm] * len(sbin.ells))
         #plot_xi(xi, show=True)
 
@@ -783,17 +786,13 @@ def test_smooth_window(plot=False):
         if plot:
             plot_xi(xi, show=True)
 
-    wmatrix = compute_smooth2_spectrum_window(xi, edgesin=edgesin, ellsin=ellsin, bin=bin)
     wmatrix2 = compute_smooth2_spectrum_window(xi2, edgesin=edgesin, ellsin=ellsin, bin=bin, flags=('fftlog',))
     #wmatrix2.plot(show=True)
-    wpoles = wmatrix.dot(poles.ravel(), return_type=None)
     wpoles2 = wmatrix2.dot(poles.ravel(), return_type=None)
     if plot:
         ax = plt.gca()
-        for ill, ell in enumerate(wpoles.ells):
+        for ill, ell in enumerate(wpoles2.ells):
             ax.plot(kin, kin * poles[ill], color='k')
-            pole = wpoles.get(ells=ell)
-            ax.plot(pole.coords('k'), pole.coords('k') * pole.value(), color='C1')
             pole = wpoles2.get(ells=ell)
             ax.plot(pole.coords('k'), pole.coords('k') * pole.value(), color='C2')
         plt.show()
@@ -826,6 +825,7 @@ def test_sympy():
 
 
 
+@jax.enable_x64(True)
 def test_sharded_spectrum():
 
     def get_theory(kmax=0.3, dk=0.005):
@@ -887,13 +887,14 @@ def test_sharded_spectrum():
         assert np.allclose(test.value(), read(ref_fn).value())
 
 
+@jax.enable_x64(True)
 def test_pypower():
 
     def get_random_catalog(mattrs, size=int(1e6), seed=42):
         seed = jax.random.key(seed)
         particles = generate_uniform_particles(mattrs, size, seed=seed)
         def sample(key, shape):
-            return jax.random.uniform(key, shape, dtype=mattrs.dtype)
+            return jax.random.uniform(key, shape, dtype=mattrs.rdtype)
         weights = create_sharded_random(sample, seed, shape=particles.size, out_specs=P(*mattrs.sharding_mesh.axis_names))
         return particles.clone(weights=weights)
 
@@ -919,7 +920,8 @@ def test_pypower():
 
         return Particles(allgather(particles.positions), allgather(particles.weights))
 
-    mattrs = MeshAttrs(boxsize=1000., boxcenter=600., meshsize=64)
+    # pypower keeps the Nyquist planes, and here all the modes (complex mesh)
+    mattrs = MeshAttrs(boxsize=1000., boxcenter=600., meshsize=64, dtype='c16', nyquist='keep')
     pattrs = mattrs.clone(boxsize=800.)
     data = get_random_catalog(pattrs, seed=42)
     randoms = get_random_catalog(pattrs, seed=84)
@@ -1017,7 +1019,8 @@ def test_ref():
 
     pkvec = lambda kvec: pk(jnp.sqrt(sum(kk**2 for kk in kvec)))
 
-    with create_sharding_mesh() as sharding_mesh:
+    # Double precision is needed, as some modes lie on the edges of the bins
+    with jax.enable_x64(True), create_sharding_mesh() as sharding_mesh:
         mattrs = MeshAttrs(boxsize=1000., boxcenter=500., meshsize=128)
         #mesh = generate_gaussian_mesh(mattrs, pkvec, seed=(42, 'index'), unitary_amplitude=True)
         size = 128 * 1024
@@ -1035,21 +1038,22 @@ def test_ref():
             return compute(mesh, los=los, bin=bin)
 
         ells = (0, 2, 4)
-        ref = {'x': 21.670490100264796, 'firstpoint': 21.291201853409884, 'endpoint': 21.291201853409884}
+        # the references are for zeroed Nyquist planes
+        ref = {'x': 21.670539616118855, 'firstpoint': 21.291062425751154, 'endpoint': 21.291062425751154}
         bin = BinMesh2SpectrumPoles(mattrs, edges={'step': 4 * mattrs.kfun.min()}, ells=ells)
         result = {}
         for los in ['x', 'firstpoint', 'endpoint']:
             result[los] = run(bin, los).value().std()
-            assert np.allclose(result[los], ref[los])
+            assert np.allclose(result[los], ref[los], atol=0.)
 
-        ref = {('x', None): 5.757059813978167e-05, ('firstpoint', None): 5.551960630086784e-05, ('endpoint', None): 5.551960630086784e-05,
-               ('x', 'bessel'): 5.757059813978167e-05, ('firstpoint', 'bessel'): 5.551960630086784e-05, ('endpoint', 'bessel'): 5.551960630086784e-05}
+        ref = {('x', None): 5.6670221614298105e-05, ('firstpoint', None): 5.6187285238797984e-05, ('endpoint', None): 5.6187285238797984e-05,
+               ('x', 'bessel'): 0.00020923280133520035, ('firstpoint', 'bessel'): 3.788837618996953e-05, ('endpoint', 'bessel'): 3.788837618996953e-05}
         result = {}
         for basis in [None, 'bessel']:
-            bin = BinMesh2CorrelationPoles(mattrs, edges={'step': 4 * mattrs.cellsize.min()}, ells=ells)
+            bin = BinMesh2CorrelationPoles(mattrs, edges={'step': 4 * mattrs.cellsize.min()}, ells=ells, basis=basis)
             for los in ['x', 'firstpoint', 'endpoint']:
                 result[los, basis] = run(bin, los).value().std()
-                assert np.allclose(result[los, basis], ref[los, basis])
+                assert np.allclose(result[los, basis], ref[los, basis], atol=0.)
 
 
 

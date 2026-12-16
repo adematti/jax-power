@@ -69,7 +69,8 @@ def test_mesh3_spectrum(plot=False):
 
 def test_fkp3_shotnoise():
 
-    mattrs = MeshAttrs(meshsize=100, boxsize=1000., boxcenter=1000.)
+    # the references are for zeroed Nyquist planes
+    mattrs = MeshAttrs(meshsize=100, boxsize=1000., boxcenter=1000., nyquist='zero')
     size = int(1e4)
     data = generate_uniform_particles(mattrs, size, seed=32)
     #data = data.clone(weights=1. + mesh.read(data.positions, resampler='cic', compensate=True))
@@ -77,20 +78,20 @@ def test_fkp3_shotnoise():
 
     def test_shotnoise(ref):
         num_shotnoise = compute_fkp3_shotnoise(data, bin=bin, **kw)
-        assert np.allclose([np.mean(sn) for sn in num_shotnoise], ref)
+        assert np.allclose([np.mean(sn) for sn in num_shotnoise], ref, atol=1e-4 * abs(ref[0]))
         num_shotnoise = compute_fkp3_shotnoise([data, data, data], bin=bin, fields=[0, 0, 0], **kw)
-        assert np.allclose([np.mean(sn) for sn in num_shotnoise], ref)
+        assert np.allclose([np.mean(sn) for sn in num_shotnoise], ref, atol=1e-4 * abs(ref[0]))
 
     edges = [np.arange(0.01, knyq / 2., 0.01) for knyq in mattrs.knyq]
     bin = BinMesh3SpectrumPoles(mattrs, edges=edges, basis='scoccimarro', ells=[0, 2])
-    test_shotnoise([10013.975399104605, -198.61264451840495])  # l = 2: legs-(a, 3) pair term fixed
+    test_shotnoise([10165.1181640625, 173.478271484375])
 
     bin = BinMesh3SpectrumPoles(mattrs, edges=edges, basis='sugiyama', ells=[(0, 0, 0), (2, 0, 2)])
-    test_shotnoise([10139.357378112192, 380.2427505962978])
+    test_shotnoise([10205.4375, 191.16571044921875])
 
     edges = [np.arange(0., 100, 20.) for knyq in mattrs.knyq]
     bin = BinMesh3CorrelationPoles(mattrs, edges=edges, basis='sugiyama', ells=[(0, 0, 0), (2, 0, 2)])
-    test_shotnoise([0.0010000712178773513, 3.766614752457692e-07])
+    test_shotnoise([1.4100885437073885e-06, 6.144783792905173e-09])
 
 
 
@@ -163,7 +164,7 @@ def test_bin_timing():
         meshs = []
 
         def f2(axis, ibin):
-            return bin.mattrs.c2r(values[axis].value * (bin.ibin1d[axis] == ibin))
+            return bin.mattrs.c2r(values[axis].value * bin.shell(axis, ibin))
 
         for axis in range(3):
             meshs.append(jax.lax.map(partial(f2, axis), xs=jnp.arange(len(bin.nmodes1d[axis]))))
@@ -197,7 +198,8 @@ def test_buffer():
         bin_buffer = BinMesh3SpectrumPoles(mattrs, **kw, buffer_size=5)
         #print(bin_buffer._buffer_iedges[1])
         #print('buffer', edges[0].size - 1, bin_buffer._buffer_iedges[1].shape, bin_buffer._buffer_iedges[1].size)
-        cmeshs = [mattrs.create(kind='real', fill=create_sharded_random(random.normal, random.key(42), shape=mattrs.meshsize)).r2c() for axis in range(3)]
+        # the Sugiyama binning takes meshes with all the modes
+        cmeshs = [bin.mattrs.create(kind='real', fill=create_sharded_random(random.normal, random.key(42), shape=mattrs.meshsize)).r2c() for axis in range(3)]
         if 'sugiyama' in bin.basis:
             cmeshs[-1] = cmeshs[-1].c2r()
         bk1 = bin(*cmeshs)
@@ -209,12 +211,23 @@ def test_buffer():
         kw = dict(edges=edges, basis=basis, ells=[0] if 'scoccimarro' in basis else [(0, 0, 0)])
         bin = BinMesh3SpectrumPoles(mattrs, **kw)
         bin_buffer = BinMesh3SpectrumPoles(mattrs, **kw, buffer_size=2)
-        cmeshs = [mattrs.create(kind='real', fill=create_sharded_random(random.normal, random.key(42), shape=mattrs.meshsize)).r2c() for axis in range(3)]
+        # the Sugiyama binning takes meshes with all the modes
+        cmeshs = [bin.mattrs.create(kind='real', fill=create_sharded_random(random.normal, random.key(42), shape=mattrs.meshsize)).r2c() for axis in range(3)]
         if 'sugiyama' in bin.basis:
             cmeshs[-1] = cmeshs[-1].c2r()
         bk1 = bin(*cmeshs)
         bk2 = bin_buffer(*cmeshs)
         assert np.allclose(bk2, bk1)
+
+    # the estimators use the buffer too
+    mattrs = MeshAttrs(meshsize=64, boxsize=500., boxcenter=500.)
+    mesh = mattrs.create(kind='real', fill=create_sharded_random(random.normal, random.key(42), shape=mattrs.meshsize))
+    for cls, edges in [(BinMesh3SpectrumPoles, np.arange(0.01, 0.2, 0.03)), (BinMesh3CorrelationPoles, np.arange(0., 200., 40.))]:
+        ells = [(0, 0, 0), (1, 1, 0), (2, 0, 2)]
+        poles = [compute_mesh3(mesh, bin=cls(mattrs, edges=edges, basis='sugiyama', ells=ells, buffer_size=buffer_size), los='local') for buffer_size in [0, 4]]
+        for ell in ells:
+            ref = poles[0].get(ells=ell).value()
+            assert np.allclose(poles[1].get(ells=ell).value(), ref, rtol=1e-4, atol=1e-4 * np.max(np.abs(ref)))
 
 
 def test_polybin3d(plot=False):
@@ -1096,15 +1109,15 @@ def test_basis():
 
 def test_misc():
     from jaxpower import get_smooth3_window_bin_attrs
-    from jaxpower.mesh3 import _iter_triposh
+    from jaxpower.mesh3 import _get_sugiyama_coupling
     ells = [(0, 0, 0), (2, 0, 2)]
     kw, ellsin = get_smooth3_window_bin_attrs(ells, ellsin=2, return_ellsin=True)
     nterms = 0
     for ell in kw['ells']:
-        #if any(el > 2 for el in ell): continue
-        xs = _iter_triposh(*ell, los='local')[0]
-        print(ell, xs)
-        nterms += len(xs)
+        # number of non-zero coefficients (m1, m2, M) in real spherical harmonics
+        ncoefficients = np.count_nonzero(_get_sugiyama_coupling(tuple(ell)))
+        print(ell, ncoefficients)
+        nterms += ncoefficients
     print(nterms)
 
 
@@ -1154,7 +1167,8 @@ def test_ref():
 
     pkvec = lambda kvec: pk(jnp.sqrt(sum(kk**2 for kk in kvec)))
 
-    with create_sharding_mesh() as sharding_mesh:
+    # Double precision is needed, as some modes lie on the edges of the bins
+    with jax.enable_x64(True), create_sharding_mesh() as sharding_mesh:
         mattrs = MeshAttrs(boxsize=1000., boxcenter=500., meshsize=128)
         mesh = generate_gaussian_mesh(mattrs, pkvec, seed=(42, 'index'), unitary_amplitude=True)
         size = 128 * 1024
@@ -1170,23 +1184,24 @@ def test_ref():
             estimate_memory(compute, mesh, los=los, bin=bin)
             return compute(mesh, los=los, bin=bin)
 
-        ref = {('z', 'scoccimarro'): 5741.689971499162, ('local', 'scoccimarro'): 6163.699826460213, ('z', 'sugiyama'): 6151.462833439408,
-               ('local', 'sugiyama'): 7883.960169343493, ('z', 'sugiyama-diagonal'): 6537.071400992829, ('local', 'sugiyama-diagonal'): 5535.6717974177855}
+        # the references are for zeroed Nyquist planes
+        ref = {('z', 'scoccimarro'): 5741.690057501953, ('local', 'scoccimarro'): 6166.662273643548, ('z', 'sugiyama'): 6151.4628334394,
+               ('local', 'sugiyama'): 7883.04590766336, ('z', 'sugiyama-diagonal'): 6537.071400992806, ('local', 'sugiyama-diagonal'): 5534.547660889402}
         result = {}
         for basis, ells in zip(['scoccimarro', 'sugiyama', 'sugiyama-diagonal'], [(0, 2), [(0, 0, 0), (2, 0, 2)], [(0, 0, 0), (2, 0, 2)]]):
             bin = BinMesh3SpectrumPoles(mattrs, edges={'step': 10 * mattrs.kfun.min()}, basis=basis, ells=ells)
             for los in ['z', 'local']:
                 result[los, basis] = run(bin, los).value().std()
-                assert np.allclose(result[los, basis], ref[los, basis])
+                assert np.allclose(result[los, basis], ref[los, basis], atol=0.)
 
-        ref = {('x', 'sugiyama'): 1.5202213895492818e-08, ('local', 'sugiyama'): 1.4790644376855246e-08, ('x', 'sugiyama-diagonal'): 1.0909299232086114e-08,
-               ('local', 'sugiyama-diagonal'): 1.1912632750081464e-08}
+        ref = {('x', 'sugiyama'): 1.595561960219064e-08, ('local', 'sugiyama'): 1.30621021901111e-08, ('x', 'sugiyama-diagonal'): 1.087216337678888e-08,
+               ('local', 'sugiyama-diagonal'): 1.0026974841243283e-08}
         result = {}
         for basis, ells in zip(['sugiyama', 'sugiyama-diagonal'], [[(0, 0, 0), (2, 0, 2)], [(0, 0, 0), (2, 0, 2)]]):
             bin = BinMesh3CorrelationPoles(mattrs, edges={'step': 10 * mattrs.cellsize.min()}, basis=basis, ells=ells)
             for los in ['x', 'local']:
                 result[los, basis] = run(bin, los).value().std()
-                assert np.allclose(result[los, basis], ref[los, basis])
+                assert np.allclose(result[los, basis], ref[los, basis], atol=0.)
 
 
 

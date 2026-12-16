@@ -10,11 +10,11 @@ import jax
 from jax import numpy as jnp
 from dataclasses import dataclass
 
-from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, get_sharding_mesh, _get_hermitian_weights, _find_unique_edges, _get_bin_attrs, _bincount,
+from .mesh import (BaseMeshField, MeshAttrs, RealMeshField, ComplexMeshField, ParticleField, FKPField, staticarray, get_sharding_mesh, BinMeshNorm, _is_same_spacing, _get_nyquist_mask,
 compute_normalization, compute_box_normalization, split_particles, __format_meshes, _gather_mpi, get_mpicomm)
-from .mesh2 import _get_los_vector
+from .mesh2 import _get_los_vector, _get_smooth_window_flags, _get_window_quadrature_nodes
 from .types import Mesh3SpectrumPole, Mesh3SpectrumPoles, Mesh3CorrelationPole, Mesh3CorrelationPoles, ObservableLeaf, ObservableTree, WindowMatrix
-from .utils import real_gaunt, get_legendre, get_spherical_jn, get_Ylm, get_Ylm_all, wigner_3j, wigner_9j, register_pytree_dataclass
+from .utils import real_gaunt, get_legendre, get_spherical_jn, get_spherical_jn_tophat_integral, get_Ylm, get_Ylm_all, wigner_3j, wigner_9j, register_pytree_dataclass, matrix_linear_interp
 
 
 prod = partial(functools.reduce, operator.mul)
@@ -56,54 +56,22 @@ def _make_edges3(kind, mattrs, edges, ells, basis='scoccimarro', batch_size=None
                 mask &= eval(c, {'np': np, 'jnp': jnp}, d)
             return mask
 
-    wmodes = None
-    if kind == 'complex':
-        vec = mattrs.kcoords(kind='separation', sparse=True)
-        vec0 = mattrs.kfun.min()
-        if mattrs.is_hermitian:
-            wmodes = _get_hermitian_weights(vec, mattrs.meshsize, sharding_mesh=None)
-    else:
-        vec = mattrs.xcoords(kind='separation', sparse=True)
-        vec0 = mattrs.cellsize.min()
+    vec0 = (mattrs.kfun if kind == 'complex' else mattrs.cellsize).min()
     vecmax = vec0 * np.min(mattrs.meshsize) / 2.
-    #print(vecmax)
 
     if edges is None:
         edges = {}
     if not isinstance(edges, (tuple, list)):
         edges = [edges] * ndim
-    edges = list(edges)
-    for iedge, edge in enumerate(edges):
-        if isinstance(edge, dict):
-            step = edge.get('step', None)
-            if step is None:
-                edge = _find_unique_edges(vec, vec0, xmin=edge.get('min', 0.), xmax=edge.get('max', np.inf))
-            else:
-                edge = np.arange(edge.get('min', 0.), edge.get('max', vecmax), step)
-        else:
-            edge = np.asarray(edge)
-        if edge.ndim == 2:
-            assert np.allclose(edge[1:, 0], edge[:-1, 1])
-            edge = np.append(edge[:, 0], edge[-1, 1])
-        edges[iedge] = edge
-
     ells = _format_ells(ells, basis=basis)
 
-    coords = jnp.sqrt(sum(xx**2 for xx in vec))
-    ibin1d, nmodes1d, xavg1d, edges1d = [], [], [], []
-    for edge in edges[:ndim]:
-        ib, nm, x = _get_bin_attrs(coords, edge, wmodes, ravel=False)
-        ib = ib - 1
-        x /= nm
-        ibin1d.append(ib)
-        nmodes1d.append(nm)
-        xavg1d.append(x)
-        edges1d.append(jnp.column_stack([edge[:-1], edge[1:]]))
-    edges1d = edges1d + [edges1d[-1]] * (ndim - len(edges1d))
-    ibin1d = ibin1d + [ibin1d[-1]] * (ndim - len(ibin1d))
-    nmodes1d = nmodes1d + [nmodes1d[-1]] * (ndim - len(nmodes1d))
+    # the binning of the norm of the modes of each leg
+    bins1d = [BinMeshNorm(mattrs, edges=edge, kind=kind) for edge in list(edges)[:ndim]]
+    bins1d = tuple(bins1d + [bins1d[-1]] * (ndim - len(bins1d)))
+    edges1d = [jnp.column_stack([bin.edges[:-1], bin.edges[1:]]) for bin in bins1d]
+    nmodes1d = [bin.nmodes for bin in bins1d]
+    xavg1d = [bin.xavg for bin in bins1d]
     iedges1d = [jnp.arange(len(xx)) for xx in nmodes1d]
-    xavg1d = xavg1d + [xavg1d[-1]] * (ndim - len(xavg1d))
 
     def _cproduct(array):
         grid = jnp.meshgrid(*array, sparse=False, indexing='ij')
@@ -173,7 +141,7 @@ def _make_edges3(kind, mattrs, edges, ells, basis='scoccimarro', batch_size=None
     else:
         _buffer_iedges = None
 
-    return dict(edges=edges, ibin1d=tuple(ibin1d), edges1d=tuple(edges1d), nmodes1d=tuple(nmodes1d), xavg1d=tuple(xavg1d), nmodes=nmodes, xavg=xavg, wmodes=wmodes, mattrs=mattrs, basis=basis, batch_size=batch_size, buffer_size=buffer_size, _iedges=iedges, _buffer_iedges=_buffer_iedges, ells=ells)
+    return dict(edges=edges, bins1d=bins1d, edges1d=tuple(edges1d), nmodes1d=tuple(nmodes1d), xavg1d=tuple(xavg1d), nmodes=nmodes, xavg=xavg, mattrs=mattrs, basis=basis, batch_size=batch_size, buffer_size=buffer_size, _iedges=iedges, _buffer_iedges=_buffer_iedges, ells=ells)
 
 
 @partial(register_pytree_dataclass, meta_fields=['basis', 'batch_size', 'buffer_size', 'ells'])
@@ -202,10 +170,9 @@ class BinMesh3SpectrumPoles(object):
     nmodes1d: jax.Array = None
     edges1d: tuple = None
     xavg1d: tuple = None
-    ibin1d: tuple = None
+    bins1d: tuple = None
     nmodes: jax.Array = None
     xavg: jax.Array = None
-    wmodes: jax.Array = None
     _iedges: jax.Array = None
     _buffer_iedges: tuple = None
     mattrs: MeshAttrs = None
@@ -213,6 +180,7 @@ class BinMesh3SpectrumPoles(object):
     batch_size: int = 1
     buffer_size: int = 0
     ells: tuple = None
+    _kind = 'complex'  # binned coordinates: wavevectors
 
     def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, ells=0, basis='sugiyama', batch_size=None, buffer_size=0, mask_edges=None):
         if not isinstance(mattrs, MeshAttrs):
@@ -227,7 +195,7 @@ class BinMesh3SpectrumPoles(object):
             #symfactor = jnp.where((xmid[1] == xmid[0]) & (xmid[2] == xmid[0]), 6, symfactor)
 
             def bin(axis, ibin):
-                return mattrs.c2r(self.ibin1d[axis] == ibin)
+                return mattrs.c2r(self.shell(axis, ibin))
 
             def reduce(meshes):
                 return prod(meshes).sum()
@@ -235,6 +203,14 @@ class BinMesh3SpectrumPoles(object):
             nmodes = self.bin_reduce_meshs(bin, reduce) * self.mattrs.meshsize.prod(dtype=self.mattrs.rdtype)**2
             nmodes = [nmodes] * len(ells)
             self.__dict__.update(nmodes=nmodes)
+
+    def shell(self, axis, ibin):
+        """Mask of the modes of 1d bin ``ibin`` on leg ``axis``."""
+        return self.bins1d[axis].shell(ibin)
+
+    def sum1d(self, mesh, axis):
+        """Sum of the mesh over the modes of each 1d bin of leg ``axis``, counting the conjugate modes the rfft does not store."""
+        return self.bins1d[axis].sum(mesh)
 
     def bin_reduce_meshs(self, bin, reduce):
         """
@@ -282,28 +258,70 @@ class BinMesh3SpectrumPoles(object):
         Parameters
         ----------
         meshes : array-like or BaseMeshField
-            Input meshes.
+            Input meshes. In the Scoccimarro basis, the last one may be a list of meshes (e.g. one per multipole),
+            each binned with the same first two.
         remove_zero : bool, optional
             Whether to remove the zero mode.
 
         Returns
         -------
         binned : array-like
+            Binned values, of shape ``(nbins,)``, or ``(nbins, len(meshes[-1]))`` for a list of last meshes.
         """
-        values = []
         ndim = 3 if 'scoccimarro' in self.basis else 2
         norm = self.mattrs.meshsize.prod(dtype=self.mattrs.rdtype)**2
-        for imesh, mesh in enumerate(meshes):
+
+        def get_value(mesh, imesh):
             value = mesh.value if isinstance(mesh, BaseMeshField) else mesh
             if remove_zero:
                 if imesh < ndim:  # 0, 1 for sugiyama, 0, 1, 2 for scoccimaro
                     value = value.at[(0,) * value.ndim].set(0.)
                 else:
                     value = value - jnp.mean(value)
-            values.append(value)
+            return value
+
+        values = [get_value(mesh, imesh) for imesh, mesh in enumerate(meshes[:2])]
 
         def bin(axis, ibin):
-            return self.mattrs.c2r(values[axis] * (self.ibin1d[axis] == ibin))
+            return self.mattrs.c2r(values[axis] * self.shell(axis, ibin))
+
+        if 'scoccimarro' in self.basis and isinstance(meshes[-1], (tuple, list)):
+            # Several last legs (e.g. one per multipole): the first two are transformed once per bin and shared, the last ones in turn
+            lasts = [get_value(mesh, 2) for mesh in meshes[-1]]
+
+            def bin_last(value, ibin):
+                return self.mattrs.c2r(value * self.shell(2, ibin))
+
+            if self._buffer_iedges is None:
+
+                def f(ibin):
+                    product, toret, previous = bin(0, ibin[0]) * bin(1, ibin[1]), [], None
+                    for ilast in range(len(lasts)):
+                        # one last leg at a time: through the barrier, it waits for the previous one (else XLA may run them all at once).
+                        # Its outputs serve this leg only: fed to the next barrier, they would chain the barriers, which the GPU compiler
+                        # walks in exponential time.
+                        (product_, lasts_), previous = jax.lax.optimization_barrier(((product, lasts), previous))
+                        toret.append((product_ * bin_last(lasts_[ilast], ibin[2])).sum())
+                        previous = toret[-1]
+                    return jnp.stack(toret)
+
+                return jax.lax.map(f, self._iedges, batch_size=self.batch_size) * norm
+
+            def f(args):
+                iedges, uiedges = args
+                binned = [jax.lax.map(partial(bin, axis), uiedges[axis], batch_size=self.batch_size) for axis in range(2)]
+                toret, previous = [], None
+                for ilast in range(len(lasts)):
+                    # one last leg at a time, so that one buffer of them only is kept in memory; the barrier's outputs serve this leg only
+                    (binned_, lasts_), previous = jax.lax.optimization_barrier(((binned, lasts), previous))
+                    binned_last = jax.lax.map(partial(bin_last, lasts_[ilast]), uiedges[2], batch_size=self.batch_size)
+                    toret.append(jax.lax.map(lambda index: (binned_[0][index[0]] * binned_[1][index[1]] * binned_last[index[2]]).sum(), iedges))
+                    previous = toret[-1]
+                return jnp.stack(toret, axis=-1)
+
+            return jax.lax.map(f, self._buffer_iedges[:2]).reshape(-1, len(lasts))[self._buffer_iedges[2]] * norm
+
+        values.append(get_value(meshes[2], 2))
 
         def reduce(meshes):
             return prod(meshes, 1. if 'scoccimarro' in self.basis else values[2]).sum()
@@ -312,7 +330,7 @@ class BinMesh3SpectrumPoles(object):
 
 
 
-@partial(register_pytree_dataclass, meta_fields=['basis', 'batch_size', 'buffer_size', 'ells', 'klimit'])
+@partial(register_pytree_dataclass, meta_fields=['basis', 'batch_size', 'buffer_size', 'ells', 'klimit', 'bin_average'])
 @dataclass(init=False, frozen=True)
 class BinMesh3CorrelationPoles(object):
     """
@@ -332,16 +350,20 @@ class BinMesh3CorrelationPoles(object):
         Batch size for JAX mapping.
     buffer_size : int, optional
         Buffer size for chunked binning: number of meshes that van be kept into memory.
+    klimit : tuple, bool, optional
+        Range of wavevectors (kmin, kmax); ``True`` for all those below the Nyquist frequency.
+    bin_average : bool, default=False
+        Whether to average j_ell(k s) over each bin, rather than take it at its mean separation ``xavg1d``. Use it to measure the 3PCF of
+        data in bins wider than a cell, such that :func:`compute_fkp3_shotnoise` applies. Available up to ``ell = 8``.
     """
 
     edges: jax.Array = None
     nmodes1d: jax.Array = None
     edges1d: tuple = None
     xavg1d: tuple = None
-    ibin1d: tuple = None
+    bins1d: tuple = None
     nmodes: jax.Array = None
     xavg: jax.Array = None
-    wmodes: jax.Array = None
     _iedges: jax.Array = None
     _buffer_iedges: tuple = None
     nmodes1d: jax.Array = None
@@ -351,16 +373,48 @@ class BinMesh3CorrelationPoles(object):
     buffer_size: int = 0
     ells: tuple = None
     klimit: tuple = None
+    bin_average: bool = False
+    _kind = 'real'  # binned coordinates: separations
 
-    def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, ells=0, basis='sugiyama', batch_size=None, buffer_size=0, mask_edges=None, klimit=None):
+    def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges: staticarray | dict | None=None, ells=0, basis='sugiyama', batch_size=None, buffer_size=0, mask_edges=None, klimit=None, bin_average: bool=False):
         if not isinstance(mattrs, MeshAttrs):
             mattrs = mattrs.attrs
         kw = _make_edges3('real', mattrs, edges, ells, basis=basis, batch_size=batch_size, buffer_size=buffer_size, mask_edges=mask_edges)
         self.__dict__.update(kw)
         if isinstance(klimit, bool) and klimit: klimit = (0, mattrs.knyq.min())
-        self.__dict__.update(klimit=klimit)
+        self.__dict__.update(klimit=klimit, bin_average=bin_average)
 
     bin_reduce_meshs = BinMesh3SpectrumPoles.bin_reduce_meshs
+    shell = BinMesh3SpectrumPoles.shell
+    sum1d = BinMesh3SpectrumPoles.sum1d
+
+    def radial(self, axis, ell, ibin, mattrs):
+        """
+        Return the radial kernel of a leg in Fourier space: the spherical Bessel function at the mean separation of the bin, or averaged
+        over the bin (``bin_average``), within ``klimit``.
+
+        Parameters
+        ----------
+        axis : int
+            Leg, 0 or 1.
+        ell : int
+            Multipole of the leg.
+        ibin : int
+            Bin of the leg.
+        mattrs : MeshAttrs
+            Mesh attributes of the leg, which set the layout of the wavevectors.
+
+        Returns
+        -------
+        kernel : jax.Array
+        """
+        knorm = jnp.sqrt(sum(kk**2 for kk in mattrs.kcoords(sparse=True)))
+        if self.bin_average: kernel = get_spherical_jn_tophat_integral(ell, norm=True)(knorm, self.edges1d[axis][ibin])[..., 0]
+        else: kernel = get_spherical_jn(ell)(knorm * self.xavg1d[axis][ibin])
+        # no Nyquist planes, where odd harmonics are not defined (see _get_nyquist_mask)
+        kernel *= _get_nyquist_mask(mattrs)
+        if self.klimit is not None: kernel *= (knorm >= self.klimit[0]) * (knorm < self.klimit[1])
+        return kernel
 
     def __call__(self, *meshes, ell=(0, 0, 0), remove_zero=False):
         """
@@ -381,8 +435,6 @@ class BinMesh3CorrelationPoles(object):
         ndim = 2
         ell = ell[:2]
         norm = (1j)**sum(ell) / self.mattrs.cellsize.prod()**2
-        knorm = jnp.sqrt(sum(kk**2 for kk in self.mattrs.kcoords(sparse=True)))
-        jns = [get_spherical_jn(ell) for ell in ell]
 
         for imesh, mesh in enumerate(meshes):
             value = mesh.value if isinstance(mesh, BaseMeshField) else mesh
@@ -394,10 +446,7 @@ class BinMesh3CorrelationPoles(object):
             values.append(value)
 
         def bin(axis, ibin):
-            x = knorm * self.xavg1d[axis][ibin]
-            jn = jns[axis](x)
-            if self.klimit is not None: jn *= (knorm >= self.klimit[0]) * (knorm < self.klimit[1])
-            return self.mattrs.c2r(values[axis] * jn)
+            return self.mattrs.c2r(values[axis] * self.radial(axis, ell[axis], ibin, self.mattrs))
 
         def reduce(meshes):
             return prod(meshes, values[2]).sum()
@@ -441,36 +490,34 @@ def _format_los(los, ndim=3):
     return los, vlos
 
 
-def _iter_triposh(*ells, los='local'):
-    """Iterate over allowed m combinations for Gaunt coefficients."""
-    ell1, ell2, ell3 = ells
-    ms = [np.arange(-ell, ell + 1) for ell in ells]
-    if los == 'z':
-        ms[-1] = [0]
-    toret, acc = [], []
-    for m1, m2, m3 in itertools.product(*ms):
-        # In https://arxiv.org/pdf/1803.02132, the total coefficient is
-        # H(ell1 ell2, L) wigner_3j(ell1, ell2, L, m1, m2, M) (2ell1 + 1) (2ell2 + 1) (2L + 1)
-        # i.e. (2ell1 + 1) (2ell2 + 1) (2L + 1) wigner_3j(ell1, ell2, L, 0, 0, 0) wigner_3j(ell1 ell2 L, m1, m2, M)
-        # Gaunt below is:
-        # sqrt((2ell1 + 1) (2ell2 + 1) (2L + 1) / 4pi) wigner_3j(ell1, ell2, L, 0, 0, 0) wigner_3j(ell1 ell2 L, m1, m2, M)
-        # The ratio between the 2 is compensated by our definition of Spherical Harmonics, which includes coefficents sqrt((2ell + 1) / 4 pi)
-        #gaunt = real_gaunt((ell1, im1), (ell2, im2), (ell3, im3))
-        gaunt = (2 * ell1 + 1) * (2 * ell2 + 1) * (2 * ell3 + 1) * wigner_3j(ell1, ell2, ell3, 0, 0, 0) * wigner_3j(ell1, ell2, ell3, m1, m2, m3)
-        if abs(gaunt) < 1e-7:
-            continue
-        sym = 0.
-        neg = (-m1, -m2, -m3)
-        if neg in acc:
-            idx = acc.index(neg)
-            toret[idx][-1] = (-1)**ell3
-            continue
-        toret.append([m1 + ell1, m2 + ell2, m3 + ell3, gaunt, sym])  # m indexing starting from 0
-        acc.append(toret[-1][:3])
-    if toret:
-        return [np.array(xx) for xx in zip(*toret)]
-    return [np.zeros((0,), dtype=int) for _ in range(5)]
+@functools.lru_cache(maxsize=None)
+def _get_sugiyama_coupling(ells):
+    r"""
+    Return the coefficients of a Sugiyama multipole in real spherical harmonics.
 
+    Parameters
+    ----------
+    ells : tuple
+        Multipole (ell1, ell2, L).
+
+    Returns
+    -------
+    coupling : np.ndarray
+        Real coefficients :math:`R_{m_1 m_2 M}` (indices from 0), such that :math:`\sum_{m} \mathcal{G}_{m} Y^\ast_{\ell_1 m_1} Y^\ast_{\ell_2 m_2} Y^\ast_{L M}
+        = \sum_{m} R_{m} Y^{r}_{\ell_1 m_1} Y^{r}_{\ell_2 m_2} Y^{r}_{L M}`, with
+        :math:`\mathcal{G}_{m} = (2 \ell_1 + 1) (2 \ell_2 + 1) (2 L + 1) \begin{pmatrix} \ell_1 & \ell_2 & L \\ 0 & 0 & 0 \end{pmatrix}
+        \begin{pmatrix} \ell_1 & \ell_2 & L \\ m_1 & m_2 & M \end{pmatrix}` (eq. 45 of https://arxiv.org/pdf/1803.02132), summed over all
+        :math:`m`, and :math:`Y^{r}` the real spherical harmonics:
+        :math:`R_{m} = \sqrt{4 \pi (2 \ell_1 + 1) (2 \ell_2 + 1) (2 L + 1)}\, G^{r}_{m}`, with :math:`G^{r}` the real Gaunt coefficients
+        (:func:`utils.real_gaunt`).
+    """
+    # G_m is sqrt(4 pi (2 ell1 + 1) (2 ell2 + 1) (2 L + 1)) times the complex Gaunt coefficient int Y_l1m1 Y_l2m2 Y_LM. By the addition theorem,
+    # sum_m Y_lm(n) conj(Y_lm(x)) = (2 ell + 1) / (4 pi) L_ell(n.x) in any orthonormal basis of the multipole, so the sum over m is the same
+    # with the real harmonics and the real Gaunt coefficients
+    ell1, ell2, ell3 = ells
+    prefactor = np.sqrt(4. * np.pi * (2 * ell1 + 1) * (2 * ell2 + 1) * (2 * ell3 + 1))
+    return prefactor * np.array([[[real_gaunt((ell1, m1), (ell2, m2), (ell3, m3)) for m3 in range(-ell3, ell3 + 1)]
+                                  for m2 in range(-ell2, ell2 + 1)] for m1 in range(-ell1, ell1 + 1)])
 
 
 def compute_mesh3(*meshes: RealMeshField | ComplexMeshField, bin: BinMesh3SpectrumPoles | BinMesh3CorrelationPoles=None, los: str | np.ndarray='z'):
@@ -507,6 +554,107 @@ def compute_mesh3(*meshes: RealMeshField | ComplexMeshField, bin: BinMesh3Spectr
 
 
 
+def _compute_mesh3_sugiyama_poles(meshes, fields, bin, radial, vlos=None):
+    r"""
+    Compute the Sugiyama multipoles of real meshes in real spherical harmonics, before normalization.
+
+    With the real spherical harmonics, each leg field :math:`\mathrm{IFFT}[\delta(k) Y_{\ell m}(\hat{k}) K_{\ell b}(k)]` is real
+    (up to :math:`i` for odd :math:`\ell`).
+
+    Parameters
+    ----------
+    meshes : list
+        The three meshes (real or complex fields), real fields.
+    fields : tuple
+        Field identifiers of the meshes.
+    bin : BinMesh3SpectrumPoles, BinMesh3CorrelationPoles
+        Binning operator.
+    radial : Callable
+        Radial kernel :math:`K_{\ell b}(k)` of a leg on these meshes, as ``radial(leg, ell, ibin)``. It is the shell mask of bin ``ibin``
+        (bispectrum), or the spherical Bessel function at the separation of bin ``ibin`` (3PCF).
+    vlos : array-like, default=None
+        Global line of sight, or ``None`` for the local one.
+
+    Returns
+    -------
+    num : list
+        For each multipole, :math:`\sum_m \mathcal{G}_m \sum_x A_{\ell_1 m_1}(x) A_{\ell_2 m_2}(x) Y^\ast_{L M} \delta(x)` in each bin,
+        with :math:`A_{\ell m} = \mathrm{IFFT}[\delta(k) Y^\ast_{\ell m}(\hat{k}) K_{\ell b}(k)]` and :math:`\mathcal{G}` the coefficients
+        of :func:`_get_sugiyama_coupling`, computed in real spherical harmonics.
+    """
+    mattrs = meshes[0].attrs
+    ells = bin.ells
+    kvec, xvec = mattrs.kcoords(sparse=True), mattrs.rcoords(sparse=True)
+    # a global line of sight in the mesh precision, which a float64 vector would promote
+    los = xvec if vlos is None else tuple(jnp.asarray(component, dtype=mattrs.rdtype) for component in vlos)
+    couplings = [_get_sugiyama_coupling(tuple(ell)) for ell in ells]
+    phases = np.array([1j**(ell[0] % 2 + ell[1] % 2) for ell in ells])  # the odd legs are i times a real field
+    # Fourier fields of the first two legs, real field of the third
+    cvalues = [(mesh if isinstance(mesh, ComplexMeshField) else mesh.r2c()).value for mesh in meshes[:2]]
+    if fields[1] == fields[0]: cvalues[1] = cvalues[0]
+    rvalue = (meshes[2] if isinstance(meshes[2], RealMeshField) else meshes[2].c2r()).value
+    # Products of leg fields needed, as ((ell1, m1), (ell2, m2)) with m from 0
+    pairs = {((ell[0], m1), (ell[1], m2)) for ell, coupling in zip(ells, couplings) for m1, m2 in np.argwhere(np.any(coupling, axis=-1)).tolist()}
+    keys = [sorted({pair[leg] for pair in pairs}) for leg in range(2)]
+    # The field of the outer leg, the one with the fewest fields, is kept for all its products. That of the inner leg is transformed for each product
+    outer, inner = (0, 1) if len(keys[0]) < len(keys[1]) else (1, 0)
+    pairs = sorted(pairs, key=lambda pair: pair[outer])
+    shared = 'diagonal' in bin.basis and fields[0] == fields[1]  # the two legs have the same fields
+    products = dict(index=np.arange(len(pairs)),
+                    outer=np.array([keys[outer].index(pair[outer]) for pair in pairs]),
+                    inner=np.array([keys[inner].index(pair[inner]) for pair in pairs]),
+                    new=np.array([ipair == 0 or pair[outer] != pairs[ipair - 1][outer] for ipair, pair in enumerate(pairs)]),
+                    same=np.array([shared and pair[0] == pair[1] for pair in pairs]))
+
+    def f(ibins, indices=None):
+        # Without buffer, ibins is the bin of each leg, (2,). With a buffer, it holds the bins of each leg in memory, (2, buffer_size): each field
+        # is transformed once for all the bins of the other leg, and indices, (npairs, 2), gives the positions in ibins of the pairs to compute
+
+        def get_field(leg, ikey):
+            # IFFT[delta(k) Y_lm(k^) K(k)], times -i for odd ell, so that it is real
+            def get_value(key, ibin):
+                ell, m = key
+                return cvalues[leg] * get_Ylm(ell, m - ell, reduced=True, real=True)(*kvec) * radial(leg, ell, ibin) * (-1j)**(ell % 2)
+
+            def transform(ibin):
+                return mattrs.c2r(jax.lax.switch(ikey, [partial(get_value, key) for key in keys[leg]], ibin))
+
+            return transform(ibins[leg]) if indices is None else jax.lax.map(transform, ibins[leg], batch_size=bin.batch_size)
+
+        def add_product(pair, num, outer_field, inner_field):
+            # Add sum_x A_{l1 m1}(x) A_{l2 m2}(x) sum_M R[m1, m2, M] Y_LM(x^) delta(x) to each multipole with these legs (Y_LM(los) for a global line of sight)
+            (ell1, m1), (ell2, m2) = pair
+            for ill, (ell, coupling) in enumerate(zip(ells, couplings)):
+                if tuple(ell[:2]) != (ell1, ell2) or not np.any(coupling[m1, m2]): continue
+                angular = sum(coupling[m1, m2, m3] * get_Ylm(ell[2], m3 - ell[2], reduced=True, real=True)(*los) for m3 in np.flatnonzero(coupling[m1, m2]).tolist())
+                if indices is None: value = jnp.sum(outer_field * inner_field * rvalue * angular)
+                else: value = jax.lax.map(lambda index: jnp.sum(outer_field[index[outer]] * inner_field[index[inner]] * rvalue * angular), indices)
+                num = num.at[ill].add(value)
+            return num
+
+        # A scan, rather than a Python loop, so that one product is computed at a time: a single field of each leg is in memory
+        @jax.checkpoint
+        def step(carry, product):
+            num, outer_field = carry
+            outer_field = jax.lax.cond(product['new'], lambda: get_field(outer, product['outer']), lambda: outer_field)
+            if shared:
+                inner_field = jax.lax.cond(product['same'], lambda: outer_field, lambda: get_field(inner, product['inner']))
+            else:
+                inner_field = get_field(inner, product['inner'])
+            return (jax.lax.switch(product['index'], [partial(add_product, pair) for pair in pairs], num, outer_field, inner_field), outer_field), None
+
+        # the sums are accumulated in double precision if available
+        init = jnp.zeros((len(ells),) + (() if indices is None else indices.shape[:1])), jnp.zeros(ibins.shape[1:] + rvalue.shape, dtype=rvalue.dtype)
+        return (jax.lax.scan(step, init, xs=products)[0][0].T * phases).astype(mattrs.cdtype)
+
+    if bin._buffer_iedges is None:
+        num = jax.lax.map(f, bin._iedges, batch_size=bin.batch_size)  # (nbins, nells)
+    else:
+        indices, ibins, sort = bin._buffer_iedges
+        num = jax.lax.map(lambda block: f(*block), (ibins, indices)).reshape(-1, len(ells))[sort]
+    return list(num.T)
+
+
 def compute_mesh3_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMesh3SpectrumPoles=None, los: str | np.ndarray='x'):
     """
     Compute the bispectrum multipoles from mesh.
@@ -535,9 +683,8 @@ def compute_mesh3_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
     meshes, fields = _format_meshes(*meshes)
     rdtype = meshes[0].real.dtype
     mattrs = meshes[0].attrs
-    if 'sugiyama' in bin.basis:
-        mattrs = mattrs.clone(dtype=mattrs.cdtype)
-    meshes = [mesh.clone(attrs=mattrs) for mesh in meshes]
+    if 'sugiyama' in bin.basis and not mattrs.is_real:
+        raise NotImplementedError('the Sugiyama basis is computed in real spherical harmonics, for fields real in configuration space')
     norm = mattrs.meshsize.prod(dtype=rdtype) / jnp.prod(mattrs.cellsize, dtype=rdtype)**2
 
     los, vlos = _format_los(los, ndim=mattrs.ndim)
@@ -570,62 +717,36 @@ def compute_mesh3_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
                 carry += _2c(meshes[2] * jax.lax.switch(im, Ylm, *xvec)) * jax.lax.switch(im, Ylm, *kvec)
                 return carry, im
 
-            for ill3, ell3 in enumerate(ells):
+            init = meshes[0].clone(value=jnp.zeros_like(meshes[0].value))
+            accumulators = []
+            for ell3 in ells:
                 Ylms = [get_Ylm(ell3, m, reduced=False, real=True) for m in range(-ell3, ell3 + 1)]
                 xs = np.arange(len(Ylms))
-                tmp = tuple(meshes[i] for i in range(2)) + (jax.lax.scan(partial(f, Ylms), init=meshes[0].clone(value=jnp.zeros_like(meshes[0].value)), xs=xs)[0],)
-                tmp = (4. * np.pi) * bin(*tmp) / bin.nmodes[ill3]
-                num.append(tmp)
+                accumulators.append(jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0])
+                # The next multipole's accumulator is this one times zero (not folded by XLA, NaN semantics): a data dependency, so that
+                # the accumulators are built one after the other. Independent zero initialisations are fused by XLA into one
+                # multi-output broadcast at the start of the program (see compute_mesh2_correlation)
+                init = accumulators[-1] * 0.
+            # all multipoles in one binning pass, sharing the transforms of the first two legs
+            binned = bin(*meshes[:2], accumulators)
+            num = [(4. * np.pi) * binned[:, ill3] / bin.nmodes[ill3] for ill3 in range(len(ells))]
 
         else:
 
             meshes = [_2c(mesh) for mesh in meshes]
             mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.sqrt(sum(kk**2 for kk in kvec)).at[(0,) * mattrs.ndim].set(1.)
-
-            for ill3, ell3 in enumerate(ells):
-                tmp = meshes[:2] + [meshes[2] * get_legendre(ell3)(mu)]
-                #tmp = (2 * ell3 + 1) * bin(*tmp, remove_zero=True) / bin.nmodes[ill3]
-                tmp = (2 * ell3 + 1) * bin(*tmp) / bin.nmodes[ill3]
-                num.append(tmp)
-
+            # all multipoles in one binning pass, sharing the transforms of the first two legs
+            binned = bin(*meshes[:2], [meshes[2] * get_legendre(ell3)(mu) for ell3 in ells])
+            num = [(2 * ell3 + 1) * binned[:, ill3] / bin.nmodes[ill3] for ill3, ell3 in enumerate(ells)]
             num = [num.real if ell % 2 == 0 else num.imag for ell, num in zip(ells, num)]
 
     else:
-
-        meshes = [_2c(mesh) for mesh in meshes[:2]] + [_2r(meshes[2])]
-
-        def get_f(ells):
-            Ylms = [[get_Ylm(ell, m, reduced=True, real=False, conj=True) for m in range(-ell, ell + 1)] for ell in ells]
-            xs = _iter_triposh(*ells, los=los)
-            branches = []
-            for row in zip(*xs):
-                def branch(kvec, los, row=row):
-                    coeff, sym, im = row[3], row[4], row[:3]
-                    tmp = tuple(meshes[i] * Ylms[i][im[i]](*kvec) for i in range(2))
-                    tmp += (Ylms[2][im[2]](*los) * meshes[2],)
-                    tmp = coeff.astype(mattrs.rdtype) * bin(*tmp)  # remove_zero=True)
-                    # Cast back to the mesh dtype: with x64 enabled (e.g.
-                    # flipped globally by a cosmoprimo import), the numpy
-                    # complex128 Ylm constants promote the branch output and
-                    # break the complex64 scan carry.
-                    return (tmp + sym.astype(mattrs.rdtype) * tmp.conj()).astype(mattrs.cdtype)
-                branches.append(branch)
-
-            def f(carry, idx):
-                los = xvec if vlos is None else vlos
-                carry += jax.lax.switch(idx, branches, kvec, los)
-                return carry, idx
-
-            init = jnp.zeros(len(bin.edges), dtype=mattrs.cdtype)
-            return f, init, np.arange(len(branches))
-
-        for ill, (ell1, ell2, ell3) in enumerate(ells):
-            f, init, xs = get_f((ell1, ell2, ell3))
-            if xs.size:
-                num_ = jax.lax.scan(f, init=init, xs=xs)[0] / bin.nmodes[ill]
-            else:
-                num_ = init
-            num.append(num_.real if (ell1 + ell2) % 2 == 0 else num_.imag)
+        # Sugiyama basis, in real spherical harmonics: the binning of each leg on the layout of these meshes (that of the bin is on complex meshes)
+        bins1d = [bin1d.clone(mattrs) for bin1d in bin.bins1d]
+        num = _compute_mesh3_sugiyama_poles(meshes, fields, bin, radial=lambda leg, ell, ibin: bins1d[leg].shell(ibin), vlos=vlos)
+        meshsize2 = mattrs.meshsize.prod(dtype=mattrs.rdtype)**2  # as BinMesh3SpectrumPoles.__call__
+        num = [(meshsize2 * value / bin.nmodes[ill]).real if sum(ell[:2]) % 2 == 0 else (meshsize2 * value / bin.nmodes[ill]).imag
+               for ill, (ell, value) in enumerate(zip(ells, num))]
 
     spectrum = []
     for ill, ell in enumerate(ells):
@@ -662,9 +783,10 @@ def compute_mesh3_correlation(*meshes: RealMeshField | ComplexMeshField, bin: Bi
     meshes, fields = _format_meshes(*meshes)
     rdtype = meshes[0].real.dtype
     mattrs = meshes[0].attrs
-    if 'sugiyama' in bin.basis:
-        mattrs = mattrs.clone(dtype=mattrs.cdtype)
-    meshes = [mesh.clone(attrs=mattrs) for mesh in meshes]
+    if 'scoccimarro' in bin.basis:
+        raise NotImplementedError
+    if not mattrs.is_real:
+        raise NotImplementedError('the Sugiyama basis is computed in real spherical harmonics, for fields real in configuration space')
 
     norm = mattrs.meshsize.prod(dtype=rdtype) / jnp.prod(mattrs.cellsize, dtype=rdtype)**2
 
@@ -672,63 +794,9 @@ def compute_mesh3_correlation(*meshes: RealMeshField | ComplexMeshField, bin: Bi
     attrs = dict(los=vlos if vlos is not None else los)
     ells = bin.ells
 
-    def _2r(mesh):
-        if not isinstance(mesh, RealMeshField):
-            mesh = mesh.c2r()
-        return mesh
-
-    def _2c(mesh):
-        if not isinstance(mesh, ComplexMeshField):
-            mesh = mesh.r2c()
-        return mesh
-
-    # The real-space grid
-    xvec = mattrs.rcoords(sparse=True)
-    # The Fourier-space grid
-    kvec = mattrs.kcoords(sparse=True)
-
-    num = []
-    if 'scoccimarro' in bin.basis:
-
-        raise NotImplementedError
-
-    else:
-
-        meshes = [_2c(mesh) for mesh in meshes[:2]] + [_2r(meshes[2])]
-
-        def get_f(ells):
-            Ylms = [[get_Ylm(ell, m, reduced=True, real=False, conj=True) for m in range(-ell, ell + 1)] for ell in ells]
-            xs = _iter_triposh(*ells, los=los)
-            branches = []
-            for row in zip(*xs):
-                def branch(kvec, los, row=row):
-                    coeff, sym, im = row[3], row[4], row[:3]
-                    tmp = tuple(meshes[i] * Ylms[i][im[i]](*kvec) for i in range(2))
-                    tmp += (Ylms[2][im[2]](*los) * meshes[2],)
-                    tmp = coeff.astype(mattrs.rdtype) * bin(*tmp, ell=ells) # remove_zero=True)
-                    return tmp + sym.astype(mattrs.rdtype) * tmp.conj()
-                branches.append(branch)
-
-            def f(carry, idx):
-                # Cast a global LOS to the mesh's real dtype: _get_los_vector
-                # builds it from Python floats, so it is float64, and the Ylm
-                # evaluated on it then promotes the branch output to complex128
-                # while `carry` is mattrs.cdtype, that can be complex64.
-                los = xvec if vlos is None else tuple(jnp.asarray(ll, dtype=mattrs.rdtype) for ll in vlos)
-                carry += jax.lax.switch(idx, branches, kvec, los)
-                return carry, idx
-
-            init = jnp.zeros(len(bin.edges), dtype=mattrs.cdtype)
-            return f, init, np.arange(len(branches))
-
-        for (ell1, ell2, ell3) in ells:
-            f, init, xs = get_f((ell1, ell2, ell3))
-            if xs.size:
-                num_ = jax.lax.scan(f, init=init, xs=xs)[0]
-            else:
-                num_ = init
-            num.append(num_.real)
-        #num.append(bin(*meshes, ell=ells[0]).real)
+    num = _compute_mesh3_sugiyama_poles(meshes, fields, bin, radial=partial(bin.radial, mattrs=mattrs), vlos=vlos)
+    # normalization of BinMesh3CorrelationPoles.__call__
+    num = [((1j)**(ell[0] + ell[1]) / mattrs.cellsize.prod()**2 * value).real for ell, value in zip(ells, num)]
 
     correlation = []
     for ill, ell in enumerate(ells):
@@ -824,26 +892,29 @@ def _compute_scoccimarro_S(cmeshw, cmeshw2, sumw3, bin=None, los='z'):
     mattrs = cmeshw.attrs
 
     def bin_mesh2(mesh, axis):
-        nmodes1d = bin.nmodes1d[axis]
-        return _bincount(bin.ibin1d[axis] + 1, getattr(mesh, 'value', mesh), weights=bin.wmodes, length=len(nmodes1d)) / nmodes1d
+        return bin.sum1d(mesh, axis) / bin.nmodes1d[axis]
 
     def apply_fourier_legendre(ell, cmesh):
         mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.sqrt(sum(kk**2 for kk in kvec)).at[(0,) * mattrs.ndim].set(1.)
         return get_legendre(ell)(mu) * cmesh
 
-    def apply_fourier_harmonics(ell, rmesh):
+    def apply_fourier_harmonics(ell, rmesh, init):
         Ylms = [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)]
 
         @partial(jax.checkpoint, static_argnums=(0, 1))
         def f(Ylm, carry, im):
             inc = (rmesh * jax.lax.switch(im, Ylm, *xvec)).r2c() * jax.lax.switch(im, Ylm, *kvec)
-            # Cast to the carry dtype (see _compute_sugiyama_spectrum_S113).
+            # Cast to the carry dtype: with x64 enabled (e.g. flipped globally by a cosmoprimo import), the float64 constants promote the
+            # increment and break the scan carry
             carry += inc.clone(value=inc.value.astype(carry.value.dtype))
             return carry, im
 
         xs = np.arange(len(Ylms))
-        return (4. * jnp.pi) / (2 * ell + 1) * jax.lax.scan(partial(f, Ylms), init=mattrs.create(fill=0., kind='complex'), xs=xs)[0]
+        return (4. * jnp.pi) / (2 * ell + 1) * jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0]
 
+    # The accumulator of the local line-of-sight harmonics is chained from one call to the next, as in the multipole loop of
+    # compute_mesh3_spectrum, so that XLA does not allocate all of them at once
+    init = mattrs.create(fill=0., kind='complex') if vlos is None else None
     for ill, ell in enumerate(ells):
         if ell == 0:
             cmeshw3_ell = cmeshw * cmeshw2.conj()
@@ -853,7 +924,8 @@ def _compute_scoccimarro_S(cmeshw, cmeshw2, sumw3, bin=None, los='z'):
             if vlos is not None:
                 cmeshw_ell = apply_fourier_legendre(ell, cmeshw)
             else:
-                cmeshw_ell = apply_fourier_harmonics(ell, cmeshw.c2r())
+                cmeshw_ell = apply_fourier_harmonics(ell, cmeshw.c2r(), init)
+                init = cmeshw_ell * 0.
             sn_ell = bin_mesh2(cmeshw_ell * cmeshw2.conj(), axis=mattrs.ndim - 1)[bin._iedges[..., mattrs.ndim - 1]]
             del cmeshw_ell
 
@@ -868,7 +940,10 @@ def _compute_scoccimarro_S(cmeshw, cmeshw2, sumw3, bin=None, los='z'):
             if vlos is not None:
                 cmeshw3_ell = cmeshw * apply_fourier_legendre(ell, cmeshw2).conj()
             else:
-                cmeshw3_ell = cmeshw * apply_fourier_harmonics(ell, cmeshw2.c2r()).conj()
+                harmonics = apply_fourier_harmonics(ell, cmeshw2.c2r(), init)
+                cmeshw3_ell = cmeshw * harmonics.conj()
+                init = harmonics * 0.
+                del harmonics
             lmu = _scoccimarro_bin_legendre_mu(bin.edges, ell)
             sn_ell = sn_ell + sum(bin_mesh2(cmeshw3_ell, axis=axis)[bin._iedges[..., axis]] * lmu[:, axis] for axis in range(mattrs.ndim - 1))
             shotnoise[ill] = (2 * ell + 1) * sn_ell
@@ -876,162 +951,149 @@ def _compute_scoccimarro_S(cmeshw, cmeshw2, sumw3, bin=None, los='z'):
     return shotnoise
 
 
-@partial(jax.jit, donate_argnums=[0, 1, 2, 3], static_argnames=['ells', 'los', 'axis'])
-def _compute_sugiyama_spectrum_S122(rmesh, cmesh, s111=dict(), cmesh_s111=1., bin=None, ells=tuple(), los='z', axis=0):
+@partial(jax.jit, static_argnames=['ells', 'vlos'])
+def _compute_sugiyama_S122(rmesh, cmesh, s111, compensation, bins1d=tuple(), ells=tuple(), vlos=None):
+    r"""
+    Compute the second and third lines of eq. 45 of https://arxiv.org/pdf/1803.02132 for the bispectrum, or its equivalent for the 3PCF,
+    in real spherical harmonics.
 
+    Parameters
+    ----------
+    rmesh : RealMeshField
+        Mesh of the products of the weights of the two legs sharing their particles.
+    cmesh : ComplexMeshField
+        Fourier transform of the mesh of the weights of the other leg.
+    s111 : dict
+        S111 term for each (ell, m), in real spherical harmonics.
+    compensation : float, jax.Array
+        Compensation of the S111 term.
+    bins1d : tuple
+        Binnings (BinMeshNorm) of the wavevectors (bispectrum) or separations (3PCF), one for each leg with these meshes, on their layout.
+    ells : tuple
+        Multipoles ell of the legs.
+    vlos : tuple, default=None
+        Global line of sight, or ``None`` for the local one.
+
+    Returns
+    -------
+    s122 : list
+        For each of ``bins1d``, S122 term for each multipole and bin, of shape (nells, nbins).
+    """
     mattrs = rmesh.attrs
-    los, vlos = _format_los(los, ndim=mattrs.ndim)
+    xvec, svec, kvec = mattrs.rcoords(sparse=True), mattrs.rcoords(kind='separation', sparse=True), mattrs.kcoords(sparse=True)
+    # The mean and the zero mode are removed within the expressions below, which avoids copies of the meshes
+    rvalue, cvalue, mean = rmesh.value, cmesh.value, rmesh.mean()
+    nonzero = sum(kaxis**2 for kaxis in kvec) > 0.
+    los = xvec if vlos is None else vlos
+    orders = [(ill, ell, m) for ill, ell in enumerate(ells) for m in range(-ell, ell + 1)]
+    Ylms = [get_Ylm(ell, m, reduced=True, real=True) for _, ell, m in orders]
 
-    def bin_mesh2(bin, mesh, axis):
-        nmodes1d = bin.nmodes1d[axis]
-        return _bincount(bin.ibin1d[axis] + 1, getattr(mesh, 'value', mesh), weights=bin.wmodes, length=len(nmodes1d)) / nmodes1d
+    def add_order(iorder, totals, term):
+        # each order is summed over the bins at once, so that no mesh is kept over m
+        ill, ell, _ = orders[iorder]
+        values = (2 * ell + 1) * term * Ylms[iorder](*(kvec if jnp.iscomplexobj(term) else svec))
+        return [total.at[ill].add(bin1d.sum(values)) for total, bin1d in zip(totals, bins1d)]
 
-    rmesh -= rmesh.mean()
-    cmesh = cmesh.clone(value=cmesh.value.at[(0,) * cmesh.ndim].set(0.))  # remove zero-mode
-    xvec = mattrs.rcoords(sparse=True)
-    kvec = mattrs.kcoords(sparse=True)
+    # A scan, rather than a Python loop, so that the meshes of one (ell, m) are in memory at a time
+    def step(totals, xs):
+        iorder, self_term = xs
+        weighted = jax.lax.switch(iorder, [lambda Ylm=Ylm: (rvalue - mean) * Ylm(*los) for Ylm in Ylms])
+        term = jnp.where(nonzero, cvalue, 0.) * mattrs.r2c(weighted).conj() - self_term * compensation
+        if bins1d[0].kind == 'real': term = mattrs.c2r(term)
+        return jax.lax.switch(iorder, [partial(add_order, iorder) for iorder in range(len(orders))], totals, term), None
 
-    @partial(jax.checkpoint, static_argnums=0)
-    def f(Ylm, carry, im):
-        im, s111 = im
-        # Second and third lines
-        los = xvec if vlos is None else vlos
-        inc = jax.lax.switch(im, Ylm, *kvec) * (cmesh * (rmesh * jax.lax.switch(im, Ylm, *los)).r2c().conj() - s111 * cmesh_s111)
-        # Cast to the carry dtype (see _compute_sugiyama_spectrum_S113).
-        carry += inc.clone(value=inc.value.astype(carry.value.dtype))
-        return carry, im
-
-    s122 = []
-    for ell in ells:
-        Ylms = [get_Ylm(ell, m, reduced=True, real=False) for m in range(-ell, ell + 1)]
-        xs = (jnp.arange(len(Ylms)), jnp.array([s111[ell, m] for m in range(-ell, ell + 1)]))
-        s122.append((2 * ell + 1) * bin_mesh2(bin, jax.lax.scan(partial(f, Ylms), init=cmesh.clone(value=jnp.zeros_like(cmesh.value)), xs=xs)[0], axis))
-    return s122
+    init = [jnp.zeros((len(ells), len(bin1d.nmodes)), dtype=float if bin1d.kind == 'real' else complex) for bin1d in bins1d]
+    totals = jax.lax.scan(step, init, xs=(jnp.arange(len(orders)), jnp.stack([s111[ell, m] for _, ell, m in orders])))[0]
+    return [total / bin1d.nmodes for total, bin1d in zip(totals, bins1d)]
 
 
-@partial(jax.jit, donate_argnums=[0, 1, 2], static_argnames=['ells', 'los'])
-def _compute_sugiyama_spectrum_S113(rmesh, cmesh, s111=dict(), cmesh_s111=1., bin=None, ells=tuple(), los='z'):
+@partial(jax.jit, static_argnames=['ells', 'vlos'])
+def _compute_sugiyama_S113(rmesh, cmesh, s111, compensation, bin=None, sbin=None, ells=tuple(), vlos=None):
+    r"""
+    Compute the fourth line of eq. 45 of https://arxiv.org/pdf/1803.02132 for the bispectrum, or its equivalent for the 3PCF, in real spherical
+    harmonics.
 
+    Parameters
+    ----------
+    rmesh : RealMeshField
+        Mesh of the weights of the third leg.
+    cmesh : ComplexMeshField
+        Fourier transform of the mesh of the products of the weights of the first two legs.
+    s111 : dict
+        S111 term for each (ell, m), in real spherical harmonics.
+    compensation : float, jax.Array
+        Compensation of the S111 term.
+    bin : BinMesh3SpectrumPoles, BinMesh3CorrelationPoles
+        Binning operator.
+    sbin : BinMeshNorm, default=None
+        Binning of the separations. For the bispectrum, one bin per distinct norm, or ``None`` to sum mode by mode. For the 3PCF, the bins
+        between all the edges of the two legs.
+    ells : tuple
+        Multipoles (ell1, ell2, L).
+    vlos : tuple, default=None
+        Global line of sight, or ``None`` for the local one.
+
+    Returns
+    -------
+    s113 : list
+        S113 term in each bin, for each multipole.
+    """
     mattrs = rmesh.attrs
-    los, vlos = _format_los(los, ndim=mattrs.ndim)
+    xvec, svec, kvec = mattrs.rcoords(sparse=True), mattrs.rcoords(kind='separation', sparse=True), mattrs.kcoords(sparse=True)
+    # The mean and the zero mode are removed within the expressions below, which avoids copies of the meshes
+    rvalue, cvalue, mean = rmesh.value, cmesh.value, rmesh.mean()
+    nonzero = sum(kaxis**2 for kaxis in kvec) > 0.
+    snorm = jnp.sqrt(sum(saxis**2 for saxis in svec)) if sbin is None else sbin.xavg  # the norm of each mode, or of each distinct |s|
+    los = xvec if vlos is None else vlos
+    couplings = [_get_sugiyama_coupling(ell) for ell in ells]
+    # The field of each (L, M) serves all the multipoles with this L
+    orders = sorted({(ell[2], int(m3)) for ell, coupling in zip(ells, couplings) for m3 in np.flatnonzero(np.any(coupling, axis=(0, 1)))})
+    Ylms = [get_Ylm(ell3, m3 - ell3, reduced=True, real=True) for ell3, m3 in orders]
 
-    rmesh -= rmesh.mean()
-    cmesh = cmesh.clone(value=cmesh.value.at[(0,) * cmesh.ndim].set(0.))  # remove zero-mode
-    xvec = mattrs.rcoords(sparse=True)
-    svec = mattrs.rcoords(kind='separation', sparse=True)
+    def add_order(iorder, total, field):
+        ell3, m3 = orders[iorder]
+        for ill, (ell, coupling) in enumerate(zip(ells, couplings)):
+            if ell[2] != ell3 or not np.any(coupling[..., m3]): continue
+            angular = sum(coupling[m1, m2, m3] * get_Ylm(ell[0], m1 - ell[0], reduced=True, real=True)(*svec) * get_Ylm(ell[1], m2 - ell[1], reduced=True, real=True)(*svec)
+                          for m1, m2 in np.argwhere(coupling[..., m3]).tolist())
+            # summed over each bin of separations first: j_ell1(|s| k1) j_ell2(|s| k2) depends on the separation only through |s|
+            total = total.at[ill].add(field * angular if sbin is None else sbin.sum(field * angular))
+        return total
 
-    @partial(jax.checkpoint, static_argnums=(0, 1))
-    def f(Ylms, jl, carry, im):
-        los = xvec if vlos is None else vlos
-        s111, coeff, sym, im = im[-1], im[3], im[4], im[:3]
-        # Fourth line
-        tmp = coeff * ((rmesh * jax.lax.switch(im[2], Ylms[2], *los).conj()).r2c() * cmesh.conj() - s111 * cmesh_s111)
-        snorm = jnp.sqrt(sum(xx**2 for xx in svec))
-        tmp = tmp.c2r() * (jax.lax.switch(im[0], Ylms[0], *svec) * jax.lax.switch(im[1], Ylms[1], *svec)).conj()
+    # A scan, rather than a Python loop, so that the meshes of one (L, M) are in memory at a time
+    def step(total, xs):
+        iorder, self_term = xs
+        weighted = jax.lax.switch(iorder, [lambda Ylm=Ylm: (rvalue - mean) * Ylm(*los) for Ylm in Ylms])
+        # This is the fourth line for this M, a real field
+        field = mattrs.c2r(mattrs.r2c(weighted) * jnp.where(nonzero, cvalue.conj(), 0.) - self_term * compensation)
+        return jax.lax.switch(iorder, [partial(add_order, iorder) for iorder in range(len(orders))], total, field), None
 
-        def fk(k):
-            return jnp.sum(tmp.value * jl[0](snorm * k[0]) * jl[1](snorm * k[1]))
+    total = jax.lax.scan(step, jnp.zeros((len(ells),) + snorm.shape), xs=(jnp.arange(len(orders)), jnp.stack([s111[ell3, m3 - ell3] for ell3, m3 in orders])))[0]
+    if isinstance(bin, BinMesh3CorrelationPoles):
+        # The two particles of a pair are at the same separation from the third, which must be in the bins of both legs
+        in_bins = jnp.all((sbin.edges[:-1] >= bin.edges[..., [0]]) & (sbin.edges[1:] <= bin.edges[..., [1]]), axis=1).astype(total.dtype)  # (nbins, nsbins)
+        nmodes = bin.nmodes1d[0][bin._iedges[..., 0]] * bin.nmodes1d[1][bin._iedges[..., 1]]
+        return [(-1)**(ell1 + ell2) * in_bins.dot(per_bin) / nmodes for (ell1, ell2, _), per_bin in zip(ells, total)]
 
-        tmp = jax.lax.map(fk, bin.xavg)
-        # Cast to the carry dtype: with x64 enabled (e.g. flipped globally by
-        # a cosmoprimo import) the complex Ylm / s111 constants promote the
-        # increment and break the scan carry.
-        carry += (tmp + sym * tmp.conj()).astype(carry.dtype)
-        return carry, im
+    toret = []
+    for (ell1, ell2, _), per_bin in zip(ells, total):
+        jl = [get_spherical_jn(ell1), get_spherical_jn(ell2)]
 
-    s113 = []
-    for ell1, ell2, ell3 in ells:
-        Ylms = [[get_Ylm(ell, m, reduced=True, real=False) for m in range(-ell, ell + 1)] for ell in [ell1, ell2, ell3]]
-        xs = _iter_triposh(ell1, ell2, ell3, los=los)
-        if xs[0].size:
-            # Add s111 for s, im in xs are offset by ell
-            xs = xs + [jnp.array([s111[ell3, int(im3) - ell3] for im3 in xs[2]])]
-            sign = (1j)**(ell1 + ell2)
-            s113.append(sign * jax.lax.scan(partial(f, Ylms, [get_spherical_jn(ell1), get_spherical_jn(ell2)]), init=jnp.zeros_like(bin.xavg[..., 0], dtype=mattrs.cdtype), xs=xs)[0])
-        else:
-            s113.append(jnp.zeros_like(bin.xavg[..., 0]))
-    return s113
+        def project(kvec):
+            return jnp.sum(per_bin * jl[0](snorm * kvec[0]) * jl[1](snorm * kvec[1]))
 
-
-@partial(jax.jit, donate_argnums=[0, 1, 2, 3], static_argnames=['ells', 'los', 'axis'])
-def _compute_sugiyama_correlation_S122(rmesh, cmesh, s111=dict(), cmesh_s111=1., bin=None, ells=tuple(), los='z', axis=0):
-
-    mattrs = rmesh.attrs
-    los, vlos = _format_los(los, ndim=mattrs.ndim)
-
-    def bin_mesh2(mesh, axis):
-        nmodes1d = bin.nmodes1d[axis]
-        return _bincount(bin.ibin1d[axis] + 1, getattr(mesh, 'value', mesh), weights=bin.wmodes, length=len(nmodes1d)) / nmodes1d
-
-    rmesh -= rmesh.mean()
-    cmesh = cmesh.clone(value=cmesh.value.at[(0,) * cmesh.ndim].set(0.))  # remove zero-mode
-    xvec = mattrs.rcoords(sparse=True)
-    svec = mattrs.rcoords(kind='separation', sparse=True)
-
-    @partial(jax.checkpoint, static_argnums=0)
-    def f(Ylm, carry, im):
-        im, s111 = im
-        # Second and third lines
-        los = xvec if vlos is None else vlos
-        inc = jax.lax.switch(im, Ylm, *svec) * (cmesh * (rmesh * jax.lax.switch(im, Ylm, *los)).r2c().conj() - s111 * cmesh_s111).c2r()
-        # Cast to the carry dtype (see _compute_sugiyama_spectrum_S113).
-        carry += inc.clone(value=inc.value.astype(carry.value.dtype))
-        return carry, im
-
-    s122 = []
-    for ell in ells:
-        Ylms = [get_Ylm(ell, m, reduced=True, real=False) for m in range(-ell, ell + 1)]
-        xs = (jnp.arange(len(Ylms)), jnp.array([s111[ell, m] for m in range(-ell, ell + 1)]))
-        s122.append((2 * ell + 1) * bin_mesh2(jax.lax.scan(partial(f, Ylms), init=rmesh.clone(value=jnp.zeros_like(rmesh.value, dtype=mattrs.cdtype)), xs=xs)[0], axis))
-    return s122
-
-
-@partial(jax.jit, donate_argnums=[0, 1, 2], static_argnames=['ells', 'los'])
-def _compute_sugiyama_correlation_S113(rmesh, cmesh, s111=dict(), cmesh_s111=1., bin=None, inter_bin=None, ells=tuple(), los='z'):
-
-    mattrs = rmesh.attrs
-    los, vlos = _format_los(los, ndim=mattrs.ndim)
-
-    rmesh -= rmesh.mean()
-    cmesh = cmesh.clone(value=cmesh.value.at[(0,) * cmesh.ndim].set(0.))  # remove zero-mode
-    xvec = mattrs.rcoords(sparse=True)
-    svec = mattrs.rcoords(kind='separation', sparse=True)
-
-    inter_ibin, uinter_edges, M = inter_bin
-
-    def bin_mesh2_inter(mesh):
-        tmp = M @ _bincount(inter_ibin[0], getattr(mesh, 'value', mesh), length=len(uinter_edges) - 1)
-        return tmp / (bin.nmodes1d[0][bin._iedges[..., 0]] * bin.nmodes1d[1][bin._iedges[..., 1]])
-
-    @partial(jax.checkpoint, static_argnums=(0, 1))
-    def f(Ylms, carry, im):
-        los = xvec if vlos is None else vlos
-        s111, coeff, sym, im = im[-1], im[3], im[4], im[:3]
-        # Fourth line
-        tmp = coeff * ((rmesh * jax.lax.switch(im[2], Ylms[2], *los).conj()).r2c() * cmesh.conj() - s111 * cmesh_s111)
-        tmp = tmp.c2r() * (jax.lax.switch(im[0], Ylms[0], *svec) * jax.lax.switch(im[1], Ylms[1], *svec)).conj()
-        tmp = bin_mesh2_inter(tmp)
-        # Cast to the carry dtype (see _compute_sugiyama_spectrum_S113).
-        carry += (tmp + sym * tmp.conj()).astype(carry.dtype)
-        return carry, im
-
-    s113 = []
-    for ell1, ell2, ell3 in ells:
-        Ylms = [[get_Ylm(ell, m, reduced=True, real=False) for m in range(-ell, ell + 1)] for ell in [ell1, ell2, ell3]]
-        xs = _iter_triposh(ell1, ell2, ell3, los=los)
-        if xs[0].size:
-            # Add s111 for s, im in xs are offset by ell
-            xs = xs + [jnp.array([s111[ell3, int(im3) - ell3] for im3 in xs[2]])]
-            sign = (-1)**(ell1 + ell2)
-            s113.append(sign * jax.lax.scan(partial(f, Ylms), init=jnp.zeros_like(bin.xavg[..., 0], dtype=mattrs.cdtype), xs=xs)[0])
-        else:
-            s113.append(jnp.zeros_like(bin.xavg[..., 0]))
-    return s113
+        toret.append(1j**(ell1 + ell2) * jax.lax.map(project, bin.xavg))
+    return toret
 
 
 def compute_fkp3_shotnoise(*fkps, bin=None, los: str | np.ndarray='z', resampler='cic', interlacing=False, compensate=True, fields: tuple=None, **kwargs):
     r"""
-    Compute the FKP shot noise for the bispectrum.
+    Compute the FKP shot noise for the bispectrum or the 3PCF.
+
+    For the Sugiyama 3PCF, this is the sum over the triplets of particles with at least two the same, averaged over the separations in each bin.
+    It must be subtracted from a 3PCF measured with ``bin_average=True``. By default, the 3PCF is measured at one separation per bin, and the
+    shot noise of the bins shared by the first two legs is then underestimated, by about 1.2 times the width of the bins in cells.
+    It is not accurate for separations below about 4 cells, nor with ``klimit``.
 
     Parameters
     ----------
@@ -1065,8 +1127,10 @@ def compute_fkp3_shotnoise(*fkps, bin=None, los: str | np.ndarray='z', resampler
     """
     fkps, fields = _format_meshes(*fkps, fields=fields)
     mattrs = fkps[0].attrs
+    is_correlation = isinstance(bin, BinMesh3CorrelationPoles)
+    # Sugiyama basis: in real spherical harmonics, with the particles painted on real meshes, as the estimator sees them
     if 'sugiyama' in bin.basis:
-        mattrs = mattrs.clone(dtype=mattrs.cdtype)
+        mattrs = mattrs.clone(dtype=mattrs.rdtype)
     fkps = [fkp.clone(attrs=mattrs) for fkp in fkps]
 
     # ells
@@ -1091,8 +1155,6 @@ def compute_fkp3_shotnoise(*fkps, bin=None, los: str | np.ndarray='z', resampler
 
     mattrs = particles[0].attrs
 
-    is_correlation = isinstance(bin, BinMesh3CorrelationPoles)
-
     if 'scoccimarro' in bin.basis:
 
         if is_correlation: raise NotImplementedError
@@ -1111,105 +1173,89 @@ def compute_fkp3_shotnoise(*fkps, bin=None, los: str | np.ndarray='z', resampler
         shotnoise = [sn.real if ell % 2 == 0 else sn.imag for ell, sn in zip(ells, shotnoise)]
 
     else:
-        # Eq. 45 - 46 of https://arxiv.org/pdf/1803.02132
-        def compute_S111(particles, ellms):
-            ellms = list(ellms)
-            if ellms == [(0, 0)]:
-                s0 = jnp.sum(particles[0].weights * particles[1].weights * particles[2].weights)
-                s111_ellm = {(ell, m): s0 if (ell, m) == (0, 0) else 0. for ell, m in ellms}
-            else:
-                weights = particles[0].weights * particles[1].weights * particles[2].weights
-                rmesh = particles[0].clone(weights=weights).paint(**kwargs, out='real')
-                # Y_lm of the line of sight of the estimator: x^ if local, else the global one
-                vlos = _format_los(los, ndim=mattrs.ndim)[1]
-                xvec = mattrs.rcoords(sparse=True) if vlos is None else vlos
-                s111_ellm = {(ell, m): jnp.sum(rmesh.value * get_Ylm(ell, m, reduced=True, real=False, conj=True)(*xvec)) for ell, m in ellms}
-            s111 = s111_ellm.get((0, 0), 0.)
-            if is_correlation:
-                mask = 1. / mattrs.cellsize.prod()**2 * jnp.all((bin.edges[..., 0] <= 0.) & (bin.edges[..., 1] >= 0.), axis=1)
-                s111 *= mask
-            return s111, s111_ellm
+        # Eq. 45 - 46 of https://arxiv.org/pdf/1803.02132 in real spherical harmonics. Each product of weights is painted once, as a real
+        # mesh (as the measured bispectrum or 3PCF sees the field), and the transforms are of real fields
+        vlos = _format_los(los, ndim=mattrs.ndim)[1]
+        vlos = None if vlos is None else tuple(float(component) for component in vlos)  # static, hashable
+        # NOTE: when there is no interlacing, triumvirate compensates pk with aliasing_shotnoise in the shotnoise estimation (but in bk estimation?)
+        # In jaxpower, we always compensate by the standard compensate
+        kcirc = mattrs.kcoords(kind='circular', sparse=True)
+        if interlacing:
+            # interlaced meshes have no Nyquist planes (see ParticleField.paint), hence no self pairs there
+            compensation = (1. if compensate else 1. / resampler.compensate(1., kcirc)**2) * _get_nyquist_mask(mattrs)
+        else:
+            compensation = resampler.aliasing_shotnoise(1., kcirc) * (resampler.compensate(1., kcirc)**2 if compensate else 1.)
+        painted = {}  # real meshes kept for the next terms
 
-        def compensate_shotnoise():
-            # NOTE: when there is no interlacing, triumvirate compensates pk with aliasing_shotnoise in the shotnoise estimation (but in bk estimation?)
-            # In jaxpower, we always compensate by the standard compensate
-            #if convention == 'triumvirate' and not interlacing:
-            kcirc = mattrs.kcoords(kind='circular', sparse=True)
-            if interlacing:
-                return (1. if compensate else 1. / resampler.compensate(1., kcirc)**2)
-            else:
-                return resampler.aliasing_shotnoise(1., kcirc) * (resampler.compensate(1., kcirc)**2 if compensate else 1.)
+        def get_key(legs):
+            return tuple(sorted(fields[leg] for leg in legs))
 
-        def compute_S122(particles, ells, axis=0):  # 1 == 2
-            rmeshw2 = particles[1].clone(weights=particles[1].weights * particles[2].weights).paint(**kwargs, out='real')
-            cmeshw = particles[0].paint(**kwargs, out='complex')
+        def paint(legs, out='real'):
+            # Mesh of the product of the weights of these legs, painted once while kept in painted
+            key = get_key(legs)
+            if key not in painted:
+                weights = prod([particles[leg].weights for leg in legs])
+                painted[key] = particles[legs[0]].clone(weights=weights).paint(**kwargs, out='real')
+            return painted[key].r2c() if out == 'complex' else painted[key]
 
-            if is_correlation:
-                s122 = _compute_sugiyama_correlation_S122(rmeshw2, cmeshw, s111_ellm, cmesh_s111=compensate_shotnoise(), bin=bin, ells=tuple(ells), los=los, axis=axis)
-                mask = 1. / mattrs.cellsize.prod()**2 * ((bin.edges[..., 1 - axis, 0] <= 0.) & (bin.edges[..., 1 - axis, 1] >= 0.))
-            else:
-                s122 = _compute_sugiyama_spectrum_S122(rmeshw2, cmeshw, s111_ellm, cmesh_s111=compensate_shotnoise(), bin=bin, ells=tuple(ells), los=los, axis=axis)
-                mask = 1.
-            return [s[bin._iedges[..., axis]] * mask for s in s122]
+        def keep(*keys):
+            # Free the painted meshes no longer needed
+            for key in list(painted):
+                if key not in keys: painted.pop(key)
 
-        def compute_S113(particles, ells):
-            rmeshw = particles[2].paint(**kwargs, out='real')
-            cmeshw2 = particles[0].clone(weights=particles[0].weights * particles[1].weights).paint(**kwargs, out='complex')
-            if is_correlation:
-                inter_edges = jnp.concatenate([jnp.max(bin.edges[..., 0], axis=1, keepdims=True), jnp.min(bin.edges[..., 1], axis=1, keepdims=True)], axis=-1)
-                inter_edges = jnp.where(inter_edges[..., [1]] <= inter_edges[..., [0]], 0., inter_edges)
-                from .mesh import _get_bin_attrs_edges2d
-                inter_bin = _get_bin_attrs_edges2d(jnp.sqrt(sum(ss**2 for ss in mattrs.rcoords(sparse=True, kind='separation'))), inter_edges)
-                s113 = _compute_sugiyama_correlation_S113(rmeshw, cmeshw2, s111_ellm, cmesh_s111=compensate_shotnoise(), bin=bin, inter_bin=inter_bin, ells=tuple(ells), los=los)
-                mask = 1. / mattrs.cellsize.prod()**2
-            else:
-                s113 = _compute_sugiyama_spectrum_S113(rmeshw, cmeshw2, s111_ellm, cmesh_s111=compensate_shotnoise(), bin=bin, ells=tuple(ells), los=los)
-                mask = 1.
-            return [s * mask for s in s113]
-
-        uells = sorted(sum(ells, start=tuple()))
-        ellms = [(ell, m) for ell in uells for m in range(-ell, ell + 1)]
-        s111_ellm = {(ell, m): 0 for ell, m in ellms}
+        # S111: sum of the weights cubed, times Y_lm of the line of sight of the estimator (x^ if local)
+        uells = sorted(set(sum(ells, start=tuple())))
+        s111 = {(ell, m): 0. for ell in uells for m in range(-ell, ell + 1)}
 
         if fields[0] == fields[1] == fields[2]:
-            s111, s111_ellm = compute_S111(particles, tuple(ellms))
-            ell0 = (0, 0, 0)
-            if ell0 in ells:
-                shotnoise[ells.index(ell0)] += s111
+            if uells == [0]:
+                s111[0, 0] = jnp.sum(particles[0].weights * particles[1].weights * particles[2].weights)
+            else:
+                rmesh = paint((0, 1, 2))
+                xvec = mattrs.rcoords(sparse=True) if vlos is None else vlos
+                s111 = {(ell, m): jnp.sum(rmesh.value * get_Ylm(ell, m, reduced=True, real=True)(*xvec)) for ell, m in s111}
+                del rmesh
+                keep()
+        origin = jnp.ones(bin.edges.shape[:-1])  # (nbins, 2)
+        if is_correlation:
+            # A leg sharing the particles of the third is at a separation of 0, which is one of the modes of the bin holding it
+            nmodes = jnp.stack([bin.nmodes1d[axis][bin._iedges[..., axis]] for axis in range(2)], axis=-1)
+            origin = jnp.where((bin.edges[..., 0] <= 0.) & (bin.edges[..., 1] > 0.), 1. / nmodes, 0.)
+        if (0, 0, 0) in ells: shotnoise[ells.index((0, 0, 0))] += s111[0, 0] * jnp.prod(origin, axis=-1)
 
-        if fields[1] == fields[2]:
-            def select(ell):
-                return ell[2] == ell[0] and ell[1] == 0
-
-            ells1 = [ell[0] for ell in ells if select(ell)]
-            if ells1:
-                particles01 = particles
-                s122 = compute_S122(particles01, ells=ells1, axis=0)
-
+        # S122 is computed for each of the first two legs whose partner shares its particles with the third.
+        # With the same three fields, the meshes of the two legs are the same, and they are computed in one pass
+        for axes in [(0, 1)] if fields[0] == fields[1] == fields[2] else [(0,), (1,)]:
+            axes = [axis for axis in axes if fields[1 - axis] == fields[2]]
+            ells1 = sorted({ell[2] for ell in ells for axis in axes if ell[2] == ell[axis] and ell[1 - axis] == 0})
+            if not ells1: continue
+            bins1d = tuple(bin.bins1d[axis].clone(mattrs) for axis in axes)  # on the layout of these meshes
+            s122 = _compute_sugiyama_S122(paint((1 - axes[0], 2)), paint((axes[0],), out='complex'), s111, compensation, bins1d=bins1d, ells=tuple(ells1), vlos=vlos)
+            for axis, values in zip(axes, s122):
                 for ill, ell in enumerate(ells):
-                    if select(ell):
-                        idx = ells1.index(ell[0])
-                        shotnoise[ill] += s122[idx]
+                    if ell[2] == ell[axis] and ell[1 - axis] == 0:
+                        shotnoise[ill] += values[ells1.index(ell[2])][bin._iedges[..., axis]] * origin[..., 1 - axis]
 
-        if fields[0] == fields[2]:
-            def select(ell):
-                return ell[2] == ell[1] and ell[0] == 0
-
-            ells2 = [ell[1] for ell in ells if select(ell)]
-            if ells2:
-                particles01 = [particles[1], particles[0], particles[2]]
-                s121 = compute_S122(particles01, ells=ells2, axis=1)
-                for ill, ell in enumerate(ells):
-                    if select(ell):
-                        idx = ells2.index(ell[1])
-                        shotnoise[ill] += s121[idx]
-
+        # S113, if the first two legs share their particles
         if fields[0] == fields[1]:
-            s113 = compute_S113(particles, ells=ells)
-            for ill, ell in enumerate(ells):
-                shotnoise[ill] += s113[ill]
-
-        shotnoise = [sn.real if is_correlation or (sum(ell[:2]) % 2 == 0) else sn.imag for ell, sn in zip(ells, shotnoise)]
+            keep(get_key((2,)), get_key((0, 1)))
+            if is_correlation:
+                sbin = BinMeshNorm(mattrs, edges=jnp.unique(bin.edges), kind='real')
+            else:
+                # one bin per distinct |s|, from the table of i^2 + j^2 + k^2 (built here, out of jit), for meshes with the same cell size
+                # along all axes; otherwise the distinct norms would be grouped within half the smallest cell size
+                sbin = BinMeshNorm(mattrs, edges={'max': np.inf}, kind='real') if _is_same_spacing(mattrs, 'real') else None
+            rmesh, cmesh = paint((2,)), paint((0, 1), out='complex')
+            # Without sbin, the sum over M of each multipole is a mesh, so the multipoles are computed one at a time
+            for ills in [range(len(ells))] if sbin is not None else [[ill] for ill in range(len(ells))]:
+                s113 = _compute_sugiyama_S113(rmesh, cmesh, s111, compensation, bin=bin, sbin=sbin, ells=tuple(tuple(ells[ill]) for ill in ills), vlos=vlos)
+                for ill, values in zip(ills, s113): shotnoise[ill] += values
+            del rmesh, cmesh
+        keep()
+        if is_correlation:
+            shotnoise = [sn.real / mattrs.cellsize.prod()**2 for sn in shotnoise]
+        else:
+            shotnoise = [sn.real if sum(ell[:2]) % 2 == 0 else sn.imag for ell, sn in zip(ells, shotnoise)]
 
     return list(shotnoise)
 
@@ -1506,7 +1552,8 @@ def get_scoccimarro_symmetrization_matrix(kin=None, kin_ordered=None, edges_orde
 
 
 def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin: tuple=None, bin: BinMesh3SpectrumPoles=None,
-                                    batch_size: int=None, pbar: bool=False, rows=None, return_identity: bool=False, wide_angle: bool=False) -> WindowMatrix:
+                                    batch_size: int=None, pbar: bool=False, rows=None, return_identity: bool=False, wide_angle: bool=False,
+                                    flags: tuple=('quadrature',)) -> WindowMatrix:
     r"""
     Compute the "smooth" (no binning effect) bispectrum window matrix.
 
@@ -1526,10 +1573,14 @@ def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin:
 
     Parameters
     ----------
-    window : ObservableTree
+    window : ObservableTree, MeshAttrs
         Configuration-space window multipoles :math:`Q_{\ell_1\ell_2L}(s_1, s_2)`, sugiyama basis. For the scoccimarro basis
         they must include :math:`Q_{000}`; a missing :math:`(\ell_2, \ell_1, L)` is the stored :math:`(\ell_1, \ell_2, L)`
         transposed; wide-angle orders are not supported.
+        A :class:`MeshAttrs` instance can be directly provided, in case the selection function is trivial (constant), i.e. a periodic box.
+        The window matrix then only accounts for the binning. It averages the theory over each output bin, with the measure :math:`k_1^2 k_2^2`
+        (sugiyama, for a theory constant in each theory bin) or :math:`k_1 k_2 k_3` over the closed triangles (scoccimarro), and does not mix
+        multipoles. Modes are continuous. The discrete modes of the mesh are not accounted for.
     edgesin : np.ndarray | tuple
         Theory bin edges. Scoccimarro basis: one 1D array (or (nbin, 2)), contiguous, the same for the three legs; the
         widths may vary (e.g. coarser at high k), the cubic basis then being only continuous where they change.
@@ -1562,6 +1613,25 @@ def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin:
         :math:`(0, 0)` and :math:`(1, 0)` (and :math:`(0, 1)`, unless the first two fields are the same), the latter computed
         with the line-of-sight leg weighted by :math:`1 / x`, see :func:`get_smooth3_window_bin_attrs` with ``wide_angle=True``.
         Only the geometric line-of-sight change is included.
+    flags : tuple, default=('quadrature',)
+        Same flags as :func:`compute_smooth2_spectrum_window`: ``'quadrature'``, or ``'fftlog'`` with options ``'tophat'`` and ``'cubic'``.
+        Scoccimarro basis: ``'quadrature'`` only (its own deterministic quadrature); what follows is for the sugiyama basis.
+        ``'fftlog'``: FFTlog transforms, ``window`` must be sampled on log-spaced separation grids, each theory bin being a spline basis
+        sampled on the FFTlog :math:`k` grid.
+        ``'tophat'`` (with ``'fftlog'``): each theory bin is, on each leg, the top hat over its edges transformed to configuration space analytically
+        (:class:`jaxpower.utils.BesselIntegral`, exact integral of :math:`k^2 j_\\ell(ks)` over the bin), the 2D theory being the
+        product of the two legs', instead of a spline basis sampled on the FFTlog :math:`k` grid and transformed by FFTlog. The
+        sampled basis needs several FFTlog nodes per theory bin: with fewer, consecutive bins catch different numbers of nodes,
+        and some none at all (with 1024 points per axis, 0.7 nodes per bin of :math:`\\Delta k = 0.0025` at :math:`k = 0.2`): the
+        window rows then alternate, and some theory bins get no weight. The top hat is exact at any node density.
+        ``'cubic'`` (with ``'fftlog'``): average the FFTlog output onto the output bins with a cubic spline instead of a linear one.
+        ``'quadrature'``: no FFTlog. The window is separable per leg: each element is
+        :math:`\\int ds_1 s_1^2 \\int ds_2 s_2^2\\, \\bar{j}_{\\ell_1, o_1}(s_1) T_{\\ell'_1, i_1}(s_1)\\, Q(s_1, s_2)\\, \\bar{j}_{\\ell_2, o_2}(s_2) T_{\\ell'_2, i_2}(s_2)`,
+        with :math:`T` the theory bin's top hat (as with ``'tophat'``) and :math:`\\bar{j}` the :math:`k^2`-weighted average of :math:`j_\\ell(ks)` over
+        the output bin, both analytic, on Gauss-Legendre nodes per leg (pieces geometric at small :math:`s`, then linear, no longer than half
+        the period of the fastest oscillation, :math:`\\pi / (k_{\\rm max} + k'_{\\rm max})`, up to the largest :math:`s` where the window is
+        non-zero); only :math:`Q(s_1, s_2)` (smooth) is interpolated onto them, by a cubic spline in :math:`\\ln s` along each leg. No FFTlog
+        node density to choose, no aliasing of the top hats at large :math:`s`; ``batch_size`` is then unused.
 
     Returns
     -------
@@ -1573,7 +1643,10 @@ def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin:
         multiply.
     identity : WindowMatrix, if ``return_identity`` (scoccimarro basis).
     """
+    flags = _get_smooth_window_flags(flags)
     if 'scoccimarro' in bin.basis:
+        if 'quadrature' not in flags:
+            raise NotImplementedError("the scoccimarro basis needs flags=('quadrature',)")
         if wide_angle:
             raise NotImplementedError('wide-angle orders are not supported for the scoccimarro basis')
         value, identity, kin, kin_edges, ellsin, wa_orders = _compute_smooth3_spectrum_window_scoccimarro(
@@ -1581,7 +1654,7 @@ def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin:
             rows=rows, return_identity=return_identity, batch_size=1.5e5 if batch_size is None else batch_size, pbar=pbar)
     else:
         value, identity, kin, kin_edges, ellsin, wa_orders = _compute_smooth3_spectrum_window_sugiyama(
-            window, edgesin, ellsin=ellsin, bin=bin, batch_size=batch_size, pbar=pbar, wide_angle=wide_angle)
+            window, edgesin, ellsin=ellsin, bin=bin, batch_size=batch_size, pbar=pbar, wide_angle=wide_angle, flags=flags)
     observable = Mesh3SpectrumPoles([Mesh3SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes[ill], num_raw=jnp.zeros_like(bin.xavg[..., 0]),
                                                        basis=bin.basis, ell=ell) for ill, ell in enumerate(bin.ells)])
     kin = jnp.asarray(kin)
@@ -1600,7 +1673,8 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     matrix (nrow, len(ellsin) x npoint), identity matrix or None, theory points (npoint, 3), None (no theory edges), theory
     multipoles, wide-angle orders).
     """
-    if 'wa_orders' in window.labels(return_type='keys') and any(np.any(np.asarray(wa)) for wa in window.wa_orders):
+    periodic = isinstance(window, MeshAttrs)  # The window matrix is then the identity matrix, which only accounts for the binning
+    if not periodic and 'wa_orders' in window.labels(return_type='keys') and any(np.any(np.asarray(wa)) for wa in window.wa_orders):
         raise NotImplementedError('wide-angle window orders are not supported')
     ells, ellsin = list(bin.ells), [ell if np.ndim(ell) else int(ell) for ell in ellsin]
     columns = [(int(ell[0]), int(ell[1]), False) if np.ndim(ell) else (ell, 0, True) for ell in ellsin]   # theory columns (L', M', Legendre?)
@@ -1609,27 +1683,30 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     basis = _get_scoccimarro_theory_basis(edgesin[0] if isinstance(edgesin, (tuple, list)) else edgesin, basis='cubic')
     nnode = len(basis['knodes'])
 
-    # 2. Window multipoles: the measured ones, plus the transpose (l2, l1, L) of any not measured
-    s = np.asarray(next(iter(window)).coords()['s1'])
-    parts = []  # (l1, l2, L, Q)
-    for ell in window.ells:
-        Q = np.asarray(window.get(tuple(ell)).value()).real
-        parts.append(tuple(ell) + (Q,))
-        if ell[0] != ell[1] and (ell[1], ell[0], ell[2]) not in [tuple(e) for e in window.ells]:
-            parts.append((ell[1], ell[0], ell[2], Q.T))
-    if not any(part[:3] == (0, 0, 0) for part in parts): raise ValueError('window must contain Q000')
     # quadrature rules per multipole
     def get_rules(ell):
         return default_scoccimarro_rules_iso if ell == (0, 0, 0) else default_scoccimarro_rules_aniso
 
-    passes = {}  # multipoles with the same rules are integrated in one pass (one set of compiled kernels)
-    for part in parts:
-        passes.setdefault(tuple(sorted(get_rules(part[:3]).items())), []).append(part)
+    rows_fn = []
+    if not periodic:
+        # 2. Window multipoles: the measured ones, plus the transpose (l2, l1, L) of any not measured
+        s = np.asarray(next(iter(window)).coords()['s1'])
+        parts = []  # (l1, l2, L, Q)
+        for ell in window.ells:
+            Q = np.asarray(window.get(tuple(ell)).value()).real
+            parts.append(tuple(ell) + (Q,))
+            if ell[0] != ell[1] and (ell[1], ell[0], ell[2]) not in [tuple(e) for e in window.ells]:
+                parts.append((ell[1], ell[0], ell[2], Q.T))
+        if not any(part[:3] == (0, 0, 0) for part in parts): raise ValueError('window must contain Q000')
 
-    # 3. Kernel magnitudes, from the window extent and the theory grid
-    Q000 = next(part[3] for part in parts if part[:3] == (0, 0, 0))
-    qgrid = _get_scoccimarro_qgrid(s, Q000, basis, kmax=np.max(bin.edges))
-    rows_fn = [_get_scoccimarro_window_rows(group, s, qgrid, ells, columns, basis, dict(key), batch_size=batch_size) for key, group in passes.items()]
+        passes = {}  # multipoles with the same rules are integrated in one pass (one set of compiled kernels)
+        for part in parts:
+            passes.setdefault(tuple(sorted(get_rules(part[:3]).items())), []).append(part)
+
+        # 3. Kernel magnitudes, from the window extent and the theory grid
+        Q000 = next(part[3] for part in parts if part[:3] == (0, 0, 0))
+        qgrid = _get_scoccimarro_qgrid(s, Q000, basis, kmax=np.max(bin.edges))
+        rows_fn = [_get_scoccimarro_window_rows(group, s, qgrid, ells, columns, basis, dict(key), batch_size=batch_size) for key, group in passes.items()]
 
     # 4. Rows, split over the jax processes. The identity row is the q = 0 limit: the basis averaged over the output bin
     #    (Legendre L' = L block only)
@@ -1637,7 +1714,8 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     selected = np.arange(len(edges)) if rows is None else np.asarray(rows)
     mine = selected[jax.process_index()::jax.process_count()]
     value = np.zeros((len(mine), len(ellsin) * nnode))   # columns: theory multipole, then node
-    identity = np.zeros_like(value) if return_identity else None
+    # For a periodic box, the rows of the window matrix are those of the identity matrix
+    identity = value if periodic else np.zeros_like(value) if return_identity else None
     rules_identity, inodes, shape = get_rules((0, 0, 0)), basis['inodes'], basis['shape']
     if pbar and jax.process_index() == 0:
         from tqdm import tqdm
@@ -1646,8 +1724,8 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
         mine_iter = mine
     for irow, row in enumerate(mine_iter):
         ell, edge = edges[row]
-        value[irow] = sum(fn(edge, ell) for fn in rows_fn).T.ravel()
-        if return_identity and ell in ellsin:
+        if rows_fn: value[irow] = sum(fn(edge, ell) for fn in rows_fn).T.ravel()
+        if identity is not None and ell in ellsin:
             points, weights = _get_scoccimarro_bin_rule(edge, rules_identity['nbin'], rules_identity['ntet'])
             box = np.einsum('p,px,py,pz->xyz', weights, *[np.asarray(_get_scoccimarro_basis_weights(jnp.asarray(points[:, axis]), basis, shape[axis])) for axis in range(3)])
             identity[irow, ellsin.index(ell) * nnode:(ellsin.index(ell) + 1) * nnode] = box.ravel()[(inodes[:, 0] * shape[1] + inodes[:, 1]) * shape[2] + inodes[:, 2]]
@@ -1706,7 +1784,7 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     return value, identity[0] if return_identity else None, kpoints, None, list(ellsin), [(0, 0)] * len(ellsin)
 
 
-def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=None, batch_size=None, pbar=False, wide_angle=False):
+def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=None, batch_size=None, pbar=False, wide_angle=False, flags=('quadrature',)):
     """Sugiyama window through the harmonic (TripoSH) convolution: (matrix, None, theory k, theory k edges, theory ells, wide-angle orders)."""
     ells = bin.ells
     if isinstance(edgesin, ObservableTree):
@@ -1734,13 +1812,44 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
 
     ellsin = [(ellin[0], tuple(ellin[1])) if isinstance(ellin[0], tuple) else (ellin, (0, 0)) for ellin in ellsin]
 
+    def get_passes(ellin, wain, ell):
+        # Theory multipoles contributing to the observed `ell`: `ellin` itself, plus its
+        # k1 <-> k2 swap wherever that swap is not already a requested theory multipole.
+        # Returned as (theory ell, swap, coeffs), coeff-less pairs dropped -- so the progress
+        # bar below counts exactly the passes the loop then runs.
+        ellin_swap = tuple(ellin[1::-1]) + ellin[2:]
+        toret = [(ellin, False)]
+        if ellin[1] != ellin[0] and (ellin_swap, wain) not in ellsin:
+            toret.append((ellin_swap, True))
+        return [(ellt, swap, coeffs) for ellt, swap in toret
+                if (coeffs := get_wide_angle3_window_coeffs(ell, ellt, wain=wain, wide_angle=wide_angle))]
+
+    if isinstance(window, MeshAttrs):
+        # Fraction of the k-space volume of each output bin that lies in each theory bin, product of the two legs, (nbins, nbinsin)
+        out_edges, in_edges = np.asarray(bin.edges)[:, None], np.asarray(edgesin)[None]
+        binning = {}
+        for swap in [False, True]:  # with swap, the first leg of the output bin reads the second leg of the theory bin
+            leg_edges = in_edges[:, :, ::-1] if swap else in_edges
+            overlap = np.minimum(out_edges[..., 1], leg_edges[..., 1])**3 - np.maximum(out_edges[..., 0], leg_edges[..., 0])**3
+            binning[swap] = np.prod(np.clip(overlap, 0., None) / (out_edges[..., 1]**3 - out_edges[..., 0]**3), axis=-1)
+        wmat = np.zeros((len(ells), len(bin.edges), len(ellsin), len(edgesin)))
+        for (ill, ell), (illin, (ellin, wain)) in itertools.product(enumerate(ells), enumerate(ellsin)):
+            for _, swap, coeffs in get_passes(ellin, wain, ell):
+                # Only Q_000 = 1 contributes, the other window multipoles being zero
+                wmat[ill, :, illin] += sum(coeff for q, n, coeff in coeffs if tuple(q) == (0, 0, 0) and tuple(n) == (0, 0)) * binning[swap]
+        wmat = wmat.reshape(len(ells) * len(bin.edges), -1)
+        return wmat, None, jnp.mean(edgesin, axis=-1), edgesin, [ell[0] for ell in ellsin], [ell[1] for ell in ellsin]
+
     kout = bin.xavg
 
     from .fftlog import SpectrumToCorrelation, CorrelationToSpectrum
     from .cov2 import matrix_spline_interp, matrix_rebin
+    from .utils import BesselIntegral
 
     # interp_order=1, not 3. A cubic spline basis rings. Defined here, before the nested helpers that close over it.
+    # 'cubic' applies to the output-bin average only, which does not ring.
     interp_order = 1
+    out_interp_order = 3 if 'cubic' in flags else interp_order
 
     # Per-bin work is only a few length-n FFTs, so with batch_size = 1 (what lax.map does when given
     # None) the run is dominated by launch latency rather than arithmetic -- most of all on a GPU.
@@ -1756,7 +1865,7 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
     window_has_wa = 'wa_orders' in window.labels(return_type='keys')
     window_labels = window.labels(return_type='flatten')
 
-    def get_w_rect_label(q, wain):
+    def get_w_label(q, wain):
         r"""Label of the window multipole a term reads, and whether it comes in transposed.
 
         :math:`Q^{(n_1, n_2)}_{\ell_1\ell_2L}(r_1, r_2) = Q^{(n_2, n_1)}_{\ell_2\ell_1L}(r_2, r_1)`: a transposed read
@@ -1776,13 +1885,13 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
         if kw_transpose in window_labels: return kw_transpose, True
         return kw, False
 
-    def has_w_rect(q, wain):
+    def has_w(q, wain):
         """Whether ``window`` carries this multipole at all; absent ones contribute exactly zero."""
-        kw, _ = get_w_rect_label(q, wain)
+        kw, _ = get_w_label(q, wain)
         return kw in window_labels
 
-    def get_w_rect(q, wain):
-        kw, transpose = get_w_rect_label(q, wain)
+    def get_w(q, wain):
+        kw, transpose = get_w_label(q, wain)
         if kw in window_labels:
             value = window.get(**kw).value().real
             if transpose:
@@ -1794,7 +1903,7 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
 
     def get_kernel(terms):
         """Window kernel sum coeff Q^{(n1, n2)}_w(r1, r2) r1^n1 r2^n2 of a list of (w, (n1, n2), coeff) terms."""
-        return sum(coeff * get_w_rect(q, n) * s_window[0][:, None]**n[0] * s_window[1][None, :]**n[1] for q, n, coeff in terms)
+        return sum(coeff * get_w(q, n) * s_window[0][:, None]**n[0] * s_window[1][None, :]**n[1] for q, n, coeff in terms)
 
     def axis_basis_matrices(edges, k_axes, kind, nsub=1):
         """Per-axis (separable) replacement for the sharp tophat/read: build,
@@ -1845,7 +1954,7 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
                 else:
                     # opposite direction: the transformed spectrum is known on the fftlog grid and
                     # is read at the sub-nodes, then averaged over the bin with the k^2 measure
-                    Msub = matrix_spline_interp(kk, jnp.asarray(ksub.ravel()), interp_order=interp_order)
+                    Msub = matrix_spline_interp(kk, jnp.asarray(ksub.ravel()), interp_order=out_interp_order)
                     Msub = Msub.reshape(*ksub.shape, Msub.shape[-1])                     # (n_unique, nsub, n_k)
                     wsub = jnp.asarray(wsub_bin * ksub**2)
                     M = jnp.sum(wsub[..., None] * Msub, axis=1) / jnp.sum(wsub, axis=-1)[:, None]
@@ -1859,9 +1968,51 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
                 in_range = (kk >= lo) & (kk <= hi)
                 M = M * in_range[:, None]
             else:
-                M = matrix_rebin(unique_edges, kk, wt=kk**2, interp_order=interp_order)
+                M = matrix_rebin(unique_edges, kk, wt=kk**2, interp_order=out_interp_order)
             matrices.append(M)
         return jnp.asarray(index_per_bin), matrices
+
+    def axis_tophat_matrices(edges, s_axes, ells):
+        """'tophat' flag: for each axis, the configuration-space top hat of each distinct theory bin, of shape (n_s_axis, n_unique_axis),
+        in the order of the index of :func:`axis_basis_matrices`, for the multipole ``ells[axis]`` of that leg; the convention (prefactor
+        and per-axis phase) is that of :class:`SpectrumToCorrelation`."""
+        edges = np.asarray(edges)
+        centers = edges.mean(axis=-1)
+        matrices = []
+        for d in range(centers.shape[-1]):
+            _, first_idx = np.unique(centers[:, d], return_index=True)
+            unique_edges = jnp.asarray(edges[first_idx, d, :])
+            matrices.append(BesselIntegral(unique_edges, jnp.asarray(s_axes[d]), ell=ells[d], edges=True, method='exact', mode='backward').w)
+        return matrices
+
+    if 'quadrature' in flags:
+        from .utils import get_spherical_jn_tophat_integral
+
+        def axis_unique_edges(edges):
+            """Per axis, the distinct bin edges (n_unique, 2) and the index of each bin's (nbins, ndim) among them."""
+            edges = np.asarray(edges)
+            centers = edges.mean(axis=-1)
+            index, unique = np.empty(centers.shape, dtype=np.int64), []
+            for axis in range(centers.shape[-1]):
+                _, first_idx, inverse = np.unique(centers[:, axis], return_index=True, return_inverse=True)
+                index[:, axis] = inverse
+                unique.append(edges[first_idx, axis, :])
+            return index, unique
+
+        quad_index_in, quad_edges_in = axis_unique_edges(edgesin)
+        quad_index_out, quad_edges_out = axis_unique_edges(bin.edges)
+        kmax = max(edges.max() for edges in quad_edges_in) + max(edges.max() for edges in quad_edges_out)
+        window_values = [np.abs(np.asarray(pole.value().real)) for pole in window]
+        quad_nodes, quad_weights, quad_interp = [], [], []
+        for axis in range(2):
+            swindow = np.asarray(s_window[axis])
+            # envelope of the window multipoles along this leg, each relative to its maximum
+            profile = np.max([value.max(axis=1 - axis) / value.max() for value in window_values if value.max() > 0.], axis=0)
+            nodes, weights = _get_window_quadrature_nodes(swindow, profile, kmax)
+            quad_nodes.append(jnp.asarray(nodes))
+            quad_weights.append(jnp.asarray(weights))
+            # Q along this leg onto the nodes: cubic spline in ln s through the window's own s nodes
+            quad_interp.append(matrix_spline_interp(np.log(swindow), np.log(nodes), interp_order=3))
 
     wmat_tmp = {}
 
@@ -1875,19 +2026,6 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
         from tqdm import tqdm
         return tqdm(total=total, desc='window terms',
                     bar_format='{l_bar}{bar}| {n:.0f}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]')
-
-
-    def get_passes(ellin, wain, ell):
-        # Theory multipoles contributing to the observed `ell`: `ellin` itself, plus its
-        # k1 <-> k2 swap wherever that swap is not already a requested theory multipole.
-        # Returned as (theory ell, swap, coeffs), coeff-less pairs dropped -- so the progress
-        # bar below counts exactly the passes the loop then runs.
-        ellin_swap = tuple(ellin[1::-1]) + ellin[2:]
-        toret = [(ellin, False)]
-        if ellin[1] != ellin[0] and (ellin_swap, wain) not in ellsin:
-            toret.append((ellin_swap, True))
-        return [(ellt, swap, coeffs) for ellt, swap in toret
-                if (coeffs := get_wide_angle3_window_coeffs(ell, ellt, wain=wain, wide_angle=wide_angle))]
 
     passes = {(ellin, wain, ell): get_passes(ellin, wain, ell) for ellin, wain in ellsin for ell in ells}
     progress = make_pbar(sum(map(len, passes.values())))
@@ -1907,39 +2045,65 @@ def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=
             # brute-force, multipole-free convolution (claude_window_b202_ellwmax/brute_window.py).
             sign_out = -1. if ell[0] % 2 else 1.
 
-            def convolve(idx, swap=False, sign_in=1.):
-                idx_axes = (index_in_swap if swap else index_in)[idx]
-                theory = Min_axes[0][:, idx_axes[0]][:, None] * Min_axes[1][:, idx_axes[1]][None, :]
-                correlation = sign_in * to_correlation(theory)[1]
-                correlation = correlation * Qs
-                # Separable output rebin: Mout_axes[d] is small
-                # (n_unique_axis, n_k_axis), so this never materializes
-                # a (nbins1 x nbins2, n_k1 x n_k2) dense tensor -- only
-                # the same (n_k1, n_k2) grid tophat/read already used.
-                rebinned = Mout_axes[0] @ (sign_out * to_spectrum(correlation)[1]) @ Mout_axes[1].T
-                return rebinned[index_out[:, 0], index_out[:, 1]]
+            if 'quadrature' in flags:
+                # Per leg d: output side, the k^2-weighted average of j_ell_d(k s) over each distinct output bin, with the forward
+                # convention 4 pi (-1)^(ell // 2) of CorrelationToSpectrum, times the quadrature weights (incl. s^2), (nquad_d, n_out_d)
+                jout = [quad_weights[d][:, None] * (-1)**(ell[d] // 2) * get_spherical_jn_tophat_integral(ell[d])(quad_nodes[d], jnp.asarray(quad_edges_out[d]))
+                        / (1. / 3. * (quad_edges_out[d][:, 1]**3 - quad_edges_out[d][:, 0]**3)) for d in range(2)]
+                tmp = jnp.zeros(shape=(len(kout), len(edgesin)))
+                for ellt, swap, wcoeffs in passes[ellin, wain, ell]:
+                    Qs = jnp.broadcast_to(get_kernel(wcoeffs), tuple(len(s) for s in s_window))
+                    Qquad = quad_interp[0] @ Qs @ quad_interp[1].T  # (nquad_0, nquad_1)
+                    # theory side: top hat of each distinct theory bin of leg d, for theory leg multipole ellt[d], (nquad_d, n_in_d);
+                    # with swap, leg d reads the theory bin's other leg (the theory grid is symmetric), as in convolve below
+                    tophat = [BesselIntegral(jnp.asarray(quad_edges_in[d]), quad_nodes[d], ell=ellt[d], edges=True, method='exact', mode='backward').w for d in range(2)]
+                    index_in = quad_index_in[:, ::-1] if swap else quad_index_in
+                    # leg 0 contracted with Q for each distinct output bin of leg 0: (n_out_0, n_in_0, nquad_1)
+                    leg0 = jnp.einsum('no,ni,nm->oim', jout[0], tophat[0], Qquad)
+                    # then leg 1, for each output bin: (nbins_out, n_in_0, n_in_1)
+                    full = jnp.einsum('bim,mb,mj->bij', leg0[quad_index_out[:, 0]], jout[1][:, quad_index_out[:, 1]], tophat[1])
+                    sign_in = -1. if ellt[0] % 2 else 1.
+                    tmp += sign_out * sign_in * full[:, index_in[:, 0], index_in[:, 1]]
+                    progress.update(1)
+            else:
+                def convolve(idx, swap=False, sign_in=1., tophat_axes=None):
+                    idx_axes = (index_in_swap if swap else index_in)[idx]
+                    if tophat_axes is not None:
+                        # the theory bin's top hat on each leg, analytically, on the window's s grid
+                        correlation = sign_in * tophat_axes[0][:, idx_axes[0]][:, None] * tophat_axes[1][:, idx_axes[1]][None, :]
+                    else:
+                        theory = Min_axes[0][:, idx_axes[0]][:, None] * Min_axes[1][:, idx_axes[1]][None, :]
+                        correlation = sign_in * to_correlation(theory)[1]
+                    correlation = correlation * Qs
+                    # Separable output rebin: Mout_axes[d] is small
+                    # (n_unique_axis, n_k_axis), so this never materializes
+                    # a (nbins1 x nbins2, n_k1 x n_k2) dense tensor -- only
+                    # the same (n_k1, n_k2) grid tophat/read already used.
+                    rebinned = Mout_axes[0] @ (sign_out * to_spectrum(correlation)[1]) @ Mout_axes[1].T
+                    return rebinned[index_out[:, 0], index_out[:, 1]]
 
-            tmp = jnp.zeros(shape=(len(kout), len(edgesin)))
-            # fftlog
-            # lowring=False, xy=1: align the transforms' grids exactly. Every ellwmax > 0 coupling
-            # here transforms forward (ellin) and back (ell) at different orders, and with per-kernel low-ringing offsets the
-            # window would be multiplied on a grid shifted by up to one spacing from where
-            # the correlation actually lives.
-            to_spectrum = CorrelationToSpectrum(s=tuple(next(iter(window)).coords().values()), ell=ell, check_level=1, minfolds=0, lowring=False, xy=1.)
-            # Sub-nodes, fixed at their converged values: 16 Gauss-Legendre per theory bin per axis build the theory basis,
-            # 8 refine the output-bin average. The multipoles B_{l1 l2 L}(k1, k2) bin only two legs, and the output measure
-            # k1^2 k2^2 factorizes, so the separable `rebin` already gives the exact 2-D output-bin average.
-            index_in, Min_axes = axis_basis_matrices(edgesin, to_spectrum.k, kind='spline', nsub=16)
-            index_in_swap = index_in[:, ::-1]
-            index_out, Mout_axes = axis_basis_matrices(bin.edges, to_spectrum.k, kind='rebin', nsub=8)
+                tmp = jnp.zeros(shape=(len(kout), len(edgesin)))
+                # fftlog
+                # lowring=False, xy=1: align the transforms' grids exactly. Every ellwmax > 0 coupling
+                # here transforms forward (ellin) and back (ell) at different orders, and with per-kernel low-ringing offsets the
+                # window would be multiplied on a grid shifted by up to one spacing from where
+                # the correlation actually lives.
+                to_spectrum = CorrelationToSpectrum(s=tuple(next(iter(window)).coords().values()), ell=ell, check_level=1, minfolds=0, lowring=False, xy=1.)
+                # Sub-nodes, fixed at their converged values: 16 Gauss-Legendre per theory bin per axis build the theory basis,
+                # 8 refine the output-bin average. The multipoles B_{l1 l2 L}(k1, k2) bin only two legs, and the output measure
+                # k1^2 k2^2 factorizes, so the separable `rebin` already gives the exact 2-D output-bin average.
+                index_in, Min_axes = axis_basis_matrices(edgesin, to_spectrum.k, kind='spline', nsub=16)
+                index_in_swap = index_in[:, ::-1]
+                index_out, Mout_axes = axis_basis_matrices(bin.edges, to_spectrum.k, kind='rebin', nsub=8)
 
-            for ellt, swap, wcoeffs in passes[ellin, wain, ell]:
-                Qs = get_kernel(wcoeffs)
-                to_correlation = SpectrumToCorrelation(k=to_spectrum.k, ell=ellt, minfolds=0, lowring=False, xy=1.)
-                term = jax.lax.map(partial(convolve, swap=swap, sign_in=-1. if ellt[0] % 2 else 1.), jnp.arange(edgesin.shape[0]), batch_size=batch_size).T
-                if pbar: jax.block_until_ready(term)
-                tmp += term
-                progress.update(1)
+                for ellt, swap, wcoeffs in passes[ellin, wain, ell]:
+                    Qs = get_kernel(wcoeffs)
+                    to_correlation = SpectrumToCorrelation(k=to_spectrum.k, ell=ellt, minfolds=0, lowring=False, xy=1.)
+                    tophat_axes = axis_tophat_matrices(edgesin, s_window, ellt[:2]) if 'tophat' in flags else None
+                    term = jax.lax.map(partial(convolve, swap=swap, sign_in=-1. if ellt[0] % 2 else 1., tophat_axes=tophat_axes), jnp.arange(edgesin.shape[0]), batch_size=batch_size).T
+                    if pbar: jax.block_until_ready(term)
+                    tmp += term
+                    progress.update(1)
 
             wmat_tmp[ellin, wain].append(tmp)
 
@@ -2171,27 +2335,18 @@ def _get_scoccimarro_window_rows(parts, s, qgrid, ells, columns, basis, rules, q
     sgrid = np.arange(0., s.max() + ds / 2., ds)
     wgrid = np.full(len(sgrid), ds); wgrid[[0, -1]] = ds / 2.
 
-    def interp_matrix(x, xp):  # (len(x), len(xp)) linear interpolation weights, x clipped to xp's range
-        x = np.clip(x, xp[0], xp[-1])
-        j = np.clip(np.searchsorted(xp, x) - 1, 0, len(xp) - 2)
-        frac = (x - xp[j]) / (xp[j + 1] - xp[j])
-        toret = np.zeros((len(x), len(xp)))
-        toret[np.arange(len(x)), j] = 1. - frac
-        toret[np.arange(len(x)), j + 1] = frac
-        return toret
-
     # bilinear interpolation of Q as R Q R^T: a 2D interpolator on the (nsgrid, nsgrid) grid needs ~20 GB
-    R = interp_matrix(np.log(np.maximum(sgrid, s[0])), np.log(s)) * (sgrid <= s[-1])[:, None]
+    R = np.asarray(matrix_linear_interp(np.log(np.maximum(sgrid, s[0])), np.log(s)))  # first value below s[0], zero above s[-1]
     ellmax = max(max(part[:2]) for part in parts)
     hankel = {ell: jnp.asarray(spherical_jn(ell, qmid[:, None] * sgrid) * sgrid**2 * wgrid) @ jnp.asarray(R) for ell in range(ellmax + 1)}
     interp = {}
     for ell in range(ellmax + 1):
-        P = interp_matrix(qmid**2, qnodes**2)
+        P = np.array(matrix_linear_interp(qmid**2, qnodes**2))  # a writable copy; zero above the last node
         if ell:
             P[:, 1] += P[:, 0]  # A / q^ell constant below the first non-zero node
             P[:, 0] = 0.
             P[:, 1:] *= (qmid[:, None] / qnodes[1:])**ell
-        interp[ell] = P * (qmid <= qnodes[-1])[:, None]
+        interp[ell] = P
     volume = 4. * np.pi * qmid**2 * np.diff(qedges)
     toret = []
     for l1, l2, L, Q in parts:
