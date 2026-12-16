@@ -1965,6 +1965,11 @@ class MeshAttrs(object):
         return self.boxsize / self.meshsize
 
     @property
+    def boxstart(self):
+        """Lower corner of the box, the position of the first mesh node."""
+        return self.boxcenter - self.boxsize / 2.
+
+    @property
     def kfun(self):
         """Fundamental wavenumber."""
         return 2. * np.pi / self.boxsize
@@ -1998,7 +2003,7 @@ class MeshAttrs(object):
         spacing = self.cellsize
         dtype = self.rdtype
         if kind == 'position':
-            offset = self.boxcenter - self.boxsize / 2.
+            offset = self.boxstart
         if kind == 'index':
             spacing = 1
             kind = 'position'
