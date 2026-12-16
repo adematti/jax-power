@@ -82,11 +82,6 @@ from .utils import get_legendre, get_Ylm, register_pytree_dataclass
 prod = partial(functools.reduce, operator.mul)
 
 
-def _complex_attrs(mattrs):
-    """The full complex grid the collapsed fields live on."""
-    return mattrs.clone(dtype=mattrs.cdtype)
-
-
 # ======================================================================================
 # soft modes
 # ======================================================================================
@@ -124,50 +119,60 @@ class BinSoftModes(object):
     def __init__(self, mattrs: MeshAttrs | BaseMeshField, edges=None):
         if not isinstance(mattrs, MeshAttrs):
             mattrs = mattrs.attrs
-        mattrs = _complex_attrs(mattrs)
+        # The collapsed fields live on the full complex grid
+        mattrs = mattrs.clone(dtype=mattrs.cdtype)
         meshsize = np.asarray(mattrs.meshsize)
         kfun = np.asarray(mattrs.kfun)
         if edges is None:
             edges = {}
         if isinstance(edges, dict):
+            # Shell centers at the multiples of step, edges half-way between them
             step = edges.get('step', kfun.min())
             qmax = edges.get('max', 0.03)
-            nq = int(np.floor(qmax / step + 0.5))
-            edges = step * (np.arange(nq + 1) + 0.5)
+            nshells_above_zero = int(np.floor(qmax / step + 0.5))
+            edges = step * (np.arange(nshells_above_zero + 1) + 0.5)
         edges = np.asarray(edges, dtype='f8')
         if edges.ndim == 2:
+            # (nshells, 2) edges, contiguous: flattened to the 1D edges
             assert np.allclose(edges[1:, 0], edges[:-1, 1])
             edges = np.append(edges[:, 0], edges[-1, 1])
-        assert edges.ndim == 1 and len(edges) >= 2 and edges[0] > 0., 'edges must be increasing and start above the zero mode'
+        assert edges.ndim == 1 and len(edges) >= 2 and edges[0] > 0., \
+            'edges must be increasing and start above the zero mode'
         qmax = edges[-1]
         # The soft cube, in units of the fundamental frequencies; small, so numpy throughout
         nmax = np.floor(qmax / kfun).astype(int)
         assert np.all(2 * nmax < meshsize), 'the soft cube must fit in the grid'
-        grids = np.meshgrid(*[np.arange(-n, n + 1) for n in nmax], indexing='ij')
-        ivec = np.stack([g.ravel() for g in grids], axis=-1)  # (nmodes, ndim)
+        # Integer wavevectors of the cube and their norm
+        grids = np.meshgrid(*[np.arange(-nmax_axis, nmax_axis + 1) for nmax_axis in nmax], indexing='ij')
+        ivec = np.stack([grid.ravel() for grid in grids], axis=-1)  # (nmodes, ndim)
         qvec = ivec * kfun
         qnorm = np.sqrt(np.sum(qvec**2, axis=-1))
+        # Shell index of each mode
         ibin = np.digitize(qnorm, edges)  # 0 below edges[0], len(edges) above
         zero = np.all(ivec == 0, axis=-1)
         ibin = np.where(zero, 0, ibin)  # zero mode is shell 0; other modes below edges[0] are dropped
         keep = zero | ((ibin >= 1) & (ibin < len(edges)))
         ivec, qnorm, ibin = ivec[keep], qnorm[keep], ibin[keep]
+        # Sorted by shell, then by |q|: a shell is a contiguous slice
         order = np.lexsort((qnorm, ibin))
         ivec, qnorm, ibin = ivec[order], qnorm[order], ibin[order]
         nshells = len(edges)
+        # Flat cube index of q and of -q
         cube_shape = tuple(2 * nmax + 1)
         cube_index = np.ravel_multi_index(tuple(ivec[:, axis] + nmax[axis] for axis in range(len(nmax))), cube_shape)
         mcube_index = np.ravel_multi_index(tuple(-ivec[:, axis] + nmax[axis] for axis in range(len(nmax))), cube_shape)
         # Position of -q in the sorted list
-        lookup = {int(i): pos for pos, i in enumerate(cube_index)}
-        mirror = np.array([lookup[int(i)] for i in mcube_index], dtype='i8')
+        lookup = {int(index): position for position, index in enumerate(cube_index)}
+        mirror = np.array([lookup[int(index)] for index in mcube_index], dtype='i8')
+        # Per shell: number of modes, mean |q|, slice offsets; shell 0 (the zero mode) gets the edges (0, 0)
         nmodes = np.bincount(ibin, minlength=nshells)
         qavg = np.bincount(ibin, weights=qnorm, minlength=nshells) / np.maximum(nmodes, 1)
-        offsets = tuple(int(x) for x in np.concatenate([[0], np.cumsum(nmodes)]))
+        offsets = tuple(int(offset) for offset in np.concatenate([[0], np.cumsum(nmodes)]))
         full_edges = np.concatenate([[[0., 0.]], np.column_stack([edges[:-1], edges[1:]])], axis=0)
-        self.__dict__.update(edges=jnp.asarray(full_edges), qavg=jnp.asarray(qavg), nmodes=jnp.asarray(nmodes), mattrs=mattrs,
-                             nmax=tuple(int(n) for n in nmax), cube_index=staticarray(cube_index), mirror=staticarray(mirror),
-                             ibin=staticarray(ibin), offsets=offsets, nshells=nshells)
+        self.__dict__.update(edges=jnp.asarray(full_edges), qavg=jnp.asarray(qavg), nmodes=jnp.asarray(nmodes),
+                             mattrs=mattrs, nmax=tuple(int(nmax_axis) for nmax_axis in nmax),
+                             cube_index=staticarray(cube_index), mirror=staticarray(mirror), ibin=staticarray(ibin),
+                             offsets=offsets, nshells=nshells)
 
     @property
     def size(self):
@@ -177,9 +182,9 @@ class BinSoftModes(object):
     def _dft_matrix(self, axis, dtype):
         r""":math:`e^{-2 i \pi m n / N}` for the soft frequencies :math:`m` and the grid indices :math:`n` of one axis."""
         size = int(self.mattrs.meshsize[axis])
-        m = np.arange(-self.nmax[axis], self.nmax[axis] + 1)
+        soft_index = np.arange(-self.nmax[axis], self.nmax[axis] + 1)
         # Integer phases, reduced modulo N before the division, so that large grids lose no precision
-        phase = (m[:, None] * np.arange(size)[None, :]) % size
+        phase = (soft_index[:, None] * np.arange(size)[None, :]) % size
         return jnp.asarray(np.exp(-2j * np.pi * phase / size), dtype=dtype)
 
     def transform(self, value, method='auto'):
@@ -195,7 +200,9 @@ class BinSoftModes(object):
         """
         value = value.value if isinstance(value, BaseMeshField) else value
         if method == 'auto':
-            method = 'dft' if max(2 * n + 1 for n in self.nmax) <= 2. * np.log2(max(int(m) for m in self.mattrs.meshsize)) else 'pruned'
+            # Partial sum for a narrow cube, else a 1D FFT on the last axis and the partial sum on the others
+            cube_width = max(2 * nmax_axis + 1 for nmax_axis in self.nmax)
+            method = 'dft' if cube_width <= 2. * np.log2(max(int(size) for size in self.mattrs.meshsize)) else 'pruned'
         if method == 'fft':
             return self._fft_transform(value)
         if method == 'pruned':
@@ -207,15 +214,17 @@ class BinSoftModes(object):
         # appended at the end, and the axes still to contract keep their positions.
         for axis in reversed(range(ndim)):
             out = jnp.tensordot(out, self._dft_matrix(axis, dtype), axes=([axis], [1]))
+        # Back to (x, y, z) soft axes, then the cube's modes in shell order
         out = jnp.transpose(out, tuple(reversed(range(ndim))))
         return jnp.take(out.reshape(-1), jnp.asarray(self.cube_index), axis=0)
 
     def _pruned_transform(self, value):
         """1D FFT along the last (local) axis, its soft frequencies kept, then the partial sum over the two others."""
         dtype = (1j * jnp.zeros((), dtype=value.dtype)).dtype
-        size, n = int(self.mattrs.meshsize[-1]), self.nmax[-1]
+        size, nmax_axis = int(self.mattrs.meshsize[-1]), self.nmax[-1]
+        # FFT of the last axis, keeping its frequencies -nmax..nmax
         out = jnp.fft.fft(value.astype(dtype), axis=-1)
-        out = jnp.take(out, jnp.asarray(np.arange(-n, n + 1) % size), axis=-1)
+        out = jnp.take(out, jnp.asarray(np.arange(-nmax_axis, nmax_axis + 1) % size), axis=-1)
         # Contract the remaining axes, last first, as the partial sum does; the soft axes pile up at the end
         ndim = out.ndim
         for axis in reversed(range(ndim - 1)):
@@ -229,12 +238,13 @@ class BinSoftModes(object):
         cattrs = self.mattrs
         out = cattrs.r2c(value.astype(cattrs.dtype))
         # Which array dimension holds which Cartesian axis: the one along which its frequencies vary
-        dims = [int(np.argmax(np.shape(k))) for k in cattrs.kcoords(kind='index', sparse=True)]
-        for axis, dim in enumerate(dims):
-            size, n = int(self.mattrs.meshsize[axis]), self.nmax[axis]
-            out = jnp.take(out, jnp.asarray(np.arange(-n, n + 1) % size), axis=dim)
+        array_dims = [int(np.argmax(np.shape(kcoord))) for kcoord in cattrs.kcoords(kind='index', sparse=True)]
+        # Keep the frequencies -nmax..nmax of each axis
+        for axis, array_dim in enumerate(array_dims):
+            size, nmax_axis = int(self.mattrs.meshsize[axis]), self.nmax[axis]
+            out = jnp.take(out, jnp.asarray(np.arange(-nmax_axis, nmax_axis + 1) % size), axis=array_dim)
         # Back to (x, y, z) order, the cube's own
-        out = jnp.transpose(out, dims)
+        out = jnp.transpose(out, array_dims)
         return jnp.take(out.reshape(-1), jnp.asarray(self.cube_index), axis=0)
 
     def conj_mirror(self, soft):
@@ -244,18 +254,20 @@ class BinSoftModes(object):
     def hermitian_part(self, soft, imag=False):
         """Transform of the real (or imaginary) part of the field whose transform is ``soft``."""
         mirrored = self.conj_mirror(soft)
+        # (x(q) +- conj(x(-q))) / 2, times -i for the imaginary part
         if imag:
             return -0.5j * (soft - mirrored)
         return 0.5 * (soft + mirrored)
 
     def shell_sum(self, value):
         """Sum over the modes of each shell; ``value`` has the modes on its last axis. Returns (..., nshells)."""
-        return jnp.stack([value[..., lo:hi].sum(axis=-1) for lo, hi in zip(self.offsets[:-1], self.offsets[1:])], axis=-1)
+        return jnp.stack([value[..., start:stop].sum(axis=-1)
+                          for start, stop in zip(self.offsets[:-1], self.offsets[1:])], axis=-1)
 
     def shell_matmul(self, a, b):
         r"""Per shell, :math:`\sum_{q \in {\rm shell}} a(q) b(q)^*` for ``a`` of shape (..., na, nmodes) and ``b`` of shape (..., nb, nmodes). Returns (nshells, ..., na, nb)."""
-        return jnp.stack([jnp.matmul(a[..., lo:hi], jnp.conj(jnp.swapaxes(b[..., lo:hi], -1, -2)))
-                          for lo, hi in zip(self.offsets[:-1], self.offsets[1:])], axis=0)
+        return jnp.stack([jnp.matmul(a[..., start:stop], jnp.conj(jnp.swapaxes(b[..., start:stop], -1, -2)))
+                          for start, stop in zip(self.offsets[:-1], self.offsets[1:])], axis=0)
 
 
 # ======================================================================================
@@ -295,7 +307,8 @@ class CollapsedField(object):
 
     def clone(self, **kwargs):
         """Copy, with some attributes replaced; e.g. ``norm`` to use the survey or box normalisation of the pipeline."""
-        state = {name: getattr(self, name) for name in ['value', 'count', 'norm', 'edges', 'xavg', 'nmodes', 'soft', 'ells', 'basis', 'kind', 'los']}
+        state = {name: getattr(self, name) for name in ['value', 'count', 'norm', 'edges', 'xavg', 'nmodes', 'soft',
+                                                        'ells', 'basis', 'kind', 'los']}
         state.update(kwargs)
         return self.__class__(**state)
 
@@ -318,23 +331,20 @@ class CollapsedField(object):
         attrs = dict(los=self.los if self.los == 'local' else np.asarray(self.los))
         poles = []
         for ill, ell in enumerate(self.ells):
+            # Unnormalised spectrum of this multipole, for the lsstypes pole
             num_raw = raw[ill] * np.asarray(self.norm)
             if self.kind == 'mesh2':
-                poles.append(Mesh2SpectrumPole(k=np.asarray(self.xavg), k_edges=np.asarray(self.edges), nmodes=np.asarray(self.nmodes),
-                                               num_raw=num_raw, norm=np.asarray(self.norm) * np.ones_like(num_raw), ell=ell, attrs=attrs))
+                poles.append(Mesh2SpectrumPole(k=np.asarray(self.xavg), k_edges=np.asarray(self.edges),
+                                               nmodes=np.asarray(self.nmodes), num_raw=num_raw,
+                                               norm=np.asarray(self.norm) * np.ones_like(num_raw), ell=ell,
+                                               attrs=attrs))
             else:
-                poles.append(Mesh3SpectrumPole(k=np.asarray(self.xavg), k_edges=np.asarray(self.edges), nmodes=np.asarray(self.nmodes),
-                                               num_raw=num_raw, norm=np.asarray(self.norm), ell=ell, basis=self.basis, attrs=attrs))
+                poles.append(Mesh3SpectrumPole(k=np.asarray(self.xavg), k_edges=np.asarray(self.edges),
+                                               nmodes=np.asarray(self.nmodes), num_raw=num_raw,
+                                               norm=np.asarray(self.norm), ell=ell, basis=self.basis, attrs=attrs))
         if self.kind == 'mesh2':
             return Mesh2SpectrumPoles(poles)
         return Mesh3SpectrumPoles(poles)
-
-
-def _to_full_fourier(mesh, cattrs):
-    """Complex Fourier transform of a mesh on the full grid, as a plain array."""
-    if isinstance(mesh, ComplexMeshField):
-        mesh = mesh.c2r()
-    return cattrs.r2c(mesh.value.astype(cattrs.dtype))
 
 
 def _to_real(mesh, cattrs):
@@ -349,12 +359,9 @@ def _shard(value, cattrs):
     sharding_mesh = cattrs.sharding_mesh
     if not sharding_mesh.axis_names:
         return value
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    return jax.lax.with_sharding_constraint(value, NamedSharding(sharding_mesh, P(*sharding_mesh.axis_names)))
-
-
-def _shell_mask(knorm, edge):
-    return ((knorm >= edge[0]) & (knorm < edge[1])).astype(knorm.dtype)
+    from jax.sharding import NamedSharding, PartitionSpec
+    sharding = NamedSharding(sharding_mesh, PartitionSpec(*sharding_mesh.axis_names))
+    return jax.lax.with_sharding_constraint(value, sharding)
 
 
 def _mesh2_legs(meshes, fields, ells, los, cattrs):
@@ -375,30 +382,36 @@ def _mesh2_legs(meshes, fields, ells, los, cattrs):
     """
     los, vlos, swap = _format_los2(los, ndim=cattrs.ndim)
     kvec = cattrs.kcoords(sparse=True)
-    knorm = jnp.sqrt(sum(kk**2 for kk in kvec))
+    knorm = jnp.sqrt(sum(kcoord**2 for kcoord in kvec))
     if vlos is None:
+        # Local line of sight: the harmonics go on the first leg ('endpoint' swaps the two meshes)
         if swap: meshes = meshes[::-1]
         rmesh0 = _to_real(meshes[0], cattrs)
-        V = _to_full_fourier(meshes[1], cattrs)
+        V = cattrs.r2c(_to_real(meshes[1], cattrs))
         xvec = cattrs.rcoords(sparse=True)
         legs = []
         for ell in ells:
             if ell == 0:
+                # Monopole: no harmonic, factor 1
                 legs.append((cattrs.r2c(rmesh0), V, 1., [(None, 1., 1.)]))
                 continue
             Ylms = [get_Ylm(ell, m, reduced=False, real=True) for m in range(-ell, ell + 1)]
 
+            # Yamamoto sum U = sum_m y_lm(khat) FFT[delta_0 y_lm(xhat)], one m per scan step (checkpointed)
             @partial(jax.checkpoint, static_argnums=0)
-            def f(Ylm, carry, im):
-                carry += cattrs.r2c(rmesh0 * jax.lax.switch(im, Ylm, *xvec)) * jax.lax.switch(im, Ylm, *kvec)
+            def add_harmonic(harmonics, carry, im):
+                carry += (cattrs.r2c(rmesh0 * jax.lax.switch(im, harmonics, *xvec))
+                          * jax.lax.switch(im, harmonics, *kvec))
                 return carry, im
 
-            U = jax.lax.scan(partial(f, Ylms), init=jnp.zeros_like(V), xs=np.arange(len(Ylms)))[0]
+            U = jax.lax.scan(partial(add_harmonic, Ylms), init=jnp.zeros_like(V), xs=np.arange(len(Ylms)))[0]
             legs.append((U, V, 4. * np.pi, [(Ylm(*xvec), Ylm(*kvec), 1.) for Ylm in Ylms]))
         return legs, swap, vlos
-    U = _to_full_fourier(meshes[0], cattrs)
-    V = U if fields[1] == fields[0] else _to_full_fourier(meshes[1], cattrs)
-    mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / knorm.at[(0,) * cattrs.ndim].set(1.)
+    # Global line of sight: U = delta_0, V = L_ell(mu) delta_1, factor 2 ell + 1
+    U = cattrs.r2c(_to_real(meshes[0], cattrs))
+    V = U if fields[1] == fields[0] else cattrs.r2c(_to_real(meshes[1], cattrs))
+    # mu = khat . los, with the zero mode's norm set to 1
+    mu = sum(kcoord * los_coord for kcoord, los_coord in zip(kvec, vlos)) / knorm.at[(0,) * cattrs.ndim].set(1.)
     legs = []
     for ell in ells:
         legendre = get_legendre(ell)(mu)
@@ -421,8 +434,10 @@ def paint_contacts(particles, orders=(2, 3), **kwargs):
         ``{order: RealMeshField}``.
     """
     from .mesh import FKPField
+    # data - alpha randoms for an FKP field
     if isinstance(particles, FKPField):
         particles = particles.particles
+    # Weights to the power order, painted
     return {order: particles.clone(weights=particles.weights**order).paint(**kwargs, out='real') for order in orders}
 
 
@@ -463,52 +478,62 @@ def compute_mesh2_collapsed(*meshes: RealMeshField | ComplexMeshField, bin: BinM
     """
     meshes, fields = __format_meshes(*meshes, nmeshes=2)
     mattrs = meshes[0].attrs
-    cattrs = _complex_attrs(mattrs)
-    rdtype = mattrs.rdtype
-    norm = mattrs.meshsize.prod(dtype=rdtype) / mattrs.cellsize.prod()
+    # The collapsed fields live on the full complex grid
+    cattrs = mattrs.clone(dtype=mattrs.cdtype)
+    # Estimator normalisation, as compute_mesh2_spectrum
+    norm = mattrs.meshsize.prod(dtype=mattrs.rdtype) / mattrs.cellsize.prod()
     ells = tuple(bin.ells)
-    knorm = _shard(jnp.sqrt(sum(kk**2 for kk in cattrs.kcoords(sparse=True))), cattrs)
+    knorm = _shard(jnp.sqrt(sum(kcoord**2 for kcoord in cattrs.kcoords(sparse=True))), cattrs)
     ones = _shard(jnp.ones_like(knorm, dtype=cattrs.dtype), cattrs)
     edges = jnp.asarray(bin.edges)
+    # The Fourier legs (U, V, factor, terms) of each multipole
     legs, swap, vlos = _mesh2_legs(meshes, fields, ells, los, cattrs)
-    selfs = None
+    self_modes = None
     if contacts is not None and fields[0] == fields[1]:
         # Soft modes of the painted w^2 field, with each term's position factor; independent of the bin
         rho2 = _to_real(contacts[2], cattrs)
-        selfs = [[soft.transform(rho2 if xfactor is None else rho2 * xfactor) for xfactor, kU, kV in terms] for U, V, factor, terms in legs]
+        self_modes = [[soft.transform(rho2 if xfactor is None else rho2 * xfactor) for xfactor, kU, kV in terms]
+                      for U, V, factor, terms in legs]
 
     def per_bin(edge):
-        mask = _shell_mask(knorm, edge)
-        out = []
+        # Fourier mask of the shell
+        mask = ((knorm >= edge[0]) & (knorm < edge[1])).astype(knorm.dtype)
+        values = []
         # A leg shared by the multipoles (V for a local line of sight, U for a global one) is transformed once
         filtered = {}
 
-        def c2r_masked(X):
-            if id(X) not in filtered:
-                filtered[id(X)] = cattrs.c2r(X * mask)
-            return filtered[id(X)]
+        def c2r_masked(leg):
+            if id(leg) not in filtered:
+                filtered[id(leg)] = cattrs.c2r(leg * mask)
+            return filtered[id(leg)]
 
         for ill, (U, V, factor, terms) in enumerate(legs):
+            # Soft modes of the integrand conj(c2r[U mask]) c2r[V mask]
             value = soft.transform(jnp.conj(c2r_masked(U)) * c2r_masked(V))
-            if selfs is not None:
+            if self_modes is not None:
                 # Self pairs: sum_j w_j^2 x(x_j) e^{-i q x_j} times (1/N) sum_p kU^*(p) mask(p) kV(p + q) mask(p + q)
-                for (xfactor, kU, kV), S in zip(terms, selfs[ill]):
-                    value = value - S * soft.transform(jnp.conj(cattrs.c2r(kU * ones * mask)) * cattrs.c2r(kV * ones * mask))
-            out.append(factor * value)
+                for (xfactor, kU, kV), self_mode in zip(terms, self_modes[ill]):
+                    geometric = soft.transform(jnp.conj(cattrs.c2r(kU * ones * mask)) * cattrs.c2r(kV * ones * mask))
+                    value = value - self_mode * geometric
+            values.append(factor * value)
         if count is not None:
-            return jnp.stack(out), jnp.zeros(soft.size)
-        n = cattrs.c2r(ones * mask)
-        return jnp.stack(out), soft.transform(jnp.conj(n) * n).real
+            # Counts given: not recomputed
+            return jnp.stack(values), jnp.zeros(soft.size)
+        # Count: the same integrand built from the unit field
+        unit_filtered = cattrs.c2r(ones * mask)
+        return jnp.stack(values), soft.transform(jnp.conj(unit_filtered) * unit_filtered).real
 
-    value, count_ = jax.lax.map(per_bin, edges)
-    if count is None: count = count_
+    value, bin_count = jax.lax.map(per_bin, edges)
+    if count is None: count = bin_count
     value = jnp.moveaxis(value, 0, 1)  # (nells, nbins, nmodes)
+    # The two meshes were swapped ('endpoint'): conjugate field, i.e. conj(x(-q))
     if swap: value = soft.conj_mirror(value)
     # The integrand of an even multipole is a real field, of an odd one an imaginary field:
     # keep the transform of that part, as the spectrum keeps the real or imaginary sum.
     value = jnp.stack([soft.hermitian_part(value[ill], imag=(ell % 2 == 1)) for ill, ell in enumerate(ells)])
     return CollapsedField(value=value, count=count, norm=norm, edges=edges, xavg=bin.xavg, nmodes=bin.nmodes, soft=soft,
-                          ells=ells, basis=None, kind='mesh2', los='local' if vlos is None else tuple(float(v) for v in vlos))
+                          ells=ells, basis=None, kind='mesh2',
+                          los='local' if vlos is None else tuple(float(los_coord) for los_coord in vlos))
 
 
 def compute_mesh2_collapsed_disconnected(*meshes: RealMeshField | ComplexMeshField, bin: BinMesh2SpectrumPoles=None, soft: BinSoftModes=None,
@@ -538,38 +563,46 @@ def compute_mesh2_collapsed_disconnected(*meshes: RealMeshField | ComplexMeshFie
     """
     meshes, fields = __format_meshes(*meshes, nmeshes=2)
     mattrs = meshes[0].attrs
-    cattrs = _complex_attrs(mattrs)
+    # The collapsed fields live on the full complex grid
+    cattrs = mattrs.clone(dtype=mattrs.cdtype)
     if _format_los2(los, ndim=mattrs.ndim)[1] is None:
-        raise NotImplementedError('the data-only estimate is exact for a global line of sight only; use compute_mesh2_collapsed_rdn0')
+        raise NotImplementedError('the data-only estimate is exact for a global line of sight only; '
+                                  'use compute_mesh2_collapsed_rdn0')
     ells = tuple(bin.ells)
     if any(ell % 2 for ell in ells):
         raise NotImplementedError('odd multipoles have no Gaussian term on a shared shell to remove here')
-    knorm = jnp.sqrt(sum(kk**2 for kk in cattrs.kcoords(sparse=True)))
+    knorm = jnp.sqrt(sum(kcoord**2 for kcoord in cattrs.kcoords(sparse=True)))
+    # The Fourier legs (U, V, factor, terms) of each multipole
     legs, swap, vlos = _mesh2_legs(meshes, fields, ells, los, cattrs)
     nmesh = mattrs.meshsize.prod(dtype=mattrs.rdtype)
     nells = len(ells)
 
     def per_bin(edge):
-        mask = _shell_mask(knorm, edge)
-        rows = []
+        # Fourier mask of the shell
+        mask = ((knorm >= edge[0]) & (knorm < edge[1])).astype(knorm.dtype)
+        blocks = []
         for Ua, Va, fa, _ in legs:
             row = []
             for Ub, Vb, fb, _ in legs:
-                # (1/N) sum_p A^*(p) B(p + q) is the soft transform of conj(c2r[A]) c2r[B]
-                first = soft.transform(jnp.conj(cattrs.c2r(Ua * jnp.conj(Ub) * mask)) * cattrs.c2r(Va * jnp.conj(Vb) * mask))
-                second = soft.transform(jnp.conj(cattrs.c2r(Ua * jnp.conj(Vb) * mask)) * cattrs.c2r(Va * jnp.conj(Ub) * mask))
+                # The two Wick pairings; (1/N) sum_p A^*(p) B(p + q) is the soft transform of conj(c2r[A]) c2r[B]
+                first = soft.transform(jnp.conj(cattrs.c2r(Ua * jnp.conj(Ub) * mask))
+                                       * cattrs.c2r(Va * jnp.conj(Vb) * mask))
+                second = soft.transform(jnp.conj(cattrs.c2r(Ua * jnp.conj(Vb) * mask))
+                                        * cattrs.c2r(Va * jnp.conj(Ub) * mask))
                 row.append(soft.shell_sum(fa * fb * (first + second) / nmesh))
-            rows.append(jnp.stack(row))
-        return jnp.stack(rows)  # (nells, nells, nshells)
+            blocks.append(jnp.stack(row))
+        return jnp.stack(blocks)  # (nells, nells, nshells)
 
-    disc = jax.lax.map(per_bin, jnp.asarray(bin.edges))  # (nbins, nells, nells, nshells)
-    nbins = disc.shape[0]
-    out = jnp.zeros((soft.nshells, nells * nbins, nells * nbins), dtype=disc.dtype)
+    per_bin_blocks = jax.lax.map(per_bin, jnp.asarray(bin.edges))  # (nbins, nells, nells, nshells)
+    nbins = per_bin_blocks.shape[0]
+    # Scatter onto the diagonal of each (multipole, multipole) block of the data vector
+    disconnected = jnp.zeros((soft.nshells, nells * nbins, nells * nbins), dtype=per_bin_blocks.dtype)
     ibins = np.arange(nbins)
-    for ia in range(nells):
-        for ib in range(nells):
-            out = out.at[:, ia * nbins + ibins, ib * nbins + ibins].set(jnp.moveaxis(disc[:, ia, ib], -1, 0))
-    return out
+    for ill1 in range(nells):
+        for ill2 in range(nells):
+            block = jnp.moveaxis(per_bin_blocks[:, ill1, ill2], -1, 0)  # (nshells, nbins)
+            disconnected = disconnected.at[:, ill1 * nbins + ibins, ill2 * nbins + ibins].set(block)
+    return disconnected
 
 
 def compute_mesh2_collapsed_rdn0(mesh: RealMeshField | ComplexMeshField, gaussian: Callable, nmocks: int, bin: BinMesh2SpectrumPoles=None,
@@ -627,31 +660,43 @@ def compute_mesh2_collapsed_rdn0(mesh: RealMeshField | ComplexMeshField, gaussia
     count = compute_mesh2_collapsed(mesh, bin=bin, soft=soft, los=los).count
     compute = partial(compute_mesh2_collapsed, bin=bin, soft=soft, los=los, count=count)
     if mocks is None:
-        mock_mock, mfs = 0., [0., 0.]
+        # Data-independent part: mock-mock pairings <F(g, g') F(g, g')^* + F(g, g') F(g', g)^*>, g' the next mock,
+        # and the mean field <F(g, g)> on each half of the mocks
+        mock_mock, mean_field_halves = 0., [0., 0.]
         half = nmocks // 2
-        for i in range(nmocks):
-            gi, gj = gaussian(i), gaussian((i + 1) % nmocks)
-            fij, fji = compute(gi, gj).flat(), compute(gj, gi).flat()
-            mock_mock = mock_mock + soft.shell_matmul(fij, fij) + soft.shell_matmul(fij, fji)
+        for imock in range(nmocks):
+            mock_i, mock_j = gaussian(imock), gaussian((imock + 1) % nmocks)
+            field_ij, field_ji = compute(mock_i, mock_j).flat(), compute(mock_j, mock_i).flat()
+            mock_mock = mock_mock + soft.shell_matmul(field_ij, field_ij) + soft.shell_matmul(field_ij, field_ji)
             if mean_field:
-                mfs[i >= half] = mfs[i >= half] + compute(gi).flat() / (half if i < half else nmocks - half)
-        mocks = dict(mock_mock=mock_mock / nmocks, mean_field=mfs if mean_field else None)
-    disc = 0.
-    for i in range(nmocks):
-        gi = gaussian(i)
-        fdg, fgd = compute(mesh, gi).flat(), compute(gi, mesh).flat()
-        disc = disc + soft.shell_matmul(fdg, fdg) + soft.shell_matmul(fgd, fgd) + soft.shell_matmul(fdg, fgd) + soft.shell_matmul(fgd, fdg)
-    gaussian_part = disc / nmocks - mocks['mock_mock']
+                ihalf = int(imock >= half)
+                half_size = half if imock < half else nmocks - half
+                mean_field_halves[ihalf] = mean_field_halves[ihalf] + compute(mock_i).flat() / half_size
+        mocks = dict(mock_mock=mock_mock / nmocks, mean_field=mean_field_halves if mean_field else None)
+    # Data-mock pairings: the four terms of <F(delta, g) ...>_g
+    data_mock = 0.
+    for imock in range(nmocks):
+        mock_i = gaussian(imock)
+        field_data_mock, field_mock_data = compute(mesh, mock_i).flat(), compute(mock_i, mesh).flat()
+        data_mock = (data_mock + soft.shell_matmul(field_data_mock, field_data_mock)
+                     + soft.shell_matmul(field_mock_data, field_mock_data)
+                     + soft.shell_matmul(field_data_mock, field_mock_data)
+                     + soft.shell_matmul(field_mock_data, field_data_mock))
+    gaussian_part = data_mock / nmocks - mocks['mock_mock']
     mean_field_part = 0.
     if mean_field and mocks['mean_field'] is not None:
-        mf1, mf2 = mocks['mean_field']
-        mf = (mf1 + mf2) / 2.
-        fdd = compute(mesh).flat()
-        mean_field_part = soft.shell_matmul(fdd, mf) + soft.shell_matmul(mf, fdd) - (soft.shell_matmul(mf1, mf2) + soft.shell_matmul(mf2, mf1)) / 2.
-    disc = gaussian_part + mean_field_part
+        # F(delta, delta) Fbar^* + Fbar F(delta, delta)^* - (Fbar_1 Fbar_2^* + Fbar_2 Fbar_1^*) / 2
+        mean_field1, mean_field2 = mocks['mean_field']
+        mean_field_mean = (mean_field1 + mean_field2) / 2.
+        field_data = compute(mesh).flat()
+        mean_field_part = (soft.shell_matmul(field_data, mean_field_mean)
+                           + soft.shell_matmul(mean_field_mean, field_data)
+                           - (soft.shell_matmul(mean_field1, mean_field2)
+                              + soft.shell_matmul(mean_field2, mean_field1)) / 2.)
+    disconnected = gaussian_part + mean_field_part
     if return_parts:
-        return disc, mocks, {'gaussian': gaussian_part, 'mean_field': mean_field_part}
-    return disc, mocks
+        return disconnected, mocks, {'gaussian': gaussian_part, 'mean_field': mean_field_part}
+    return disconnected, mocks
 
 
 def _distinct_correction(legs, kernels, xfactors, contacts, fields, cattrs):
@@ -664,16 +709,20 @@ def _distinct_correction(legs, kernels, xfactors, contacts, fields, cattrs):
     transforms of the painted :math:`w^2` and :math:`w^3` fields. With inclusion-exclusion, the
     distinct part is the product minus the three pair lines plus twice the triple line.
     """
-    def pair(i, j):
+    def pair_line(i, j):
+        # Coincidence of legs i, j: c2r[FFT(rho_2) FFT(K_i K_j)], with the legs' position factors
         return cattrs.c2r(contacts[2] * cattrs.r2c(kernels[i] * kernels[j])) * xfactors[i] * xfactors[j]
 
     correction = 0.
-    for (i, j), k in [((0, 1), 2), ((0, 2), 1), ((1, 2), 0)]:
+    # Pair lines, between legs carrying the same field, times the third leg
+    for (i, j), third in [((0, 1), 2), ((0, 2), 1), ((1, 2), 0)]:
         if fields[i] == fields[j]:
-            correction = correction + pair(i, j) * legs[k]
+            correction = correction + pair_line(i, j) * legs[third]
     if fields[0] == fields[1] == fields[2]:
-        triple = cattrs.c2r(contacts[3] * cattrs.r2c(kernels[0] * kernels[1] * kernels[2])) * xfactors[0] * xfactors[1] * xfactors[2]
-        correction = correction - 2. * triple
+        # Triple line c2r[FFT(rho_3) FFT(K_1 K_2 K_3)], counted three times in the pair lines: two subtracted back
+        triple_line = (cattrs.c2r(contacts[3] * cattrs.r2c(kernels[0] * kernels[1] * kernels[2]))
+                       * xfactors[0] * xfactors[1] * xfactors[2])
+        correction = correction - 2. * triple_line
     return correction
 
 
@@ -714,56 +763,73 @@ def compute_mesh3_collapsed(*meshes: RealMeshField | ComplexMeshField, bin: BinM
     """
     meshes, fields = __format_meshes(*meshes, nmeshes=3)
     mattrs = meshes[0].attrs
-    cattrs = _complex_attrs(mattrs)
-    rdtype = mattrs.rdtype
-    norm = mattrs.meshsize.prod(dtype=rdtype) / jnp.prod(mattrs.cellsize, dtype=rdtype)**2
+    # The collapsed fields live on the full complex grid
+    cattrs = mattrs.clone(dtype=mattrs.cdtype)
+    # Estimator normalisation, as compute_mesh3_spectrum
+    norm = mattrs.meshsize.prod(dtype=mattrs.rdtype) / jnp.prod(mattrs.cellsize, dtype=mattrs.rdtype)**2
     los, vlos = _format_los3(los, ndim=mattrs.ndim)
     ells = [tuple(ell) if np.ndim(ell) else int(ell) for ell in bin.ells]
     kvec = cattrs.kcoords(sparse=True)
-    knorm = _shard(jnp.sqrt(sum(kk**2 for kk in kvec)), cattrs)
+    knorm = _shard(jnp.sqrt(sum(kcoord**2 for kcoord in kvec)), cattrs)
     ones = _shard(jnp.ones_like(knorm, dtype=cattrs.dtype), cattrs)
     # c2r of the unit field: the count's free third leg
     delta0 = cattrs.c2r(ones)
     edges = jnp.asarray(bin.edges)
-    cc = None
+    # Fourier transforms of the painted w^2, w^3 fields, for the distinct-triplet correction
+    contact_transforms = None
     if contacts is not None:
-        cc = {order: cattrs.r2c(_to_real(contacts[order], cattrs)) for order in (2, 3)}
+        contact_transforms = {order: cattrs.r2c(_to_real(contacts[order], cattrs)) for order in (2, 3)}
+
+    def shell_mask(edge):
+        # Fourier mask of the shell [edge[0], edge[1])
+        return ((knorm >= edge[0]) & (knorm < edge[1])).astype(knorm.dtype)
 
     if 'scoccimarro' in bin.basis:
         if vlos is None:
             raise NotImplementedError('the collapsed Scoccimarro estimator is written for a global line of sight')
-        cmeshes = [_to_full_fourier(mesh, cattrs) for mesh in meshes]
-        mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / knorm.at[(0,) * mattrs.ndim].set(1.)
+        cmeshes = [cattrs.r2c(_to_real(mesh, cattrs)) for mesh in meshes]
+        # Legendre weight of the third leg, mu = khat . los with the zero mode's norm set to 1
+        mu = sum(kcoord * los_coord for kcoord, los_coord in zip(kvec, vlos)) / knorm.at[(0,) * mattrs.ndim].set(1.)
         legendres = [get_legendre(ell)(mu) for ell in ells]
 
         def per_conf(edge):
-            masks = [_shell_mask(knorm, edge[i]) for i in range(3)]
-            d1 = cattrs.c2r(cmeshes[0] * masks[0])
-            d2 = cattrs.c2r(cmeshes[1] * masks[1])
-            out = []
+            masks = [shell_mask(edge[ileg]) for ileg in range(3)]
+            # The three shell-filtered legs, the third with the Legendre weight
+            leg1 = cattrs.c2r(cmeshes[0] * masks[0])
+            leg2 = cattrs.c2r(cmeshes[1] * masks[1])
+            values = []
             for ell, legendre in zip(ells, legendres):
-                d3 = cattrs.c2r(cmeshes[2] * legendre * masks[2])
-                integrand = d1 * d2 * d3
-                if cc is not None:
-                    kernels = [cattrs.c2r(ones * masks[0]), cattrs.c2r(ones * masks[1]), cattrs.c2r(legendre * masks[2])]
-                    integrand = integrand - _distinct_correction([d1, d2, d3], kernels, [1., 1., 1.], cc, fields, cattrs)
-                out.append((2 * ell + 1) * soft.transform(integrand))
-            n = prod(cattrs.c2r(ones * _shell_mask(knorm, edge[i])) for i in range(3))
-            return jnp.stack(out), soft.transform(n).real
+                leg3 = cattrs.c2r(cmeshes[2] * legendre * masks[2])
+                integrand = leg1 * leg2 * leg3
+                if contact_transforms is not None:
+                    # Distinct triplets only: kernels are the legs' filters applied to the unit field
+                    kernels = [cattrs.c2r(ones * masks[0]), cattrs.c2r(ones * masks[1]),
+                               cattrs.c2r(legendre * masks[2])]
+                    integrand = integrand - _distinct_correction([leg1, leg2, leg3], kernels, [1., 1., 1.],
+                                                                 contact_transforms, fields, cattrs)
+                values.append((2 * ell + 1) * soft.transform(integrand))
+            # Count: the product of the three filtered unit fields
+            unit_product = prod(cattrs.c2r(ones * mask) for mask in masks)
+            return jnp.stack(values), soft.transform(unit_product).real
 
         value, count = jax.lax.map(per_conf, edges)
-        value = jnp.moveaxis(value, 0, 1)
+        value = jnp.moveaxis(value, 0, 1)  # (nells, nbins, nmodes)
+        # Real (even ell) or imaginary (odd ell) part of the integrand, as the spectrum keeps
         value = jnp.stack([soft.hermitian_part(value[ill], imag=(ell % 2 == 1)) for ill, ell in enumerate(ells)])
     else:
-        cmeshes = [_to_full_fourier(mesh, cattrs) for mesh in meshes[:2]]
+        # Sugiyama basis: the first two legs filtered in Fourier space, the third free, in real space
+        cmeshes = [cattrs.r2c(_to_real(mesh, cattrs)) for mesh in meshes[:2]]
         rmesh3 = _to_real(meshes[2], cattrs)
         xvec = cattrs.rcoords(sparse=True)
+        # The third leg's harmonic is of the line of sight: the position for a local one
         losvec = xvec if vlos is None else vlos
         values = []
         for ell1, ell2, ell3 in ells:
-            Ylms = [[get_Ylm(ell, m, reduced=True, real=False, conj=True) for m in range(-ell, ell + 1)] for ell in (ell1, ell2, ell3)]
-            xs = _iter_triposh(ell1, ell2, ell3, los=los)
-            rows = [tuple(np.asarray(x)[i] for x in xs) for i in range(len(xs[0]))]
+            Ylms = [[get_Ylm(ell, m, reduced=True, real=False, conj=True) for m in range(-ell, ell + 1)]
+                    for ell in (ell1, ell2, ell3)]
+            # Tripolar rows (im1, im2, im3, coefficient, symmetry factor), as compute_mesh3_spectrum
+            triposh = _iter_triposh(ell1, ell2, ell3, los=los)
+            triposh_rows = [tuple(np.asarray(column)[irow] for column in triposh) for irow in range(len(triposh[0]))]
 
             # One branch per tripolar row, scanned with lax.switch as compute_mesh3_spectrum does: only one row's
             # filtered fields and self-pair kernels are alive at a time, where an unrolled loop keeps them all
@@ -771,47 +837,54 @@ def compute_mesh3_collapsed(*meshes: RealMeshField | ComplexMeshField, bin: BinM
                 def branch(masks):
                     mask1, mask2 = masks
                     Y1, Y2 = Ylms[0][im1](*kvec), Ylms[1][im2](*kvec)
-                    # The third leg's line-of-sight harmonic, a position factor, built here rather than kept for every row
+                    # The third leg's line-of-sight harmonic, a position factor, built here rather than kept
+                    # for every row
                     losfactor = Ylms[2][im3](*losvec)
                     third = losfactor * rmesh3
-                    d1 = cattrs.c2r(cmeshes[0] * Y1 * mask1)
-                    d2 = cattrs.c2r(cmeshes[1] * Y2 * mask2)
-                    integrand = d1 * d2 * third
-                    if cc is not None:
+                    leg1 = cattrs.c2r(cmeshes[0] * Y1 * mask1)
+                    leg2 = cattrs.c2r(cmeshes[1] * Y2 * mask2)
+                    integrand = leg1 * leg2 * third
+                    if contact_transforms is not None:
                         # The third leg is the raw field: its kernel is the unit impulse
                         kernels = [cattrs.c2r(Y1 * ones * mask1), cattrs.c2r(Y2 * ones * mask2), delta0]
-                        integrand = integrand - _distinct_correction([d1, d2, third], kernels, [1., 1., losfactor], cc, fields, cattrs)
+                        integrand = integrand - _distinct_correction([leg1, leg2, third], kernels, [1., 1., losfactor],
+                                                                     contact_transforms, fields, cattrs)
                     return soft.transform(integrand)
                 return branch
 
-            branches = [make_branch(int(row[0]), int(row[1]), int(row[2])) for row in rows]
-            coeffs = jnp.asarray([row[3] for row in rows], dtype=cattrs.dtype)
-            syms = jnp.asarray([row[4] for row in rows], dtype=cattrs.dtype)
+            branches = [make_branch(int(row[0]), int(row[1]), int(row[2])) for row in triposh_rows]
+            coeffs = jnp.asarray([row[3] for row in triposh_rows], dtype=cattrs.dtype)
+            syms = jnp.asarray([row[4] for row in triposh_rows], dtype=cattrs.dtype)
 
             def per_conf(edge, branches=branches, coeffs=coeffs, syms=syms):
-                masks = (_shell_mask(knorm, edge[0]), _shell_mask(knorm, edge[1]))
+                masks = (shell_mask(edge[0]), shell_mask(edge[1]))
 
-                def step(acc, x):
-                    irow, coeff, sym = x
-                    Fq = jax.lax.switch(irow, branches, masks)
-                    return acc + coeff * (Fq + sym * soft.conj_mirror(Fq)), None
+                # Tripolar sum: coeff * (F(q) + sym * conj(F(-q))) accumulated over the rows
+                def step(total, inputs):
+                    irow, coeff, sym = inputs
+                    branch_modes = jax.lax.switch(irow, branches, masks)
+                    return total + coeff * (branch_modes + sym * soft.conj_mirror(branch_modes)), None
 
-                return jax.lax.scan(step, jnp.zeros(soft.size, dtype=cattrs.dtype), (jnp.arange(len(branches)), coeffs, syms))[0]
+                init = jnp.zeros(soft.size, dtype=cattrs.dtype)
+                return jax.lax.scan(step, init, (jnp.arange(len(branches)), coeffs, syms))[0]
 
-            if rows:
+            if triposh_rows:
                 value = jax.lax.map(per_conf, edges)
             else:
                 value = jnp.zeros((len(edges), soft.size), dtype=cattrs.dtype)
+            # Real or imaginary part of the integrand, by the parity of ell1 + ell2
             values.append(soft.hermitian_part(value, imag=((ell1 + ell2) % 2 == 1)))
         value = jnp.stack(values)
 
         def per_count(edge):
-            n = cattrs.c2r(ones * _shell_mask(knorm, edge[0])) * cattrs.c2r(ones * _shell_mask(knorm, edge[1])) * delta0
-            return soft.transform(n).real
+            # Count: the two filtered unit fields times the free unit third leg
+            unit_product = cattrs.c2r(ones * shell_mask(edge[0])) * cattrs.c2r(ones * shell_mask(edge[1])) * delta0
+            return soft.transform(unit_product).real
 
         count = jax.lax.map(per_count, edges)
-    return CollapsedField(value=value, count=count, norm=norm, edges=edges, xavg=bin.xavg, nmodes=bin.nmodes[0], soft=soft,
-                          ells=ells, basis=bin.basis, kind='mesh3', los='local' if vlos is None else tuple(float(v) for v in vlos))
+    return CollapsedField(value=value, count=count, norm=norm, edges=edges, xavg=bin.xavg, nmodes=bin.nmodes[0],
+                          soft=soft, ells=ells, basis=bin.basis, kind='mesh3',
+                          los='local' if vlos is None else tuple(float(los_coord) for los_coord in vlos))
 
 
 # ======================================================================================
@@ -876,25 +949,29 @@ class CollapsedCovariance(object):
 
     def get(self, ishell, connected=False):
         """The matrix of one shell as a :class:`CovarianceMatrix`."""
-        attrs = dict(self._attrs, q=float(self._q[ishell]), q_edges=tuple(float(x) for x in self._q_edges[ishell]), nmodes=int(self._nmodes[ishell]))
+        # The shell's q, edges and number of modes go to the attributes
+        attrs = dict(self._attrs, q=float(self._q[ishell]),
+                     q_edges=tuple(float(edge) for edge in self._q_edges[ishell]), nmodes=int(self._nmodes[ishell]))
         return CovarianceMatrix(value=self.value(connected=connected)[ishell], observable=self._observable, attrs=attrs)
 
     def clone(self, **kwargs):
-        state = dict(value=self._value, observable=self._observable, q=self._q, q_edges=self._q_edges, nmodes=self._nmodes,
-                     disconnected=self._disconnected, attrs=self._attrs)
+        state = dict(value=self._value, observable=self._observable, q=self._q, q_edges=self._q_edges,
+                     nmodes=self._nmodes, disconnected=self._disconnected, attrs=self._attrs)
         state.update(kwargs)
         return self.__class__(**state)
 
     def __getstate__(self, to_file=False):
-        state = {'name': self._name, 'value': self._value, 'disconnected': self._disconnected, 'q': self._q, 'q_edges': self._q_edges,
-                 'nmodes': self._nmodes, 'attrs': dict(self._attrs), 'observable': self._observable.__getstate__(to_file=to_file)}
+        state = {'name': self._name, 'value': self._value, 'disconnected': self._disconnected, 'q': self._q,
+                 'q_edges': self._q_edges, 'nmodes': self._nmodes, 'attrs': dict(self._attrs),
+                 'observable': self._observable.__getstate__(to_file=to_file)}
         return state
 
     def __setstate__(self, state):
         from lsstypes.base import from_state
         self._value = np.asarray(state['value'])
         self._disconnected = np.asarray(state['disconnected'])
-        self._q, self._q_edges, self._nmodes = np.asarray(state['q']), np.asarray(state['q_edges']), np.asarray(state['nmodes'])
+        self._q, self._q_edges = np.asarray(state['q']), np.asarray(state['q_edges'])
+        self._nmodes = np.asarray(state['nmodes'])
         # The HDF5 writer drops an empty dict, as for lsstypes' CovarianceMatrix
         self._attrs = dict(state.get('attrs', {}))
         self._observable = from_state(state['observable'])
@@ -937,38 +1014,45 @@ def compute_collapsed_covariance(fields: list, disconnected: dict=None, observab
     """
     soft = fields[0].soft
     disconnected = dict(disconnected or {})
+    # Offsets of each field's entries in the data vector
     sizes = [field.size for field in fields]
     offsets = np.concatenate([[0], np.cumsum(sizes)])
-    ntot = int(offsets[-1])
+    size = int(offsets[-1])
     nshells = soft.nshells
-    value = np.zeros((nshells, ntot, ntot), dtype='f8')
-    disc = np.zeros_like(value)
-    for ia, fa in enumerate(fields):
-        for ib, fb in enumerate(fields):
-            if ib < ia:
+    value = np.zeros((nshells, size, size), dtype='f8')
+    disconnected_value = np.zeros_like(value)
+    # Upper triangle of field pairs, each block mirrored to the lower one
+    for ifield, field_i in enumerate(fields):
+        for jfield, field_j in enumerate(fields):
+            if jfield < ifield:
                 continue
             # Ratio of shell sums: sum_q F_a F_b^* / sum_q n_a n_b^*, per pair of entries
-            num = soft.shell_matmul(fa.flat(), fb.flat())  # (nshells, na, nb)
-            den = soft.shell_matmul(fa.count.astype(num.dtype), fb.count.astype(num.dtype)).real  # (nshells, nbins_a, nbins_b)
+            numerator = soft.shell_matmul(field_i.flat(), field_j.flat())  # (nshells, na, nb)
+            # (nshells, nbins_a, nbins_b)
+            denominator = soft.shell_matmul(field_i.count.astype(numerator.dtype),
+                                            field_j.count.astype(numerator.dtype)).real
             # Entries are ordered multipole-major, then configuration, so the count tiles along both
-            den = jnp.tile(den, (1, len(fa.ells), len(fb.ells)))
-            scale = float(fa.norm * fb.norm)
-            sl_a, sl_b = slice(offsets[ia], offsets[ia + 1]), slice(offsets[ib], offsets[ib + 1])
-            block = np.asarray((num / den).real) / scale
-            value[:, sl_a, sl_b] = block
-            value[:, sl_b, sl_a] = np.swapaxes(block, 1, 2)
-            for key, transpose in [((ia, ib), False), ((ib, ia), True)]:
-                if key in disconnected and (not transpose or ia != ib):
-                    d = jnp.asarray(disconnected[key])
-                    if transpose: d = jnp.conj(jnp.swapaxes(d, 1, 2))
-                    dblock = np.asarray((d / den).real) / scale
-                    disc[:, sl_a, sl_b] = dblock
-                    disc[:, sl_b, sl_a] = np.swapaxes(dblock, 1, 2)
+            denominator = jnp.tile(denominator, (1, len(field_i.ells), len(field_j.ells)))
+            scale = float(field_i.norm * field_j.norm)
+            slice_i, slice_j = slice(offsets[ifield], offsets[ifield + 1]), slice(offsets[jfield], offsets[jfield + 1])
+            block = np.asarray((numerator / denominator).real) / scale
+            value[:, slice_i, slice_j] = block
+            value[:, slice_j, slice_i] = np.swapaxes(block, 1, 2)
+            # Disconnected part, given as (i, j), or as (j, i) to be conjugate-transposed; same normalisation
+            for key, transpose in [((ifield, jfield), False), ((jfield, ifield), True)]:
+                if key in disconnected and (not transpose or ifield != jfield):
+                    disconnected_block = jnp.asarray(disconnected[key])
+                    if transpose: disconnected_block = jnp.conj(jnp.swapaxes(disconnected_block, 1, 2))
+                    disconnected_block = np.asarray((disconnected_block / denominator).real) / scale
+                    disconnected_value[:, slice_i, slice_j] = disconnected_block
+                    disconnected_value[:, slice_j, slice_i] = np.swapaxes(disconnected_block, 1, 2)
                     break
+    # The observable: the raw spectra, read off the zero mode
     if observable_fields is None:
         observable_fields = [(0,) * (2 if field.kind == 'mesh2' else 3) for field in fields]
     observable = ObservableTree([field.spectrum() for field in fields], fields=list(observable_fields))
-    return CollapsedCovariance(value=value, observable=observable, q=soft.qavg, q_edges=soft.edges, nmodes=soft.nmodes, disconnected=disc)
+    return CollapsedCovariance(value=value, observable=observable, q=soft.qavg, q_edges=soft.edges, nmodes=soft.nmodes,
+                               disconnected=disconnected_value)
 
 
 # ======================================================================================
@@ -986,9 +1070,7 @@ class CollapsedModes(object):
     * the squeezed cross spectrum :math:`X_a(q) = \sum_q F_a(q) \delta^*(q) / \sum_q n_a(q)`
       (:meth:`squeezed`), the analog of the squeezed bispectrum of arXiv:2604.18581, whose
       :math:`q`-dependence is the response of entry :math:`a` to a long mode;
-    * the power spectrum :math:`P(q)` of the soft modes themselves (:meth:`power`);
-    * per-mode versions of the three (:meth:`mode_quantities`), whose scatter over the modes of a
-      shell estimates the covariance of the shell averages within a single realization.
+    * the power spectrum :math:`P(q)` of the soft modes themselves (:meth:`power`).
 
     With the normalisations used, a response :math:`F_a \propto r_a n_a \delta` gives
     :math:`X_a = r_a P` and :math:`C_{ab} \supset r_a r_b P = X_a X_b / P`, whatever the
@@ -1022,7 +1104,8 @@ class CollapsedModes(object):
         An array, not an attribute: HDF5 attributes are limited to 64 kB.
     """
     _name = 'collapsed_modes'
-    _array_names = ['value', 'count', 'norm', 'delta', 'ibin', 'mirror', 'q', 'q_edges', 'nmodes', 'disconnected', 'gaussian_zero']
+    _array_names = ['value', 'count', 'norm', 'delta', 'ibin', 'mirror', 'q', 'q_edges', 'nmodes', 'disconnected',
+                    'gaussian_zero']
 
     def __init__(self, value, count, norm, delta, delta_norm, delta_shotnoise, ibin, mirror, q, q_edges, nmodes, observable,
                  disconnected=None, gaussian_zero=None, attrs=None):
@@ -1036,9 +1119,10 @@ class CollapsedModes(object):
         self.mirror = np.asarray(mirror, dtype='i8')
         self.q, self.q_edges, self.nmodes = np.asarray(q), np.asarray(q_edges), np.asarray(nmodes)
         self.observable = observable
-        n = self.value.shape[0]
-        self.disconnected = np.zeros((len(self.q), n, n)) if disconnected is None else np.asarray(disconnected)
-        self.gaussian_zero = np.zeros((n, n)) if gaussian_zero is None else np.asarray(gaussian_zero)
+        size = self.value.shape[0]
+        # Zero disconnected part and Gaussian zero mode by default
+        self.disconnected = np.zeros((len(self.q), size, size)) if disconnected is None else np.asarray(disconnected)
+        self.gaussian_zero = np.zeros((size, size)) if gaussian_zero is None else np.asarray(gaussian_zero)
         self.attrs = dict(attrs or {})
 
     @property
@@ -1050,28 +1134,33 @@ class CollapsedModes(object):
         return self.value.shape[0]
 
     def _shell_sum(self, value):
+        # Sum over the modes of each shell, on the last axis; returns (nshells, ...)
         return np.stack([value[..., self.ibin == ishell].sum(axis=-1) for ishell in range(self.nshells)], axis=0)
 
     def covariance(self) -> CollapsedCovariance:
         """The collapsed covariance spectra, with their disconnected part, as :func:`compute_collapsed_covariance` returns them."""
-        num = np.stack([self.value[:, self.ibin == i] @ self.value[:, self.ibin == i].conj().T for i in range(self.nshells)])
-        den = np.stack([self.count[:, self.ibin == i] @ self.count[:, self.ibin == i].T for i in range(self.nshells)])
+        # Per shell: sum_q F_a F_b^* / sum_q n_a n_b^*, normalised by norm_a norm_b
+        numerator = np.stack([self.value[:, self.ibin == ishell] @ self.value[:, self.ibin == ishell].conj().T
+                              for ishell in range(self.nshells)])
+        denominator = np.stack([self.count[:, self.ibin == ishell] @ self.count[:, self.ibin == ishell].T
+                                for ishell in range(self.nshells)])
         scale = self.norm[:, None] * self.norm[None, :]
-        value = (num / den).real / scale
-        disc = (self.disconnected / den).real / scale
-        return CollapsedCovariance(value=value, observable=self.observable, q=self.q, q_edges=self.q_edges, nmodes=self.nmodes, disconnected=disc, attrs=self.attrs)
+        value = (numerator / denominator).real / scale
+        disconnected = (self.disconnected / denominator).real / scale
+        return CollapsedCovariance(value=value, observable=self.observable, q=self.q, q_edges=self.q_edges,
+                                   nmodes=self.nmodes, disconnected=disconnected, attrs=self.attrs)
 
     def power(self):
         """``(nshells,)``: the shot-noise subtracted power spectrum of the soft modes, per shell."""
-        p = np.abs(self.delta)**2 / self.delta_norm - self.delta_shotnoise
-        return self._shell_sum(p) / np.maximum(self.nmodes, 1)
+        power_modes = np.abs(self.delta)**2 / self.delta_norm - self.delta_shotnoise
+        return self._shell_sum(power_modes) / np.maximum(self.nmodes, 1)
 
     def squeezed(self):
         r"""``(nshells, n)``: :math:`X_a(q) = \sum_q F_a(q) \delta^*(q) / \sum_q n_a(q)`, normalised like the covariance spectra."""
-        dn = self.delta / np.sqrt(self.delta_norm)
-        num = self._shell_sum(self.value * dn.conj()[None, :]).real
-        den = self._shell_sum(self.count)
-        return num / den / self.norm[None, :]
+        delta_normalized = self.delta / np.sqrt(self.delta_norm)
+        numerator = self._shell_sum(self.value * delta_normalized.conj()[None, :]).real
+        denominator = self._shell_sum(self.count)
+        return numerator / denominator / self.norm[None, :]
 
     def response_ratio(self, numerator, denominator, k, qmin=0., kratio=5.):
         r"""
@@ -1097,27 +1186,10 @@ class CollapsedModes(object):
             total_denominator += squeezed[shells, row_denominator].sum()
         return float(total_numerator / total_denominator)
 
-    def mode_quantities(self, ia, ib, shell):
-        r"""
-        Per-mode versions of :math:`\hat P`, :math:`X_a`, :math:`X_b`, :math:`C_{ab}` on one shell, over independent modes only.
-
-        Each is normalised by the shell's mean count, so that the mean over the shell's modes is the
-        shell statistic; the modes :math:`q` and :math:`-q` carry conjugate values and only one of
-        each pair is kept. Returns ``(nindependent, 4)``; the disconnected part is not subtracted.
-        """
-        idx = np.flatnonzero((self.ibin == shell) & (self.mirror >= np.arange(len(self.ibin))))
-        full = np.flatnonzero(self.ibin == shell)
-        dn = self.delta[idx] / np.sqrt(self.delta_norm)
-        p = np.abs(dn)**2 - self.delta_shotnoise
-        xa = (self.value[ia, idx] * dn.conj()).real / self.count[ia, full].mean() / self.norm[ia]
-        xb = (self.value[ib, idx] * dn.conj()).real / self.count[ib, full].mean() / self.norm[ib]
-        c = (self.value[ia, idx] * self.value[ib, idx].conj()).real / (self.count[ia, full] * self.count[ib, full]).mean() / (self.norm[ia] * self.norm[ib])
-        return np.column_stack([p, xa, xb, c])
-
     def __getstate__(self, to_file=False):
         state = {name: getattr(self, name) for name in self._array_names}
-        state.update(name=self._name, delta_norm=self.delta_norm, delta_shotnoise=self.delta_shotnoise, attrs=dict(self.attrs),
-                     observable=self.observable.__getstate__(to_file=to_file))
+        state.update(name=self._name, delta_norm=self.delta_norm, delta_shotnoise=self.delta_shotnoise,
+                     attrs=dict(self.attrs), observable=self.observable.__getstate__(to_file=to_file))
         return state
 
     def __setstate__(self, state):
@@ -1168,20 +1240,25 @@ def compute_collapsed_modes(fields: list, mesh, delta_norm: float, delta_shotnoi
         As for :func:`compute_collapsed_covariance`.
     """
     soft = fields[0].soft
+    # Stack the fields in the data vector order; the counts tile over the multipoles
     value = np.concatenate([np.asarray(field.flat()) for field in fields], axis=0)
     count = np.concatenate([np.tile(np.asarray(field.count), (len(field.ells), 1)) for field in fields], axis=0)
     norm = np.concatenate([np.full(field.size, float(field.norm)) for field in fields])
     sizes = [field.size for field in fields]
     offsets = np.concatenate([[0], np.cumsum(sizes)])
-    disc = np.zeros((soft.nshells, offsets[-1], offsets[-1]), dtype=value.dtype)
-    for (ia, ib), d in dict(disconnected or {}).items():
-        disc[:, offsets[ia]:offsets[ia + 1], offsets[ib]:offsets[ib + 1]] = np.asarray(d)
-        if ia != ib:
-            disc[:, offsets[ib]:offsets[ib + 1], offsets[ia]:offsets[ia + 1]] = np.conj(np.swapaxes(np.asarray(d), 1, 2))
+    # Disconnected blocks, (i, j) given, (j, i) its conjugate transpose
+    disconnected_value = np.zeros((soft.nshells, offsets[-1], offsets[-1]), dtype=value.dtype)
+    for (ifield, jfield), block in dict(disconnected or {}).items():
+        slice_i, slice_j = slice(offsets[ifield], offsets[ifield + 1]), slice(offsets[jfield], offsets[jfield + 1])
+        disconnected_value[:, slice_i, slice_j] = np.asarray(block)
+        if ifield != jfield:
+            disconnected_value[:, slice_j, slice_i] = np.conj(np.swapaxes(np.asarray(block), 1, 2))
+    # Soft modes of the density mesh
     delta = np.asarray(soft.transform(mesh))
     if observable_fields is None:
         observable_fields = [(0,) * (2 if field.kind == 'mesh2' else 3) for field in fields]
     observable = ObservableTree([field.spectrum() for field in fields], fields=list(observable_fields))
-    return CollapsedModes(value=value, count=count, norm=norm, delta=delta, delta_norm=delta_norm, delta_shotnoise=delta_shotnoise,
-                          ibin=np.asarray(soft.ibin), mirror=np.asarray(soft.mirror), q=np.asarray(soft.qavg), q_edges=np.asarray(soft.edges),
-                          nmodes=np.asarray(soft.nmodes), observable=observable, disconnected=disc)
+    return CollapsedModes(value=value, count=count, norm=norm, delta=delta, delta_norm=delta_norm,
+                          delta_shotnoise=delta_shotnoise, ibin=np.asarray(soft.ibin), mirror=np.asarray(soft.mirror),
+                          q=np.asarray(soft.qavg), q_edges=np.asarray(soft.edges), nmodes=np.asarray(soft.nmodes),
+                          observable=observable, disconnected=disconnected_value)

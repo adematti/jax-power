@@ -340,10 +340,9 @@ def test_gaussian_pp_closed_form(rtol=1e-6):
 def test_theory_receives_independent_legs():
     """The theory callable is handed the ``n - 1`` independent legs, not every leg.
 
-    This is ``pt.py``'s own convention -- ``spectrum3_redshift_tracer`` takes two wavevectors and
-    ``spectrum4_redshift_tracer`` three. A connected n-point lives on ``sum k_i = 0``, so the
-    closing leg is not an independent argument, and handing it over invites the caller's idea of
-    it to disagree with the callee's.
+    This is ``pt.py``'s own convention -- ``spectrum3_redshift_tracer`` takes two wavevectors. A
+    connected n-point lives on ``sum k_i = 0``, so the closing leg is not an independent argument,
+    and handing it over invites the caller's idea of it to disagree with the callee's.
     """
     seen = {}
 
@@ -464,6 +463,70 @@ def test_shotnoise_is_pairwise():
 # --------------------------------------------------------------------------------------
 # conventions
 # --------------------------------------------------------------------------------------
+
+def test_trispectrum_shot_partitions(rtol=1e-12):
+    r""":math:`T^{(N)}` on general legs is the set-partition sum of notes Eq. (34), for several tracers.
+
+    ``PT`` evaluates :math:`T^{(N)}(\mathbf k_1, \mathbf k_2, \mathbf k'_1, \mathbf k'_2)` with
+    :math:`\mathbf k_2 \neq -\mathbf k_1`. A coincidence of legs :math:`i` and :math:`j` must put the merged point at
+    :math:`\mathbf k_i + \mathbf k_j` and leave the other two legs at their own momenta. The paper's Eq. (14) triangles,
+    :math:`(-\mathbf k_1 - \mathbf k'_1, \mathbf k_1, \mathbf k'_1)`, agree with that only at the ``Cov[P, P]``
+    configuration; on general legs they pair each coincidence with its complementary pair's triangle, which a single
+    tracer cannot see (the four triangles are the same set) but field-dependent spectra and amplitudes do. The theory
+    here is field-dependent, asymmetric between legs, and symmetric under joint permutations of (field, leg), as a
+    physical spectrum is; the coincidence amplitudes differ for every field pair.
+    """
+    weight = {'A': 1.3, 'B': 0.7, 'C': 2.1, 'D': 0.4}
+
+    def norm(vector):
+        return jnp.sqrt(jnp.sum(vector**2, axis=-1))
+
+    def power(fields):
+        return lambda k1: weight[fields[0]] * weight[fields[1]] * jnp.exp(-norm(k1)**2)
+
+    def bispectrum(fields):
+        def spectrum(k1, k2):
+            legs = (k1, k2, -k1 - k2)
+            return (sum(weight[field] * norm(leg)**2 for field, leg in zip(fields, legs))
+                    + jnp.prod(jnp.stack([1. + weight[field] * norm(leg) for field, leg in zip(fields, legs)]), axis=0))
+        return spectrum
+
+    def theory(fields):
+        return {2: power, 3: bispectrum}.get(len(fields), lambda fields: None)(fields)
+
+    amplitude = {frozenset(pair): value for pair, value in [(('A', 'C'), 0.11), (('A', 'D'), 0.23), (('B', 'C'), 0.37),
+                                                           (('B', 'D'), 0.53)]}
+    shotnoise = lambda first, second: amplitude.get(frozenset((first, second)), 0.)
+    spectra = Spectra(theory, shotnoise=shotnoise)
+    fields = ('A', 'B', 'C', 'D')
+
+    def reference(k1, k2, k1p, k2p):
+        legs = (k1, k2, k1p, k2p)
+        total = 0.
+        for i in (0, 1):
+            for j in (2, 3):
+                others = [index for index in range(4) if index not in (i, j)]
+                # the merged point carries the sum of the coinciding legs and the first field of the pair
+                merged = (fields[i],) + tuple(fields[index] for index in others)
+                total = total + shotnoise(fields[i], fields[j]) * bispectrum(merged)(legs[i] + legs[j], legs[others[0]])
+        for (i, j), (m, n) in [((0, 2), (1, 3)), ((0, 3), (1, 2))]:
+            amplitude = shotnoise(fields[i], fields[j]) * shotnoise(fields[m], fields[n])
+            total = total + amplitude * power((fields[0], fields[1]))(legs[i] + legs[j])
+        return total
+
+    k1 = jnp.array([0.05, -0.02, 0.08])
+    k2 = jnp.array([-0.11, 0.04, 0.03])
+    k1p = jnp.array([0.02, 0.09, -0.06])
+    k2p = -k1 - k2 - k1p
+    got = spectra.trispectrum_shot(fields, k1, k2, k1p, k2p)
+    expected = reference(k1, k2, k1p, k2p)
+    assert np.allclose(got, expected, rtol=rtol, atol=0.)
+    parts = spectra.trispectrum_shot_parts(fields, k1, k2, k1p, k2p)
+    assert np.allclose(sum(value for _, value in parts), expected, rtol=rtol, atol=0.)
+    # the Cov[P, P] configuration, where the paper's form holds by parity
+    assert np.allclose(spectra.trispectrum_shot(fields, k1, -k1, k1p, -k1p), reference(k1, -k1, k1p, -k1p),
+                       rtol=rtol, atol=0.)
+
 
 def test_calling_conventions():
     """``window3=None`` means the box of ``window2``, and ``PPP`` will not accept that."""
