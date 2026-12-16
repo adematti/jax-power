@@ -1741,46 +1741,9 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     for full, array in zip(matrices, local): full[mine] = array
 
     # 6. Theory in terms of (k1, k2, k3): fold the projection of the model onto the basis into the matrices (each
-    #    (nrow, len(ellsin) x nnode), columns by theory multipole, then node). The projection is the least-squares fit over the
-    #    theory cells with the measure k1 k2 k3 Theta: G t = Phi^T w B, Phi the basis at the evaluation points, w their
-    #    quadrature weights, G = Phi^T w Phi, with 2 Gauss-Legendre points per leg in the cells the triangle condition does
-    #    not cut, and 3 in those it cuts (fewer points there misses by up to 1 sigma of one mock on the LRG window).
-    import scipy.linalg
-    import scipy.sparse
-    cells, knodes = basis['cells'], basis['knodes']
-    # evaluation points and weights, cell by cell
-    corners = np.stack([cells[:, axis, code] for axis, code in enumerate(np.array(list(itertools.product((0, 1), repeat=3))).T)], axis=-1)   # (ncell, 8, 3)
-    cut = ~np.all(_scoccimarro_closes_triangle(*np.moveaxis(corners, -1, 0)), axis=-1)
-    kpoints, weights = [], []
-    for n, mask in zip((2, 3), [~cut, cut]):
-        x, wx = np.polynomial.legendre.leggauss(n)
-        sub = np.stack(np.meshgrid(*[np.arange(n)] * 3, indexing='ij'), axis=-1).reshape(-1, 3)
-        lo, width = cells[mask][..., 0], cells[mask][..., 1] - cells[mask][..., 0]
-        k = lo[:, None, :] + width[:, None, :] * ((x + 1.) / 2.)[sub][None]
-        weight = np.prod(width[:, None, :] / 2. * wx[sub][None], axis=-1) * np.prod(k, axis=-1)
-        weight *= np.abs((k[..., 2]**2 - k[..., 0]**2 - k[..., 1]**2) / (2. * k[..., 0] * k[..., 1])) < 1.
-        kpoints.append(k[weight > 0.]); weights.append(weight[weight > 0.])
-    kpoints, weights = np.concatenate(kpoints), np.concatenate(weights)
-    # sparse basis matrix Phi (npoint, nnode): the tensor products of the per-leg functions not vanishing at each point
-    index, values = _get_scoccimarro_basis_weights(kpoints, basis)              # (npoint, 3, order + 1)
-    a, b, c = (i.ravel() for i in np.meshgrid(*[np.arange(index.shape[-1])] * 3, indexing='ij'))
-    lookup = np.full(np.prod(shape), -1)
-    lookup[(inodes[:, 0] * shape[1] + inodes[:, 1]) * shape[2] + inodes[:, 2]] = np.arange(len(knodes))
-    col = lookup[(index[:, 0, a] * shape[1] + index[:, 1, b]) * shape[2] + index[:, 2, c]]
-    phivalue = values[:, 0, a] * values[:, 1, b] * values[:, 2, c]
-    if np.any((col < 0) & (phivalue != 0.)): raise ValueError('a projection point reads a node outside the basis')
-    col = np.maximum(col, 0)   # zero entries of the node windows
-    phi = scipy.sparse.csr_matrix((phivalue.ravel(), (np.repeat(np.arange(len(kpoints)), col.shape[1]), col.ravel())), shape=(len(kpoints), len(knodes)))
-    wphi = (scipy.sparse.diags(weights) @ phi).tocsr()
-    # Gram matrix on the nodes with support; the B-splines that only graze the region carry almost no measure: small ridge
-    gram = (phi.T @ wphi).toarray()
-    supported = np.diag(gram) > 1e-14 * np.diag(gram).max()
-    gram = gram[np.ix_(supported, supported)]
-    cho = scipy.linalg.cholesky(gram + 1e-12 * np.diag(np.diag(gram)), lower=True)
-    wphi = wphi[:, np.flatnonzero(supported)].tocsr()
-    # W P = (W G^-1) Phi^T w per theory multipole: one Cholesky solve and a sparse product, P never formed
-    value, *identity = [np.concatenate([np.asarray(wphi @ scipy.linalg.cho_solve((cho, True), block[:, supported].T)).T
-                                        for block in np.split(matrix, len(ellsin), axis=1)], axis=1) for matrix in matrices]
+    #    (nrow, len(ellsin) x nnode), columns by theory multipole, then node)
+    kpoints, project = _get_scoccimarro_theory_projection(basis)
+    value, *identity = [np.concatenate([project(block) for block in np.split(matrix, len(ellsin), axis=1)], axis=1) for matrix in matrices]
     return value, identity[0] if return_identity else None, kpoints, None, list(ellsin), [(0, 0)] * len(ellsin)
 
 
@@ -2228,6 +2191,63 @@ def _get_scoccimarro_basis_weights(k, basis, n=None):
     start = np.clip(cell.astype(int) + offsets[0] - (nknot - nnode) // 2, 0, nnode - len(offsets))
     index = start[..., None] + np.arange(len(offsets))
     return index, np.take_along_axis(dense, index, axis=-1)
+
+
+def _get_scoccimarro_theory_projection(basis):
+    r"""
+    Projection of a model onto the theory ``basis`` (:func:`_get_scoccimarro_theory_basis`): the least-squares fit over the
+    theory cells with the measure :math:`k_1 k_2 k_3 \Theta`, :math:`G t = \Phi^T w B`, :math:`\Phi` the basis at the evaluation
+    points, :math:`w` their quadrature weights, :math:`G = \Phi^T w \Phi`. It takes 2 Gauss-Legendre points per leg in the cells
+    the triangle condition does not cut, and 3 in those it cuts (fewer points there misses by up to 1 sigma of one mock on the
+    LRG window).
+
+    Returns
+    -------
+    kpoints : array (npoint, 3)
+        Evaluation points :math:`(k_1, k_2, k_3)`, all closing a triangle.
+    project : callable
+        Turns a matrix acting on the node coefficients, ``(nrow, nnode)``, into the matrix acting on the model's values at
+        ``kpoints``, ``(nrow, npoint)``.
+    """
+    import scipy.linalg
+    import scipy.sparse
+    cells, knodes, inodes, shape = (basis[name] for name in ['cells', 'knodes', 'inodes', 'shape'])
+    # evaluation points and weights, cell by cell
+    corners = np.stack([cells[:, axis, code] for axis, code in enumerate(np.array(list(itertools.product((0, 1), repeat=3))).T)], axis=-1)   # (ncell, 8, 3)
+    cut = ~np.all(_scoccimarro_closes_triangle(*np.moveaxis(corners, -1, 0)), axis=-1)
+    kpoints, weights = [], []
+    for n, mask in zip((2, 3), [~cut, cut]):
+        x, wx = np.polynomial.legendre.leggauss(n)
+        sub = np.stack(np.meshgrid(*[np.arange(n)] * 3, indexing='ij'), axis=-1).reshape(-1, 3)
+        lo, width = cells[mask][..., 0], cells[mask][..., 1] - cells[mask][..., 0]
+        k = lo[:, None, :] + width[:, None, :] * ((x + 1.) / 2.)[sub][None]
+        weight = np.prod(width[:, None, :] / 2. * wx[sub][None], axis=-1) * np.prod(k, axis=-1)
+        weight *= np.abs((k[..., 2]**2 - k[..., 0]**2 - k[..., 1]**2) / (2. * k[..., 0] * k[..., 1])) < 1.
+        kpoints.append(k[weight > 0.]); weights.append(weight[weight > 0.])
+    kpoints, weights = np.concatenate(kpoints), np.concatenate(weights)
+    # sparse basis matrix Phi (npoint, nnode): the tensor products of the per-leg functions not vanishing at each point
+    index, values = _get_scoccimarro_basis_weights(kpoints, basis)              # (npoint, 3, order + 1)
+    a, b, c = (i.ravel() for i in np.meshgrid(*[np.arange(index.shape[-1])] * 3, indexing='ij'))
+    lookup = np.full(np.prod(shape), -1)
+    lookup[(inodes[:, 0] * shape[1] + inodes[:, 1]) * shape[2] + inodes[:, 2]] = np.arange(len(knodes))
+    col = lookup[(index[:, 0, a] * shape[1] + index[:, 1, b]) * shape[2] + index[:, 2, c]]
+    phivalue = values[:, 0, a] * values[:, 1, b] * values[:, 2, c]
+    if np.any((col < 0) & (phivalue != 0.)): raise ValueError('a projection point reads a node outside the basis')
+    col = np.maximum(col, 0)   # zero entries of the node windows
+    phi = scipy.sparse.csr_matrix((phivalue.ravel(), (np.repeat(np.arange(len(kpoints)), col.shape[1]), col.ravel())), shape=(len(kpoints), len(knodes)))
+    wphi = (scipy.sparse.diags(weights) @ phi).tocsr()
+    # Gram matrix on the nodes with support; the B-splines that only graze the region carry almost no measure: small ridge
+    gram = (phi.T @ wphi).toarray()
+    supported = np.diag(gram) > 1e-14 * np.diag(gram).max()
+    gram = gram[np.ix_(supported, supported)]
+    cho = scipy.linalg.cholesky(gram + 1e-12 * np.diag(np.diag(gram)), lower=True)
+    wphi = wphi[:, np.flatnonzero(supported)].tocsr()
+
+    def project(matrix):
+        # W P = (W G^-1) Phi^T w: one Cholesky solve and a sparse product, P never formed
+        return np.asarray(wphi @ scipy.linalg.cho_solve((cho, True), matrix[:, supported].T)).T
+
+    return kpoints, project
 
 
 def _get_scoccimarro_bin_rule(edges, nbin, ntet):

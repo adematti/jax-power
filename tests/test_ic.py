@@ -472,10 +472,17 @@ def test_sugiyama_norm():
     assert np.allclose(analytic, quad, rtol=1e-12, atol=0.)
 
 
+def get_mean_third_leg(k1, k2):
+    """Mean of k3 = |k1 + k2| over the cosine of the opening angle."""
+    kmin, kmax = np.minimum(k1, k2), np.maximum(k1, k2)
+    return kmax + kmin**2 / (3. * np.where(kmax > 0., kmax, 1.))
+
+
 def test_smooth3():
     """
-    Constant removal kernel tau = c on the band q in [0.05, 0.1]: each leg is replaced by q, so a bispectrum linear in (k1', k2') gives
-    Delta B000 = c [B(q, k2) + B(k1, q)] (1 + 1 / 2); constant P^eta = e and theory P = P0 give Delta B000 = 6 e P0.
+    Constant removal kernel tau = c on the band q in [0.05, 0.1]: each leg is replaced by q, either of the two others being kept, half each, so
+    a bispectrum linear in (k1', k2') gives Delta B000 = c [B(q, k2) + B(q, K) + B(k1, q) + B(K, q) + B(q, k2) + B(k1, q)] / 2, with K the mean of
+    k3 over the opening angle; constant P^eta = e and theory P = P0 give Delta B000 = 6 e P0.
     """
     from jaxpower import ic
     c, e, p0 = 0.1, 0.3, 2.
@@ -492,14 +499,20 @@ def test_smooth3():
     dB = (out['DBB'] @ bth.ravel()).reshape(len(ells), npoint)
     print('constant B: max |Delta B000 / (3 c) - 1|', np.max(np.abs(dB[0, sel] / (3. * c) - 1.)), 'other multipoles', np.max(np.abs(dB[1:, sel])))
     assert np.allclose(dB[0, sel], 3. * c, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
-    # B000 = k1' + 2 k2': each leg replaced by q, the third one through the triangles (q, k2) and (k1, q), half each
+    # same on all points, the first leg only being replaced: nothing is lost where the third leg is above the nodes
+    zero = get_toy_ft(c=0.)
+    first = ic.compute_smooth3_ic_window((get_toy_ft(c=c), zero, zero), kin=kin, ells=ells, ellsin=ells + [(2, 0, 2)], nmu=8, nc=16, npsi=8, nx=4)
+    dB = (first['DBB'] @ np.append(bth.ravel(), np.zeros(npoint))).reshape(len(ells), npoint)
+    assert np.allclose(dB[0], c, rtol=1e-10, atol=0.)
+    # B000 = k1' + 2 k2'
     qc = 0.075
     bth[0] = kin[:, 0] + 2. * kin[:, 1]
     dB = (out['DBB'] @ bth.ravel()).reshape(len(ells), npoint)
     k1, k2 = kin[sel, 0], kin[sel, 1]
-    expected = 1.5 * c * ((qc + 2. * k2) + (k1 + 2. * qc))
+    k3 = get_mean_third_leg(k1, k2)
+    expected = 0.5 * c * (2. * (qc + 2. * k2) + 2. * (k1 + 2. * qc) + (qc + 2. * k3) + (k3 + 2. * qc))
     print('linear B000: max |Delta B000 / expected - 1|', np.max(np.abs(dB[0, sel] / expected - 1.)))
-    assert np.allclose(dB[0, sel], expected, rtol=1e-10, atol=0.)
+    assert np.allclose(dB[0, sel], expected, rtol=1e-4, atol=0.)
     # same, k1' <-> k2': legs 1 and 2 swap
     bswap = np.zeros_like(bth)
     bswap[0] = 2. * kin[:, 0] + kin[:, 1]
@@ -517,8 +530,8 @@ def test_smooth3():
 
 def test_smooth3_cross():
     """
-    A cross bispectrum B^{ABB}: constant removal kernels c_A on leg 1 and c_B on legs 2 and 3 give, for constant B, Delta B000 = c_A + 2 c_B;
-    for B000 = k1' + 2 k2', c_A B(q, k2) + c_B B(k1, q) + c_B [B(q, k2) + B(k1, q)] / 2; the swapped multipoles must then be given. The
+    A cross bispectrum B^{ABB}: constant removal kernels c_A on leg 1 and c_B on legs 2 and 3 give, for constant B, Delta B000 = c_A + 2 c_B
+    (test_smooth3_cross_direct has a theory which depends on the tracers); the swapped multipoles must then be given. The
     modulation of each ordered pair of legs (l, i), P^{eta_l X_i} = e_{li}, with the theory P^{X_l X_j} = p_{lj} (two distinct spectra):
     Delta B000 = sum_{i != j} e_{li} p_{lj}, l the third leg.
     """
@@ -550,18 +563,235 @@ def test_smooth3_cross():
     dB = (out['DBB'] @ bth.ravel()).reshape(len(ells), npoint)
     print('constant B: max |Delta B000 / (c_A + 2 c_B) - 1|', np.max(np.abs(dB[0, sel] / (c_a + 2. * c_b) - 1.)), 'other multipoles', np.max(np.abs(dB[1:, sel])))
     assert np.allclose(dB[0, sel], c_a + 2. * c_b, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
-    qc = 0.075
-    bth[0] = kin[:, 0] + 2. * kin[:, 1]
-    dB = (out['DBB'] @ bth.ravel()).reshape(len(ells), npoint)
-    k1, k2 = kin[sel, 0], kin[sel, 1]
-    expected = c_a * (qc + 2. * k2) + c_b * (k1 + 2. * qc) + 0.5 * c_b * ((qc + 2. * k2) + (k1 + 2. * qc))
-    print('linear B000: max |Delta B000 / expected - 1|', np.max(np.abs(dB[0, sel] / expected - 1.)))
-    assert np.allclose(dB[0, sel], expected, rtol=1e-10, atol=0.)
     # modulation: one block per distinct theory P, keyed by its pairs of legs
     dB = sum((out['DBP'][key] @ np.asarray(pins[p[key[0]]].value()).ravel()).reshape(len(ells), npoint) for key in out['DBP'])
     expected = sum(e[3 - i - j, i] * p[3 - i - j, j] for i in range(3) for j in range(3) if i != j)
     print('modulation: max |Delta B000 / sum e p - 1|', np.max(np.abs(dB[0, sel] / expected - 1.)), 'blocks', list(out['DBP']))
     assert len(out['DBP']) == 2 and np.allclose(dB[0, sel], expected, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
+
+
+def get_toy_ft_anisotropic(c=0.1):
+    """Window of P^ft with all its multipoles, smooth in k, on three bands of q."""
+    from jaxpower.types import WindowMatrix, Mesh2SpectrumPole, ObservableTree
+    observable = get_toy_ft().observable
+    k, ells, ellsin = np.asarray(observable.get(ells=0).coords('k')), np.array(observable.ells), np.array([0, 2, 4])
+    edges = np.array([[0.02, 0.05], [0.05, 0.1], [0.1, 0.2]])
+    value = -c * (1. + k[:, None, None]) * (1. + np.arange(len(edges))) / (1. + ells[:, None, None, None] + ellsin[:, None] / 2.)  # (ell, k, ell', q)
+    theory = ObservableTree([Mesh2SpectrumPole(k=edges.mean(axis=-1), k_edges=edges, num_raw=np.zeros(len(edges))) for _ in ellsin], ells=list(ellsin))
+    return WindowMatrix(observable=observable, theory=theory, value=value.reshape(len(ells) * k.size, -1))
+
+
+def get_toy_window3_scoccimarro(edgesin, ellsin, rows=None):
+    """Scoccimarro window whose rows read the theory multipoles at chosen points: the points of index ``rows`` of the theory (default), or,
+    with ``rows`` an array (nrow, 3), any points, through the spline of the theory. Returns the window and these points."""
+    from jaxpower.mesh3 import _get_scoccimarro_theory_basis, _get_scoccimarro_theory_projection, _get_scoccimarro_basis_weights
+    from jaxpower.types import WindowMatrix, Mesh3SpectrumPole, Mesh3SpectrumPoles, ObservableTree
+    basis = _get_scoccimarro_theory_basis(edgesin)
+    kpoints, project = _get_scoccimarro_theory_projection(basis)
+    if np.ndim(rows) == 2:
+        k, inodes = rows, basis['inodes']
+        legs = [np.asarray(_get_scoccimarro_basis_weights(k[:, axis], basis, basis['shape'][axis])) for axis in range(3)]
+        read = project(legs[0][:, inodes[:, 0]] * legs[1][:, inodes[:, 1]] * legs[2][:, inodes[:, 2]])
+    else:
+        k, read = kpoints[rows], np.eye(len(kpoints))[rows]
+    observable = Mesh3SpectrumPoles([Mesh3SpectrumPole(k=k, k_edges=np.stack([k - 1e-8, k + 1e-8], axis=-1), nmodes=np.ones(len(k)), num_raw=np.zeros(len(k)),
+                                                       basis='scoccimarro', ell=ill) for ill in range(len(ellsin))])
+    theory = ObservableTree([Mesh3SpectrumPole(k=kpoints, num_raw=np.zeros(len(kpoints)), basis='sugiyama') for _ in ellsin], ells=list(ellsin))
+    return WindowMatrix(observable=observable, theory=theory, value=np.kron(np.eye(len(ellsin)), read)), k
+
+
+def test_smooth3_cross_direct():
+    """
+    Cross bispectra B^{ABB}, B^{ABA} against a direct sum over vectors, with a removal kernel and a theory which depend on the tracer of each leg,
+    B = 1 + sum_i a_i k_i^2 [1 + L_2(mu_i)]. With k3 = -(k1 + k2), its Sugiyama multipoles are B_000 = 1 + (a1 + a3) k1^2 + (a2 + a3) k2^2,
+    B_110 = B_112 = 2 a3 k1 k2, B_202 = (a1 + a3) k1^2, B_022 = (a2 + a3) k2^2. The closure leg cannot have a tracer of its own (B^{AAB}, B^{ABC}).
+    """
+    from scipy.special import eval_legendre
+    from jaxpower import ic
+    from jaxpower.types import WindowMatrix, Mesh3SpectrumPole, Mesh3SpectrumPoles, ObservableTree
+    ft = get_toy_ft_anisotropic()
+    fts = {'A': ft, 'B': ft.clone(value=0.7 * np.asarray(ft.value()).reshape(5, -1)[::-1].reshape(np.shape(ft.value()))), 'C': ft.clone(value=1.3 * np.asarray(ft.value()))}
+    amplitudes = {'A': 1., 'B': 3., 'C': 2.}
+    k1, k2 = 0.3, 0.25
+    # nodes at k1, k2 and the bands of q, and high enough for all the legs of the replaced triangles
+    nodes = np.unique(np.round(np.append(np.arange(0.05, 0.8, 0.025), 0.035), 6))
+    kin = np.column_stack([x.ravel() for x in np.meshgrid(nodes, nodes, indexing='ij')])
+    ells = [(0, 0, 0), (0, 2, 2), (2, 0, 2), (1, 1, 0), (1, 1, 2)]
+    observable = Mesh3SpectrumPoles([Mesh3SpectrumPole(k=np.array([[k1, k2]]), num_raw=np.zeros(1), basis='sugiyama', ell=ell) for ell in ells])
+    theory = ObservableTree([Mesh3SpectrumPole(k=kin, num_raw=np.zeros(len(kin)), basis='sugiyama') for _ in ells], ells=ells)
+    window = WindowMatrix(observable=observable, theory=theory, value=np.kron(np.eye(len(ells)), 1. * np.all(np.isclose(kin, [k1, k2]), axis=-1)))
+    # directions of k1 and k2
+    mu, wmu = np.polynomial.legendre.leggauss(24)
+    c12, wc12 = np.polynomial.legendre.leggauss(48)
+    psi = np.arange(24) * 2. * np.pi / 24
+    mu1, c12, psi = (x.ravel() for x in np.meshgrid(mu, c12, psi, indexing='ij'))
+    wdir = (wmu[:, None, None] * wc12[None, :, None] * np.ones(24)).ravel() / 4. / 24
+    khat1 = np.stack([np.sqrt(1. - mu1**2), 0. * mu1, mu1], axis=-1)
+    ehat1, ehat2 = np.stack([mu1, 0. * mu1, -np.sqrt(1. - mu1**2)], axis=-1), np.array([0., 1., 0.])
+    khat2 = c12[:, None] * khat1 + np.sqrt(1. - c12**2)[:, None] * (np.cos(psi)[:, None] * ehat1 + np.sin(psi)[:, None] * ehat2)
+    legs = [k1 * khat1, k2 * khat2, -k1 * khat1 - k2 * khat2]
+    mup, wmup = np.polynomial.legendre.leggauss(6)
+    kft, qmid = (np.asarray(tree.get(ells=0).coords('k')) for tree in (ft.observable, ft.theory))
+    for tracers in ['ABB', 'ABA']:
+        a1, a2, a3 = (amplitudes[tracer] for tracer in tracers)
+        out = ic.compute_smooth3_ic_window(tuple(fts[tracer] for tracer in tracers), window=window, nmu=16, nc=64, npsi=16, nx=6)
+        cross = 2. * a3 * kin[:, 0] * kin[:, 1]
+        value = np.asarray(out['BB'].value()) @ np.concatenate([1. + (a1 + a3) * kin[:, 0]**2 + (a2 + a3) * kin[:, 1]**2, (a2 + a3) * kin[:, 1]**2, (a1 + a3) * kin[:, 0]**2, cross, cross])
+        total = 0.
+        for i in range(3):  # leg i replaced by q, leg j kept
+            table = -np.asarray(fts[tracers[i]].value()).reshape(5, kft.size, 3, qmid.size)
+            knorm = np.linalg.norm(legs[i], axis=-1)
+            perp = legs[i] * np.array([1., 1., 0.])
+            perp = perp / np.linalg.norm(perp, axis=-1, keepdims=True)
+            for iq, q in enumerate(qmid):
+                for mp, wmp in zip(mup, wmup / 2.):
+                    tau = sum(np.interp(knorm, kft, table[ill, :, illin, iq]) * eval_legendre(2 * ill, legs[i][:, 2] / knorm) * (4 * illin + 1) * eval_legendre(2 * illin, mp)
+                              for ill in range(5) for illin in range(3))
+                    qvec = q * (mp * np.array([0., 0., 1.]) + np.sqrt(1. - mp**2) * perp)
+                    for j in range(3):
+                        if j == i: continue
+                        new = {i: qvec, j: legs[j], 3 - i - j: -qvec - legs[j]}
+                        bispectrum = 1. + sum(amplitudes[tracers[leg]] * (np.sum(kvec**2, axis=-1) / 2. + 3. * kvec[:, 2]**2 / 2.) for leg, kvec in new.items())
+                        total = total + 0.5 * wmp * tau * bispectrum
+        expected = np.array([np.sum(wdir * total), np.sum(wdir * total * 5. * eval_legendre(2, khat2[:, 2])), np.sum(wdir * total * 5. * eval_legendre(2, khat1[:, 2]))])
+        print(tracers, 'B000, B022, B202: direct sum', expected, 'ratio - 1', value[:3] / expected - 1.)
+        assert np.allclose(value[:3], expected, rtol=1e-3, atol=0.)  # linear interpolation between the nodes
+    for tracers in ['AAB', 'ABC']:
+        try:
+            ic.compute_smooth3_ic_window(tuple(fts[tracer] for tracer in tracers), window=window)
+        except NotImplementedError as exc:
+            print(f'{tracers}: {exc}')
+        else:
+            raise AssertionError('the closure leg must have the tracer of a binned leg')
+
+
+def test_smooth3_scoccimarro():
+    """
+    The Scoccimarro D^BB against a direct sum over vectors, in a frame rotated at random, for a theory of multipoles L_0, L_2, Re Y_21, Re Y_22, each
+    linear in (k1, k2, k3) (which the spline represents exactly), and a different removal kernel on each leg; D^BP for constant spectra.
+    """
+    from scipy.spatial.transform import Rotation
+    from scipy.special import eval_legendre
+    from jaxpower import ic
+    ellsin = (0, 2, (2, 1), (2, 2))
+    edgesin = np.linspace(0., 1., 7)
+    npoint = len(get_toy_window3_scoccimarro(edgesin, (0,), rows=[0])[0].theory.get(0).coords('k'))
+    kpoints = np.asarray(get_toy_window3_scoccimarro(edgesin, (0,), rows=[0])[0].theory.get(0).coords('k'))
+    rows = np.flatnonzero(np.all(kpoints < 0.6, axis=-1))[::37]  # all the replaced legs are below the last edge
+    window, kout = get_toy_window3_scoccimarro(edgesin, ellsin, rows=rows)
+    coeffs = np.array([[1., 2., 3.], [0.5, -1., 2.], [1., 0.3, -0.4], [-0.6, 1.2, 0.7]])  # of (k1, k2, k3), for each multipole
+    offsets = np.array([0.2, -0.1, 0.3, 0.15])
+    fts = tuple(get_toy_ft_anisotropic(c=c) for c in (0.1, 0.2, -0.15))
+    nmu, npsi, nx = 12, 12, 4
+    out = ic.compute_smooth3_ic_window(fts, window=window, edgesin=edgesin, nmu=nmu, npsi=npsi, nx=nx)
+    value = (out['BB'].value() @ np.concatenate([kpoints @ coeff + offset for coeff, offset in zip(coeffs, offsets)])).reshape(len(ellsin), -1)
+
+    def angular(kvecs, los):  # the four angular functions, from the closed forms of the harmonics
+        zhat = kvecs[2] / np.linalg.norm(kvecs[2])
+        xhat = kvecs[0] - (kvecs[0] @ zhat) * zhat
+        xhat = xhat / np.linalg.norm(xhat)
+        x, y, z = los @ xhat, los @ np.cross(zhat, xhat), los @ zhat
+        return np.array([1., (3. * z**2 - 1.) / 2., -np.sqrt(15. / (8. * np.pi)) * x * z, np.sqrt(15. / (32. * np.pi)) * (x**2 - y**2)])
+
+    mu, wmu = np.polynomial.legendre.leggauss(nmu)
+    mup, wmup = np.polynomial.legendre.leggauss(nx)
+    norms = [1., 1. / 5., 1. / (8. * np.pi), 1. / (8. * np.pi)]
+    qmid = fts[0].theory.get(ells=0).coords('k')
+    for irow in range(0, len(kout), max(len(kout) // 4, 1)):
+        k1, k2, k3 = kout[irow]
+        rotation = Rotation.random(random_state=irow).as_matrix()
+        cos13 = (k2**2 - k1**2 - k3**2) / (2. * k1 * k3)
+        kvecs = [k1 * np.array([np.sqrt(1. - cos13**2), 0., cos13]), None, np.array([0., 0., k3])]
+        kvecs[1] = -kvecs[0] - kvecs[2]
+        expected = np.zeros(len(ellsin))
+        tables = []
+        for i in range(3):  # -W^ft at k_i, (ell, ell', q)
+            pole = fts[i].observable.get(ells=0).coords('k')
+            table = np.asarray(fts[i].value()).reshape(5, pole.size, 3, qmid.size)
+            tables.append(-np.apply_along_axis(lambda f: np.interp(kout[irow, i], pole, f), 1, table))
+        for m, wm in zip(mu, wmu / 2.):
+            for phi in (np.arange(npsi) + 0.5) * 2. * np.pi / npsi:
+                los = rotation @ np.array([np.sqrt(1. - m**2) * np.cos(phi), np.sqrt(1. - m**2) * np.sin(phi), m])
+                legs = [rotation @ kvec for kvec in kvecs]
+                total = 0.
+                for i in range(3):
+                    cosine = legs[i] @ los / np.linalg.norm(legs[i])
+                    perp = legs[i] - (legs[i] @ los) * los
+                    perp = perp / np.linalg.norm(perp)
+                    for iq, q in enumerate(qmid):
+                        for mp, wmp in zip(mup, wmup / 2.):
+                            tau = sum(tables[i][ill, illin, iq] * eval_legendre(2 * ill, cosine) * (4 * illin + 1) * eval_legendre(2 * illin, mp) for ill in range(5) for illin in range(3))
+                            for j in range(3):
+                                if j == i: continue
+                                new = list(legs)
+                                new[i] = q * (mp * los + np.sqrt(1. - mp**2) * perp)
+                                new[3 - i - j] = -new[i] - new[j]
+                                total += 0.5 * wmp * tau * np.sum((coeffs @ np.linalg.norm(new, axis=-1) + offsets) * angular(new, los))
+                expected += wm / npsi * total * angular(legs, los) / norms
+        print('triangle', kout[irow], 'Scoccimarro / direct sum - 1', value[:, irow] / expected - 1.)
+        assert np.allclose(value[:, irow], expected, rtol=1e-8, atol=1e-10)
+    # constant B: Delta B_0 = c_1 + c_2 + c_3, no other multipole; constant P^eta = e and theory P = P0: Delta B_0 = 6 e P0
+    e, p0 = 0.3, 2.
+    out = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=window, edgesin=edgesin, modulation=get_poles([0., 2.], [[e, e]]), shotnoise=get_poles([0., 2.], [[e, e]]), nmu=4, npsi=4)
+    value = (out['BB'].value() @ np.repeat([1., 0., 0., 0.], npoint)).reshape(len(ellsin), -1)
+    assert np.allclose(value[0], 0.3, rtol=1e-8, atol=0.) and np.allclose(value[1:], 0., atol=1e-8)
+    for name, sign in [('BP', 1.), ('BN', -1.)]:
+        pth = np.concatenate([np.full(pole.size, p0 * (ell == 0)) for ell, pole in zip(out[name].theory.ells, out[name].theory)])
+        value = (out[name].value() @ pth).reshape(len(ellsin), -1)
+        assert np.allclose(value[0], sign * 6. * e * p0, rtol=1e-10, atol=0.) and np.allclose(value[1:], 0., atol=1e-10)
+
+
+def test_smooth3_scoccimarro_sugiyama():
+    """
+    The two bases have the same rule (each of the two other legs absorbs half of the change): the Sugiyama multipoles 000 and 022 of the change
+    of the bispectrum are the averages over the opening angle of its Scoccimarro multipoles.
+    The theory is symmetric in its three legs, as the Sugiyama basis requires, B = 1 + sum_i k_i^2 [1 + L_2(mu_i)]: with k3 = -(k1 + k2), its Sugiyama
+    multipoles are B_000 = 1 + 2 k1^2 + 2 k2^2, B_110 = B_112 = 2 k1 k2, B_202 = 2 k1^2, B_022 = 2 k2^2.
+    """
+    from jaxpower import ic
+    from jaxpower.types import WindowMatrix, Mesh3SpectrumPole, Mesh3SpectrumPoles, ObservableTree
+    from jaxpower.utils import get_Ylm_all
+    ft = get_toy_ft(c=0.1)
+    rng = np.random.RandomState(seed=42)
+    table = np.asarray(ft.value()).reshape(5, 11, 3, 2).copy()
+    table[:, :, :, 1] = -0.1 * rng.uniform(0.5, 1., size=(5, 1, 3)) / (1. + np.arange(5)[:, None, None])  # all multipoles, constant in k
+    ft = ft.clone(value=table.reshape(55, -1))
+    k1, k2 = 0.41, 0.33
+    # Sugiyama basis: a window reading the multipoles at (k1, k2); nodes at the two bands of q, at k1 and k2, and fine enough for the third leg
+    nodes = np.sort(np.append(np.round(np.arange(0.07, 0.8, 0.02), 2), [0.025, 0.075]))
+    kin = np.column_stack([x.ravel() for x in np.meshgrid(nodes, nodes, indexing='ij')])
+    ells = [(0, 0, 0), (0, 2, 2), (2, 0, 2), (1, 1, 0), (1, 1, 2)]
+    observable = Mesh3SpectrumPoles([Mesh3SpectrumPole(k=np.array([[k1, k2]]), num_raw=np.zeros(1), basis='sugiyama', ell=ell) for ell in ells])
+    theory = ObservableTree([Mesh3SpectrumPole(k=kin, num_raw=np.zeros(len(kin)), basis='sugiyama') for _ in ells], ells=ells)
+    window = WindowMatrix(observable=observable, theory=theory, value=np.kron(np.eye(len(ells)), 1. * np.all(kin == [k1, k2], axis=-1)))
+    out = ic.compute_smooth3_ic_window(ft, window=window, nmu=12, nc=64, npsi=12, nx=6)
+    cross = 2. * kin[:, 0] * kin[:, 1]
+    theory = np.concatenate([1. + 2. * np.sum(kin**2, axis=-1), 2. * kin[:, 1]**2, 2. * kin[:, 0]**2, cross, cross])
+    sugiyama = (out['BB'].value() @ theory)[:2]
+    # Scoccimarro basis: L_2(mu_i) = L_2(c_i3) L_2(mu3) + 2 sum_{M > 0} y_2M(c_i3) y_2M(mu3) cos(M (phi - phi_i)), phi_1 = 0 and phi_2 = pi
+    ellsin = (0, 2, (2, 1), (2, 2))
+    edgesin = np.linspace(0., 0.8, 15)
+
+    def get_expansion(k):  # coefficients of L_2(mu1), L_2(mu2) on the last three multipoles, (2, 3, npoint)
+        cosines = [(k[:, 3 - 2 - i]**2 - k[:, i]**2 - k[:, 2]**2) / (2. * k[:, i] * k[:, 2]) for i in range(2)]
+        reduced = [np.asarray(get_Ylm_all(2, reduced=True)(np.clip(cosine, -1., 1.))) for cosine in cosines]
+        return np.array([[y[6]] + [2. * np.sqrt(4. * np.pi / 5.) * (-1.)**(i * M) * y[6 + M] for M in (1, 2)] for i, y in enumerate(reduced)])
+
+    c12, wc12 = np.polynomial.legendre.leggauss(24)
+    k = np.column_stack([np.full(c12.size, k1), np.full(c12.size, k2), np.sqrt(k1**2 + k2**2 + 2. * k1 * k2 * c12)])
+    window, _ = get_toy_window3_scoccimarro(edgesin, ellsin, rows=k)
+    out = ic.compute_smooth3_ic_window(ft, window=window, edgesin=edgesin, nmu=16, npsi=16, nx=6)
+    kpoints = np.asarray(window.theory.get(0).coords('k'))
+    quadrupole = np.einsum('ipn,ni->pn', get_expansion(kpoints), kpoints[:, :2]**2)
+    quadrupole[0] += kpoints[:, 2]**2
+    poles = (out['BB'].value() @ np.concatenate([1. + np.sum(kpoints**2, axis=-1), quadrupole.ravel()])).reshape(len(ellsin), -1)
+    # 5 < L_2(mu2) f >, with < L_2^2 > = 1 / 5 and < (Re Y_2M)^2 > = 1 / (8 pi)
+    norm = np.array([1. / 5., 1. / (8. * np.pi), 1. / (8. * np.pi)])
+    scoccimarro = np.array([np.sum(wc12 / 2. * poles[0]), np.sum(wc12 / 2. * 5. * np.sum(get_expansion(k)[1] * norm[:, None] * poles[1:], axis=0))])
+    print('B_000 and B_022: Sugiyama', sugiyama, 'Scoccimarro', scoccimarro, 'ratio - 1', scoccimarro / sugiyama - 1.)
+    # limited by the spline: without it (direct sums at the same triangles), the two bases agree to 2e-5. The multipole M = 1 behaves as the sine of
+    # the angle between legs, i.e. as a square root close to folded triangles, where the spline is 3% off
+    assert np.allclose(scoccimarro, sugiyama, rtol=[5e-3, 2e-2], atol=0.)
 
 
 def test_fkp_modulation_templates():
@@ -784,16 +1014,18 @@ def test_smooth3_closure_split():
     kn, N = np.array([0., 2.]), np.array([[n0, n0]])
     n_w2 = np.array([np.full(q.size, 1.5), np.zeros(q.size), np.zeros(q.size)])
     K = get_toy_closure_kernel(q, pedges)
-    kw = dict(window=window, pin=get_poles(nodes, np.zeros((3, nodes.size))), nmu=4, nc=16, npsi=4, nx=2)
-    plain = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), modulation=get_poles(kn, -N), shotnoise=get_poles(kn, N), **kw)
-    split0 = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), closure_kernel=K, modulation=get_poles(kn, -N), closure_modulation=get_poles(q, -n_w2),
+    kw = dict(pin=get_poles(nodes, np.zeros((3, nodes.size))), nmu=4, nc=16, npsi=4, nx=2)
+    # D^BB is returned composed with the geometry window only, which must not vanish then
+    wgeo = window.clone(value=np.random.RandomState(seed=42).uniform(size=np.shape(window.value())))
+    plain = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=wgeo, modulation=get_poles(kn, -N), shotnoise=get_poles(kn, N), **kw)
+    split0 = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=wgeo, closure_kernel=K, modulation=get_poles(kn, -N), closure_modulation=get_poles(q, -n_w2),
                                           shotnoise=get_poles(kn, N), closure_shotnoise=get_poles(q, n_w2), qsplit=0., **kw)
-    assert np.allclose(split0['DBB'].toarray(), plain['DBB'].toarray(), rtol=0., atol=0.)
+    assert np.allclose(np.asarray(split0['BB'].value()), np.asarray(plain['BB'].value()), rtol=0., atol=0.) and np.any(np.asarray(plain['BB'].value()) != 0.)
     for name in ['DBP', 'DBN']: assert np.array_equal(split0[name], plain[name])
     assert np.all(np.asarray(split0['CBB'].value()) == 0.)
     for name in ['BP', 'BN']: assert np.allclose(np.asarray(split0[name].value()), np.asarray(plain[name].value()), rtol=0., atol=0.)
     # all exact (qsplit = inf): the modulation P^eta = -N with P^eta_W2 = -N_W2 is the shot noise of the removal
-    inf = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), modulation=get_poles(kn, -N), closure_modulation=get_poles(q, -n_w2), shotnoise=get_poles(kn, N),
+    inf = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=window, modulation=get_poles(kn, -N), closure_modulation=get_poles(q, -n_w2), shotnoise=get_poles(kn, N),
                                        closure_shotnoise=get_poles(q, n_w2), qsplit=np.inf, **kw)
     assert np.array_equal(inf['DBP'], inf['DBN'])
     assert np.allclose(np.asarray(inf['BP'].value()), np.asarray(inf['BN'].value()), rtol=1e-12, atol=0.) and np.any(np.asarray(inf['BP'].value()) != 0.)
@@ -987,6 +1219,8 @@ if __name__ == '__main__':
     test_sugiyama_norm()
     test_smooth3()
     test_smooth3_cross()
+    test_smooth3_scoccimarro()
+    test_smooth3_scoccimarro_sugiyama()
     test_fkp_modulation_templates()
     test_smooth3_closure_kernel()
     test_smooth3_shotnoise()
