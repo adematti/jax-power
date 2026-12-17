@@ -1568,12 +1568,29 @@ def gather_array(array, sharding_mesh=None, mpiroot=0, mpicomm=None):
 @default_sharding_mesh
 def scatter_array(array, sharding_mesh=None, spec=None, mpiroot=0, mpicomm=None):
     """
-    Gather (possibly distributed) array.
-    Return the tuple (exists_on_process, gathered_array).
+    Scatter an array over the devices of the sharding mesh.
+
+    Parameters
+    ----------
+    array : np.ndarray
+        Array to scatter. With MPI and ``mpiroot``, it is read on the process ``mpiroot`` only. Else every process holds it (possibly
+        memory-mapped), and each one reads the blocks of its own devices.
+    sharding_mesh : jax.sharding.Mesh, default=None
+        Device mesh. Defaults to the current one.
+    spec : jax.sharding.PartitionSpec, default=None
+        Sharding of the array. Defaults to its first axes over the axes of the sharding mesh.
+    mpiroot : int, default=0
+        Process that holds the array, with MPI. ``None`` if every process holds it.
+    mpicomm : MPI communicator, default=None
+        MPI communicator. Defaults to the world communicator if mpi4py is available.
+
+    Returns
+    -------
+    array : jax.Array
     """
     if sharding_mesh.axis_names:
         sharding = jax.sharding.NamedSharding(sharding_mesh, spec=P(*sharding_mesh.axis_names) if spec is None else spec)
-        if mpicomm is not None:
+        if mpicomm is not None and mpiroot is not None:
             local_devices = sharding.mesh.local_devices
             # Use MPI to gather all shards
             # Broadcast slice definitions
@@ -1587,8 +1604,8 @@ def scatter_array(array, sharding_mesh=None, spec=None, mpiroot=0, mpicomm=None)
             per_device_arrays = [_scatter_mpi(array, sl, mpiroot=mpiroot, mpicomm=mpicomm) for sl in slices][:nlocal]
             per_device_arrays = [jax.device_put(per_device_array, local_device, donate=True) for local_device, per_device_array in zip(local_devices, per_device_arrays)]
             return jax.make_array_from_single_device_arrays(shape, sharding, per_device_arrays)
-        else:
-            raise NotImplementedError('mpi4py is necessary to scatter the array')
+        # each process reads the blocks of its own devices from its copy of the array
+        return jax.make_array_from_callback(array.shape, sharding, lambda index: np.asarray(array[index]))
     return jnp.asarray(array)
 
 
