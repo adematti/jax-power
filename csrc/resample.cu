@@ -207,9 +207,12 @@ __global__ void paint_runs_kernel(const T *__restrict__ positions, const T *__re
 
 // PLANAR: the mesh is (K, n0, n1, n2), component k of a node at k * n0 n1 n2 + node (what a batched inverse FFT
 // writes, no stacking copy); else interleaved (n0, n1, n2, K).
-template <typename T, int ORDER, bool PLANAR>
-__global__ void read_kernel(const T *__restrict__ mesh, const T *__restrict__ positions, const int64_t size, const int ncomp,
+// NCOMP: the number of components K when it is known at compilation, else 0 and K is `ncomp_runtime`. With K known, the accumulators
+// stay in registers; indexed by a number known at run time only, they go to local memory, which makes the read of one component twice slower.
+template <typename T, int ORDER, bool PLANAR, int NCOMP>
+__global__ void read_kernel(const T *__restrict__ mesh, const T *__restrict__ positions, const int64_t size, const int ncomp_runtime,
                             const Shape g, const T *__restrict__ geometry, const int ngeom, T *__restrict__ out) {
+    const int ncomp = NCOMP > 0 ? NCOMP : ncomp_runtime;
     const int64_t nnodes = (int64_t)g.n[0] * g.n[1] * g.n[2];
     Geometry<T> geo;
     geo.load(geometry, ngeom);
@@ -218,7 +221,8 @@ __global__ void read_kernel(const T *__restrict__ mesh, const T *__restrict__ po
         T w[3][ORDER];
 #pragma unroll
         for (int axis = 0; axis < 3; axis++) weights_1d<T, ORDER>(geo.u(positions[3 * i + axis], axis), i0[axis], w[axis]);
-        T acc[RESAMPLE_MAXCOMP];
+        T acc[NCOMP > 0 ? NCOMP : RESAMPLE_MAXCOMP];
+#pragma unroll
         for (int k = 0; k < ncomp; k++) acc[k] = (T)0;
         int idx[3][ORDER];
 #pragma unroll
@@ -235,15 +239,18 @@ __global__ void read_kernel(const T *__restrict__ mesh, const T *__restrict__ po
                     const T wabc = wab * w[2][c];
                     if (PLANAR) {
                         const T *node = &mesh[iab + idx[2][c]];
+#pragma unroll
                         for (int k = 0; k < ncomp; k++) acc[k] += wabc * __ldg(&node[k * nnodes]);
                     }
                     else {
                         const T *node = &mesh[(iab + idx[2][c]) * ncomp];
+#pragma unroll
                         for (int k = 0; k < ncomp; k++) acc[k] += wabc * __ldg(&node[k]);
                     }
                 }
             }
         }
+#pragma unroll
         for (int k = 0; k < ncomp; k++) out[i * ncomp + k] = acc[k];
     }
 }
@@ -251,9 +258,11 @@ __global__ void read_kernel(const T *__restrict__ mesh, const T *__restrict__ po
 
 // Gradient of read with respect to the positions: out (N, K, 3), component k along axis x of particle i the sum over the
 // nodes of mesh[node, k] dW(node)/dx_i, with x in physical units. The mesh is interleaved (n0, n1, n2, K).
-template <typename T, int ORDER>
-__global__ void read_gradient_kernel(const T *__restrict__ mesh, const T *__restrict__ positions, const int64_t size, const int ncomp,
+// NCOMP: the number of components K when it is known at compilation, else 0 and K is `ncomp_runtime`, as in read_kernel.
+template <typename T, int ORDER, int NCOMP>
+__global__ void read_gradient_kernel(const T *__restrict__ mesh, const T *__restrict__ positions, const int64_t size, const int ncomp_runtime,
                                      const Shape g, const T *__restrict__ geometry, const int ngeom, T *__restrict__ out) {
+    const int ncomp = NCOMP > 0 ? NCOMP : ncomp_runtime;
     Geometry<T> geo;
     geo.load(geometry, ngeom);
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < size; i += (int64_t)gridDim.x * blockDim.x) {
@@ -265,7 +274,8 @@ __global__ void read_gradient_kernel(const T *__restrict__ mesh, const T *__rest
             weights_1d<T, ORDER>(u, i0[axis], w[axis]);
             derivatives_1d<T, ORDER>(u, i0[axis], dw[axis]);
         }
-        T acc[RESAMPLE_MAXCOMP][3];
+        T acc[NCOMP > 0 ? NCOMP : RESAMPLE_MAXCOMP][3];
+#pragma unroll
         for (int k = 0; k < ncomp; k++) acc[k][0] = acc[k][1] = acc[k][2] = (T)0;
         int idx[3][ORDER];
 #pragma unroll
@@ -280,6 +290,7 @@ __global__ void read_gradient_kernel(const T *__restrict__ mesh, const T *__rest
                 for (int c = 0; c < ORDER; c++) {
                     const T w0 = dw[0][a] * w[1][b] * w[2][c], w1 = w[0][a] * dw[1][b] * w[2][c], w2 = w[0][a] * w[1][b] * dw[2][c];
                     const T *node = &mesh[(iab + idx[2][c]) * ncomp];
+#pragma unroll
                     for (int k = 0; k < ncomp; k++) {
                         const T value = __ldg(&node[k]);
                         acc[k][0] += w0 * value;
@@ -289,6 +300,7 @@ __global__ void read_gradient_kernel(const T *__restrict__ mesh, const T *__rest
                 }
             }
         }
+#pragma unroll
         for (int k = 0; k < ncomp; k++)
             for (int axis = 0; axis < 3; axis++) out[(i * ncomp + k) * 3 + axis] = acc[k][axis] * geo.invcell[axis];
     }
@@ -433,12 +445,14 @@ ffi::Error read_impl(cudaStream_t stream, ffi::Buffer<dtype> mesh, ffi::Buffer<d
     const Shape g = {{n[0], n[1], n[2]}};
     const int nthreads = 256;
     const unsigned int nblocks = nblocks_for(size, nthreads);
-#define READ_LAUNCH(O, P) read_kernel<T, O, P><<<nblocks, nthreads, 0, stream>>>(mesh.typed_data(), positions.typed_data(), size, ncomp, g, geometry.typed_data(), ngeom, out->typed_data())
+#define READ_LAUNCH_NCOMP(O, P, K) read_kernel<T, O, P, K><<<nblocks, nthreads, 0, stream>>>(mesh.typed_data(), positions.typed_data(), size, ncomp, g, geometry.typed_data(), ngeom, out->typed_data())
+#define READ_LAUNCH(O, P) do { if (ncomp == 1) READ_LAUNCH_NCOMP(O, P, 1); else if (ncomp == 3) READ_LAUNCH_NCOMP(O, P, 3); else READ_LAUNCH_NCOMP(O, P, 0); } while (0)
     if (order == 1) { if (planar) READ_LAUNCH(1, true); else READ_LAUNCH(1, false); }
     else if (order == 2) { if (planar) READ_LAUNCH(2, true); else READ_LAUNCH(2, false); }
     else if (order == 3) { if (planar) READ_LAUNCH(3, true); else READ_LAUNCH(3, false); }
     else if (order == 4) { if (planar) READ_LAUNCH(4, true); else READ_LAUNCH(4, false); }
 #undef READ_LAUNCH
+#undef READ_LAUNCH_NCOMP
     else return ffi::Error::InvalidArgument("read: order must be 1 (ngp), 2 (cic), 3 (tsc) or 4 (pcs)");
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) return ffi::Error::Internal(std::string("read: ") + cudaGetErrorString(error));
@@ -464,12 +478,14 @@ ffi::Error read_gradient_impl(cudaStream_t stream, ffi::Buffer<dtype> mesh, ffi:
     const Shape g = {{(int)mdims[0], (int)mdims[1], (int)mdims[2]}};
     const int nthreads = 256;
     const unsigned int nblocks = nblocks_for(size, nthreads);
-#define GRADIENT_LAUNCH(O) read_gradient_kernel<T, O><<<nblocks, nthreads, 0, stream>>>(mesh.typed_data(), positions.typed_data(), size, ncomp, g, geometry.typed_data(), ngeom, out->typed_data())
+#define GRADIENT_LAUNCH_NCOMP(O, K) read_gradient_kernel<T, O, K><<<nblocks, nthreads, 0, stream>>>(mesh.typed_data(), positions.typed_data(), size, ncomp, g, geometry.typed_data(), ngeom, out->typed_data())
+#define GRADIENT_LAUNCH(O) do { if (ncomp == 1) GRADIENT_LAUNCH_NCOMP(O, 1); else GRADIENT_LAUNCH_NCOMP(O, 0); } while (0)
     if (order == 1) GRADIENT_LAUNCH(1);
     else if (order == 2) GRADIENT_LAUNCH(2);
     else if (order == 3) GRADIENT_LAUNCH(3);
     else if (order == 4) GRADIENT_LAUNCH(4);
 #undef GRADIENT_LAUNCH
+#undef GRADIENT_LAUNCH_NCOMP
     else return ffi::Error::InvalidArgument("read_gradient: order must be 1 (ngp), 2 (cic), 3 (tsc) or 4 (pcs)");
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) return ffi::Error::Internal(std::string("read_gradient: ") + cudaGetErrorString(error));
