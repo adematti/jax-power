@@ -484,6 +484,34 @@ def exchange_halo(value, halo_size=0, sharding_mesh: jax.sharding.Mesh=None):
     return shard_map(exchange, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),), out_specs=P(*sharding_mesh.axis_names))(value)
 
 
+@default_sharding_mesh
+def get_block_attrs(attrs, halo_size=0, sharding_mesh: jax.sharding.Mesh=None):
+    """
+    Return the attributes of the block of the mesh of the current device, inside :func:`jax.shard_map` over ``sharding_mesh``, padded with
+    ``halo_size`` cells on each side along the sharded axes, as by :func:`pad_halo`. Without sharding, the attributes of the whole mesh.
+
+    Parameters
+    ----------
+    attrs : MeshAttrs
+        Attributes of the whole mesh.
+    halo_size : int, default=0
+        Number of halo cells.
+    sharding_mesh : jax.sharding.Mesh, default=None
+        Device mesh; defaults to the current one.
+
+    Returns
+    -------
+    attrs : MeshAttrs
+    """
+    ndevices = np.array(sharding_mesh.devices.shape + (1,) * (attrs.ndim - sharding_mesh.devices.ndim))
+    block = np.asarray(attrs.meshsize) // ndevices
+    meshsize = block + 2 * halo_size * (ndevices > 1)
+    index = jnp.stack([jax.lax.axis_index(name) for name in sharding_mesh.axis_names] + [0] * (attrs.ndim - sharding_mesh.devices.ndim))
+    # The block and its halo have the same center; the box size and center may be traced, the mesh size is static
+    boxcenter = (index * block + (block - attrs.meshsize) / 2.) * attrs.cellsize + attrs.boxcenter
+    return attrs.clone(meshsize=meshsize, boxsize=meshsize * attrs.cellsize, boxcenter=boxcenter)
+
+
 def _get_pad_constant_numpy(constant_values):
 
     def pad(array, pad_width):
@@ -2656,22 +2684,18 @@ def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensat
     # The resampler reads the positions as they are, given the position of the node 0 of the mesh, such that they are never copied
     read_block = lambda value, positions, out, offset: resampler.read(value, positions, out=out, offset=offset, cellsize=attrs.cellsize, backend=backend)
 
-    if with_sharding:
-        names = sharding_mesh.axis_names
-        # The interlaced positions are shifted by less than one cell
-        kw_sharding = dict(halo_size=halo_add + resampler.order + (interlacing > 1), sharding_mesh=sharding_mesh)
-        # Each device reads its particles on its block padded with the halo, whose node 0 is at its offset
-        read_sharded = shard_map(lambda value, positions, out, offset: read_block(value, positions, out, offset[0]), mesh=sharding_mesh,
-                                 in_specs=(P(*names), P(names), P(names), P(names)), out_specs=P(names))  # check_rep=False otherwise error un jvp
+    # The interlaced positions are shifted by less than one cell
+    kw_sharding = dict(halo_size=halo_add + resampler.order + (interlacing > 1), sharding_mesh=sharding_mesh)
 
     def read_values(value, shift):
         # Read the mesh at the positions moved by `shift` cells along all axes
         if not with_sharding:
             return read_block(value, positions, out, attrs.boxstart - shift * attrs.cellsize)
-        value, pad = pad_halo(value, **kw_sharding)
-        value = exchange_halo(value, **kw_sharding)
-        offsets = attrs.boxstart + (_get_device_origin(attrs.meshsize, sharding_mesh=sharding_mesh) - pad - shift) * attrs.cellsize
-        return read_sharded(value, positions, out, offsets)
+        value = exchange_halo(pad_halo(value, **kw_sharding)[0], **kw_sharding)
+        names = sharding_mesh.axis_names
+        # Each device reads its particles on its block padded with the halo
+        return shard_map(lambda value, positions, out: read_block(value, positions, out, get_block_attrs(attrs, **kw_sharding).boxstart - shift * attrs.cellsize),
+                         mesh=sharding_mesh, in_specs=(P(*names), P(names), P(names)), out_specs=P(names))(value, positions, out)
 
     if interlacing <= 1:
         return read_values(mesh.value, 0.)
@@ -3387,12 +3411,6 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
     # The resampler paints the positions as they are, given the position of the node 0 of the mesh, such that they are never copied
     paint_block = lambda value, positions, weights, offset: resampler.paint(value, positions, weights, offset=offset, cellsize=attrs.cellsize, backend=backend)
 
-    if with_sharding:
-        names = sharding_mesh.axis_names
-        # Each device paints its particles on its block padded with the halo, whose node 0 is at its offset
-        paint_sharded = shard_map(lambda value, positions, weights, offset: paint_block(value, positions, weights, offset[0]), mesh=sharding_mesh,
-                                  in_specs=(P(*names), P(names), P(names), P(names)), out_specs=P(*names))  # check_rep=False otherwise error in jvp
-
     def paint(weights, shift):
         # Paint the positions moved by `shift` cells along all axes
         mesh = attrs.create(kind='real', fill=0.)
@@ -3402,9 +3420,11 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
             w = weights.astype(value.dtype)
         if with_sharding:
             kw_sharding = dict(halo_size=halo_add + resampler.order + interlacing, sharding_mesh=sharding_mesh)
-            value, pad = pad_halo(value, **kw_sharding)
-            offsets = attrs.boxstart + (_get_device_origin(attrs.meshsize, sharding_mesh=sharding_mesh) - pad - shift) * attrs.cellsize
-            value = unpad_halo(paint_sharded(value, positions, w, offsets), **kw_sharding)
+            names = sharding_mesh.axis_names
+            # Each device paints its particles on its block padded with the halo
+            paint_sharded = shard_map(lambda value, positions, weights: paint_block(value, positions, weights, get_block_attrs(attrs, **kw_sharding).boxstart - shift * attrs.cellsize),
+                                      mesh=sharding_mesh, in_specs=(P(*names), P(names), P(names)), out_specs=P(*names))
+            value = unpad_halo(paint_sharded(pad_halo(value, **kw_sharding)[0], positions, w), **kw_sharding)
         else:
             value = paint_block(value, positions, w, attrs.boxstart - shift * attrs.cellsize)
         return mesh.clone(value=value)
