@@ -2576,7 +2576,7 @@ class RealMeshField(BaseMeshField):
         assert value.shape == self.shape, f'kernel does not return correct shape: {value.shape} vs expected {self.shape}'
         return self.clone(value=value)
 
-    def read(self, positions: jax.Array, resampler: str | Callable='cic', compensate: bool=False, exchange: bool=False, **kwargs):
+    def read(self, positions: jax.Array, resampler: str | Callable='cic', compensate: bool=False, interlacing: int=0, exchange: bool=False, **kwargs):
         """
         Read mesh, at input ``positions``.
 
@@ -2591,6 +2591,12 @@ class RealMeshField(BaseMeshField):
 
         compensate : bool, default=False
             If ``True``, applies compensation to the mesh before reading.
+
+        interlacing : int, default=0
+            If 0 or 1, no interlacing.
+            If > 1, the mesh is shifted by ``i / interlacing`` cell along all axes (in Fourier space), for ``i`` from 0 to ``interlacing - 1``,
+            read at the positions shifted by the same amount, and the values are averaged. This is what
+            :meth:`ParticleField.paint` does with ``interlacing``, in reverse.
 
         backend : str, default='auto'
             Reading kernel, either 'jax', 'cuda' (for 3D meshes on the GPU) or 'auto' ('cuda' when available).
@@ -2607,7 +2613,7 @@ class RealMeshField(BaseMeshField):
             positions = positions.positions
         if with_sharding and exchange:
             positions, exchange, inverse = exchange_particles(self.attrs, positions, return_inverse=True, return_type='jax')
-        toret = _read(self, positions, resampler=resampler, compensate=compensate, **kwargs)
+        toret = _read(self, positions, resampler=resampler, compensate=compensate, interlacing=interlacing, **kwargs)
         #jread = jax.jit(_read, static_argnames=['resampler', 'compensate', 'halo_add'])
         #toret = jread(self, positions, resampler=resampler, compensate=compensate, **kwargs)
         if inverse is not None:
@@ -2616,11 +2622,12 @@ class RealMeshField(BaseMeshField):
 
 
 # Avoid this as this accumulates in the GPU memory (jax.clear_caches() to clear the cache)
-@partial(jax.jit, static_argnames=['resampler', 'compensate', 'halo_add', 'backend'])
-def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensate: bool=False, halo_add: int=0, backend: str='auto'):
+@partial(jax.jit, static_argnames=['resampler', 'compensate', 'interlacing', 'halo_add', 'backend'])
+def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensate: bool=False, interlacing: int=0, halo_add: int=0, backend: str='auto'):
     """WARNING: in case of multiprocessing, positions and weights are assumed to be exchanged!"""
 
     resampler = resamplers.get_resampler(resampler)
+    interlacing = max(interlacing, 1)
     if isinstance(compensate, bool):
         if compensate:
             kernel_compensate = resampler.compensate
@@ -2629,17 +2636,26 @@ def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensat
     else:
         kernel_compensate = compensate
 
-    if kernel_compensate is not None:
-        mesh = mesh.r2c().apply(kernel_compensate).c2r()
+    # A mesh in Fourier space (ComplexMeshField.read) is transformed back only once compensated and, with interlacing, shifted
+    if isinstance(mesh, RealMeshField) and (kernel_compensate is not None or interlacing > 1):
+        mesh = mesh.r2c()
+    if isinstance(mesh, ComplexMeshField):
+        if kernel_compensate is not None:
+            mesh = mesh.apply(kernel_compensate)
+        if interlacing > 1:
+            # As in _paint: the phase of the shifts is not defined on the Nyquist planes
+            mesh = mesh.clone(value=jnp.where(_get_nyquist_mask(mesh.attrs), mesh.value, 0.))
+        else:
+            mesh = mesh.c2r()
 
-    value, attrs = mesh.value, mesh.attrs
+    attrs = mesh.attrs
     sharding_mesh = attrs.sharding_mesh
     with_sharding = bool(sharding_mesh.axis_names)
 
     positions = (positions + attrs.boxsize / 2. - attrs.boxcenter) / attrs.cellsize
-    out = jnp.zeros_like(positions, shape=positions.shape[:1], dtype=mesh.value.dtype)
+    out = jnp.zeros_like(positions, shape=positions.shape[:1], dtype=jnp.finfo(mesh.value.dtype).dtype)
     read_kwargs = dict(backend=backend) if resamplers._is_builtin(resampler) else {}  # a user resampler may not know the backend
-    _read = lambda mesh, positions, out: resampler.read(mesh, positions, out=out, **read_kwargs)
+    read_values = lambda value, positions, out: resampler.read(value, positions, out=out, **read_kwargs)
 
     #order = resampler.order
     #ishifts = np.arange(order) - (order - 1) // 2
@@ -2653,20 +2669,38 @@ def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensat
             return positions - shard_shifts[idevice[0]]
 
         positions = shard_map(s, mesh=sharding_mesh, in_specs=(P(sharding_mesh.axis_names),) * 2, out_specs=P(sharding_mesh.axis_names))(positions, jnp.arange(sharding_mesh.devices.size))
+        # The interlaced positions are shifted by less than one cell
+        kw_sharding = dict(halo_size=halo_add + resampler.order + (interlacing > 1), sharding_mesh=sharding_mesh)
+        read_block = shard_map(read_values, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names), P(sharding_mesh.axis_names), P(sharding_mesh.axis_names)), out_specs=P(sharding_mesh.axis_names))  # check_rep=False otherwise error un jvp
 
-        kw_sharding = dict(halo_size=halo_add + resampler.order, sharding_mesh=sharding_mesh)
-        value, offset = pad_halo(value, **kw_sharding)
-        positions = positions + offset
-        #idx = jnp.round(positions[12]).astype(int)
-        #idx = idx + jnp.array([44, 0, 0], dtype=int)
-        #print('3', positions[12], jnp.round(positions[12]).astype(int), idx, [(tuple(ishift), float(value[tuple(idx + ishift)])) for ishift in ishifts])
-        value = exchange_halo(value, **kw_sharding)
-        _read = shard_map(_read, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names), P(sharding_mesh.axis_names), P(sharding_mesh.axis_names)), out_specs=P(sharding_mesh.axis_names))  # check_rep=False otherwise error un jvp
+        def read_values(value, positions, out):
+            value, offset = pad_halo(value, **kw_sharding)
+            #idx = jnp.round(positions[12]).astype(int)
+            #idx = idx + jnp.array([44, 0, 0], dtype=int)
+            #print('3', positions[12], jnp.round(positions[12]).astype(int), idx, [(tuple(ishift), float(value[tuple(idx + ishift)])) for ishift in ishifts])
+            value = exchange_halo(value, **kw_sharding)
+            return read_block(value, positions + offset, out)
     #else:
     #    idx = jnp.round(positions[8]).astype(int)
     #    print('0', positions[8], idx, [(tuple(ishift), float(value[tuple(idx + ishift)])) for ishift in ishifts])
 
-    return _read(value, positions, out)
+    if interlacing <= 1:
+        return read_values(mesh.value, positions, out)
+
+    # The interlaced painting of _paint in reverse: the mesh is translated by each shift in Fourier space, read at the shifted positions,
+    # and the values are averaged
+    interlacing_shifts = jnp.astype(jnp.arange(interlacing) * 1. / interlacing, attrs.rdtype)
+
+    @jax.checkpoint
+    def read_with_interlacing(carry, shift):
+        def kernel_shift(value, kvec):
+            kvec = sum(kvec)
+            return value * jnp.exp(-shift * 1j * kvec) / interlacing
+
+        value = mesh.apply(kernel_shift, kind='circular', sparse=True).c2r().value
+        return carry + read_values(value, positions + shift, out), shift
+
+    return jax.lax.scan(read_with_interlacing, init=out, xs=interlacing_shifts)[0]
 
 
 @jax.tree_util.register_pytree_node_class
@@ -2825,6 +2859,14 @@ class ComplexMeshField(BaseMeshField):
         value = fn(*args)
         assert value.shape == self.shape, f'kernel does not return correct shape: {value.shape} vs expected {self.shape}'
         return self.clone(value=value)
+
+    def read(self, positions: jax.Array, resampler: str | Callable='cic', compensate: bool=False, interlacing: int=0, exchange: bool=False, **kwargs):
+        """
+        Read the field, in configuration space, at input ``positions``, see :meth:`RealMeshField.read` for the parameters.
+        The compensation and the shifts of the interlaced grids are applied before the field is transformed back,
+        which saves the transform to Fourier space that :meth:`RealMeshField.read` needs for them.
+        """
+        return RealMeshField.read(self, positions, resampler=resampler, compensate=compensate, interlacing=interlacing, exchange=exchange, **kwargs)
 
 
 def _get_extent(*positions, mpicomm=None):
