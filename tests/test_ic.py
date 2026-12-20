@@ -10,7 +10,7 @@ def get_poles(k, values, ells=None):
     from jaxpower.ic import Mesh2SpectrumPole, ObservableTree
     k, values = np.asarray(k, dtype='f8'), np.atleast_2d(np.asarray(values, dtype='f8'))
     if ells is None: ells = list(2 * np.arange(len(values)))
-    poles = ObservableTree([Mesh2SpectrumPole(k=k, k_edges=np.column_stack([k - 1e-8, k + 1e-8]), num_raw=np.zeros(k.size)) for _ in ells], ells=list(ells))
+    poles = ObservableTree([Mesh2SpectrumPole(k=k, num_raw=np.zeros(k.size)) for _ in ells], ells=list(ells))
     return poles.clone(value=values.ravel())
 
 
@@ -79,6 +79,16 @@ def apply_window(out, term, edges, nells):
     return (np.asarray(out[term].value()) @ pband.ravel()).reshape(nells, -1)
 
 
+def get_template(k, edges, ells=(0, 2, 4), ellsin=(0, 2, 4)):
+    """A window matrix of zeros on which :func:`jaxpower.ic.compute_smooth2_ic_window` computes: the observable multipoles ``ells`` at the
+    points ``k``, the theory multipoles ``ellsin`` in the bands of the edges ``edges``."""
+    from jaxpower.types import WindowMatrix, Mesh2SpectrumPole, Mesh2SpectrumPoles
+    bands = np.column_stack([edges[:-1], edges[1:]])
+    observable = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=k, num_raw=np.zeros_like(k), ell=ell) for ell in ells])
+    theory = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=bands.mean(axis=-1), k_edges=bands, num_raw=np.zeros(len(bands)), ell=ell) for ell in ellsin])
+    return WindowMatrix(observable=observable, theory=theory, value=np.zeros((observable.size, theory.size)))
+
+
 def get_random_points(n=200000, seed=7):
     """Points uniform on the sphere, plus the poles and the boundaries of the equatorial belt; distances and weights."""
     rng = np.random.RandomState(seed)
@@ -124,7 +134,7 @@ def test_shell_widths():
         maps = np.array([(np.cos(theta) + 1.) / 2., (np.sin(4. * phi) + 1.) / 2.])
         templates = sum((ic.amr_templates(reg, maps, np.ones(redges.size - 1), reg.angular) for reg in geometry), [])
         model = ic.IC2Model(geometry, templates, norm=norm, lmax=30)
-        pred[name] = apply_window(ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2), terms=('total',)), 'total', edges, 2)
+        pred[name] = apply_window(ic.compute_smooth2_ic_window(model, get_template(k, edges, ells=(0, 2)), terms=('total',)), 'total', edges, 2)
     rel = np.max(np.abs(pred['unequal'] - pred['uniform'])) / np.max(np.abs(pred['uniform']))
     print('uniform vs unequal shells: max |diff| / max', rel, 'prediction', pred['uniform'][0, :3])
     assert rel < 0.02
@@ -162,7 +172,7 @@ def test_window_convergence():
     pred = {}
     for nband in [60, 300]:
         edges = np.linspace(0., 0.3, nband + 1)
-        out = ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2), terms=('total', 'ft', 'tt'))
+        out = ic.compute_smooth2_ic_window(model, get_template(k, edges, ells=(0, 2)), terms=('total', 'ft', 'tt'))
         pred[nband] = {term: apply_window(out, term, edges, 2) for term in ['total', 'ft', 'tt']}
         assert all(np.all(np.isfinite(out[term, 'shotnoise'])) for term in ['total', 'ft', 'tt'])
     for term in ['total', 'ft', 'tt']:
@@ -174,7 +184,7 @@ def test_window_convergence():
 def test_response_kinds():
     from jaxpower import ic
     edges, k = np.linspace(0., 0.3, 31), np.linspace(0.005, 0.15, 8)
-    outs = [ic.compute_smooth2_ic_window(get_toy_model(dense=dense), edges, k, ells=(0, 2), terms=('ft', 'tf', 'tt')) for dense in [False, True]]
+    outs = [ic.compute_smooth2_ic_window(get_toy_model(dense=dense), get_template(k, edges, ells=(0, 2)), terms=('ft', 'tf', 'tt')) for dense in [False, True]]
     for term in ['ft', 'tf', 'tt']:
         for key in [term, (term, 'shotnoise')]:
             v0, v1 = (np.asarray(out[key].value()) if key == term else out[key] for out in outs)
@@ -191,7 +201,7 @@ def test_theory_multipoles():
     nband = edges.size - 1
     W = {}
     for ellsin in [(0, 2, 4), (2, 0)]:
-        out = ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2), ellsin=ellsin, terms=('total',))
+        out = ic.compute_smooth2_ic_window(model, get_template(k, edges, ells=(0, 2), ellsin=ellsin), terms=('total',))
         W[ellsin] = np.asarray(out['total'].value()).reshape(2 * k.size, len(ellsin), nband)
     for ell in (0, 2):
         a, b = W[0, 2, 4][:, (0, 2, 4).index(ell)], W[2, 0][:, (2, 0).index(ell)]
@@ -205,7 +215,7 @@ def test_no_gic():
     model = get_toy_model(gic=False)
     assert set(model.removed) == {'t'}
     edges = np.linspace(0., 0.3, 31)
-    out = ic.compute_smooth2_ic_window(model, edges, np.linspace(0.005, 0.15, 6), ells=(0, 2))
+    out = ic.compute_smooth2_ic_window(model, get_template(np.linspace(0.005, 0.15, 6), edges, ells=(0, 2)))
     pred = apply_window(out, 'total', edges, 2)
     print('without the global integral constraint: prediction', pred[0, :3])
     assert np.all(np.isfinite(pred))
@@ -236,7 +246,7 @@ def test_model_cache():
         # relative to the largest value: elements down to 1e-26 of it differ by round-off (the sum over the pixels in another order)
         assert np.allclose(smaller.pairs['f', 't'][name], reference.pairs['f', 't'][name], rtol=0., atol=1e-12 * np.max(np.abs(reference.pairs['f', 't'][name])))
     edges, k = np.linspace(0., 0.3, 31), np.linspace(0.005, 0.15, 6)
-    windows = [np.asarray(ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2))['total'].value()) for model in [smaller, reference]]
+    windows = [np.asarray(ic.compute_smooth2_ic_window(model, get_template(k, edges, ells=(0, 2)))['total'].value()) for model in [smaller, reference]]
     assert np.allclose(*windows, rtol=1e-12, atol=0.)
 
 
@@ -256,7 +266,7 @@ def test_gic():
     terms = ('total', 'ft', 'tf', 'tt')
     pred = {}
     for name, model in [('alone', alone), ('ric', ic.IC2Model(geometry, ric, **kw))]:
-        out = ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2), terms=terms)
+        out = ic.compute_smooth2_ic_window(model, get_template(k, edges, ells=(0, 2)), terms=terms)
         pred[name] = {term: apply_window(out, term, edges, 2) for term in terms}
     a = pred['alone']
     for term in ['ft', 'tf']:
@@ -269,7 +279,7 @@ def test_gic():
     assert rel < 1e-3
     # the same templates passed explicitly: the same model
     explicit = ic.IC2Model(geometry, ric + ic.gic_templates(geometry, ric), **{**kw, 'gic': False})
-    out = ic.compute_smooth2_ic_window(explicit, edges, k, ells=(0, 2), terms=terms)
+    out = ic.compute_smooth2_ic_window(explicit, get_template(k, edges, ells=(0, 2)), terms=terms)
     for term in terms:
         d = np.max(np.abs(apply_window(out, term, edges, 2) - pred['ric'][term])) / np.max(np.abs(pred['ric'][term]))
         print(f'gic_templates passed explicitly, {term}: relative difference {d:.1e}')
@@ -289,7 +299,7 @@ def test_harmonic():
     pred = {}
     for nband in [60, 300]:
         edges = np.linspace(0., 0.3, nband + 1)
-        out = ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2), terms=('total', 'tt'))
+        out = ic.compute_smooth2_ic_window(model, get_template(k, edges, ells=(0, 2)), terms=('total', 'tt'))
         pred[nband] = apply_window(out, 'total', edges, 2)
     rel = np.max(np.abs(pred[60] - pred[300])) / np.max(np.abs(pred[300]))
     print('harmonic: coarse vs fine theory bands: max |diff| / max', rel, 'additive', out['total', 'additive'][0, :3])
@@ -303,8 +313,7 @@ def get_toy_ft(kmax=1., c=0.1):
     k, ells, ellsin, edges = np.linspace(0., kmax, 11), (0, 2, 4, 6, 8), (0, 2, 4), np.array([[0., 0.05], [0.05, 0.1]])
     value = np.zeros((len(ells), k.size, len(ellsin), len(edges)))
     value[0, :, 0, 1] = -c
-    observable = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=k, k_edges=np.column_stack([k - 1e-8, k + 1e-8]), nmodes=np.ones_like(k), num_raw=np.zeros_like(k),
-                                                       num_shotnoise=np.zeros_like(k), norm=np.ones_like(k), ell=ell) for ell in ells])
+    observable = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=k, num_raw=np.zeros_like(k), ell=ell) for ell in ells])
     theory = ObservableTree([Mesh2SpectrumPole(k=edges.mean(axis=-1), k_edges=edges, num_raw=np.zeros(len(edges))) for _ in ellsin], ells=list(ellsin))
     return WindowMatrix(observable=observable, theory=theory, value=value.reshape(len(ells) * k.size, -1))
 
@@ -371,7 +380,7 @@ def test_harmonic_mixed():
         kw = dict(norm=norm, lmax=lmax, gic=gic, deconvolve=False)
         cases = [('harmonic', ric + harmonic), ('rank-one', ric + rank_one)]
         if not gic: cases += [('harmonic only', harmonic), ('ric only', ric)]
-        outs = {name: ic.compute_smooth2_ic_window(ic.IC2Model(geometry, t, **kw), edges, k, ells=(0, 2), terms=terms) for name, t in cases}
+        outs = {name: ic.compute_smooth2_ic_window(ic.IC2Model(geometry, t, **kw), get_template(k, edges, ells=(0, 2)), terms=terms) for name, t in cases}
         for term in terms:
             pred = {name: apply_window(out, term, edges, 2) for name, out in outs.items()}
             sn = {name: out[term, 'shotnoise'] for name, out in outs.items()}
@@ -413,8 +422,8 @@ def test_cross_identity():
     edges, k = np.linspace(0., 0.3, 31), np.linspace(0.005, 0.15, 6)
     terms = ('ft', 'tf', 'tt', 'total')
     kw = dict(norm=norm, lmax=lmax, deconvolve=False)
-    auto = ic.compute_smooth2_ic_window(ic.IC2Model(geometry, ic_a, **kw), edges, k, ells=(0, 2), terms=terms)
-    cross = ic.compute_smooth2_ic_window(ic.IC2Model((geometry, geometry), (ic_a, ic_a), **kw), edges, k, ells=(0, 2), terms=terms)
+    auto = ic.compute_smooth2_ic_window(ic.IC2Model(geometry, ic_a, **kw), get_template(k, edges, ells=(0, 2)), terms=terms)
+    cross = ic.compute_smooth2_ic_window(ic.IC2Model((geometry, geometry), (ic_a, ic_a), **kw), get_template(k, edges, ells=(0, 2)), terms=terms)
     for key in [term for term in terms] + [(term, 'shotnoise') for term in terms] + [('total', 'additive')]:
         value = lambda out: np.asarray(out[key].value() if isinstance(key, str) else out[key])
         rel = np.max(np.abs(value(cross) - value(auto))) / max(np.max(np.abs(value(auto))), 1e-300)  # the additive term is zero here
@@ -439,7 +448,7 @@ def test_cross_polarization():
     edges, k = np.linspace(0., 0.3, 31), np.linspace(0.005, 0.15, 6)
     terms = ('ft', 'tf', 'tt', 'total')
     kw = dict(norm=norm, lmax=lmax, deconvolve=False, gic=False)
-    run = lambda model: ic.compute_smooth2_ic_window(model, edges, k, ells=(0, 2), terms=terms)
+    run = lambda model: ic.compute_smooth2_ic_window(model, get_template(k, edges, ells=(0, 2)), terms=terms)
     union = run(ic.IC2Model(geometry_a + geometry_b, ic_a + ic_b, **kw))
     blocks = [run(ic.IC2Model(*legs, **kw)) for legs in [(geometry_a, ic_a), (geometry_b, ic_b)]]
     blocks += [run(ic.IC2Model((ga, gb), (ia, ib), **kw)) for (ga, ia), (gb, ib) in [((geometry_a, ic_a), (geometry_b, ic_b)), ((geometry_b, ic_b), (geometry_a, ic_a))]]
@@ -478,6 +487,20 @@ def get_mean_third_leg(k1, k2):
     return kmax + kmin**2 / (3. * np.where(kmax > 0., kmax, 1.))
 
 
+def get_toy_window3_points(kin, ells, ellsin=None, rows=None, dk=None):
+    """Sugiyama window reading the theory multipoles ``ells`` at the points ``kin[rows]`` (default all, so that
+    :func:`jaxpower.ic.compute_smooth3_ic_window` returns D on the theory grid), in bins of width ``dk`` around them if given; the theory all
+    the points ``kin`` (npoint, 2), multipoles ``ellsin`` (default ``ells``; those not in ``ells`` are not read)."""
+    from jaxpower.types import WindowMatrix, Mesh3SpectrumPole, Mesh3SpectrumPoles, ObservableTree
+    if ellsin is None: ellsin = ells
+    if rows is None: rows = np.arange(len(kin))
+    kout = kin[rows]
+    binning = {} if dk is None else dict(k_edges=np.stack([np.column_stack([kout[:, i] - dk / 2., kout[:, i] + dk / 2.]) for i in range(2)], axis=1))
+    observable = Mesh3SpectrumPoles([Mesh3SpectrumPole(k=kout, num_raw=np.zeros(len(kout)), basis='sugiyama', ell=ell, **binning) for ell in ells])
+    theory = ObservableTree([Mesh3SpectrumPole(k=kin, num_raw=np.zeros(len(kin)), basis='sugiyama') for _ in ellsin], ells=list(ellsin))
+    return WindowMatrix(observable=observable, theory=theory, value=np.kron(np.eye(len(ells), len(ellsin)), np.eye(len(kin))[rows]))
+
+
 def test_smooth3():
     """
     Constant removal kernel tau = c on the band q in [0.05, 0.1]: each leg is replaced by q, either of the two others being kept, half each, so
@@ -489,25 +512,26 @@ def test_smooth3():
     nodes = np.linspace(0., 1., 21)
     kin = np.column_stack([x.ravel() for x in np.meshgrid(nodes, nodes, indexing='ij')])
     ells = [(0, 0, 0), (0, 2, 2), (1, 1, 0), (1, 1, 2), (2, 2, 0), (2, 2, 2)]
-    out = ic.compute_smooth3_ic_window(get_toy_ft(c=c), kin=kin, ells=ells, modulation=get_poles([0., 2.], [[e, e]]),
+    out = ic.compute_smooth3_ic_window(get_toy_ft(c=c), window=get_toy_window3_points(kin, ells), modulation=get_poles([0., 2.], [[e, e]]),
                                        nmu=8, nc=16, npsi=8, nx=4)
     npoint = len(kin)
     sel = np.all(kin <= 0.4, axis=-1)  # all legs and replaced legs inside the nodes and the kernel
     # constant B: Delta B000 = 3 c B0, no other multipole
     bth = np.zeros((len(ells), npoint))
     bth[0] = 1.
-    dB = (out['DBB'] @ bth.ravel()).reshape(len(ells), npoint)
+    dB = (out['BB'].value() @ bth.ravel()).reshape(len(ells), npoint)
     print('constant B: max |Delta B000 / (3 c) - 1|', np.max(np.abs(dB[0, sel] / (3. * c) - 1.)), 'other multipoles', np.max(np.abs(dB[1:, sel])))
     assert np.allclose(dB[0, sel], 3. * c, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
     # same on all points, the first leg only being replaced: nothing is lost where the third leg is above the nodes
     zero = get_toy_ft(c=0.)
-    first = ic.compute_smooth3_ic_window((get_toy_ft(c=c), zero, zero), kin=kin, ells=ells, ellsin=ells + [(2, 0, 2)], nmu=8, nc=16, npsi=8, nx=4)
-    dB = (first['DBB'] @ np.append(bth.ravel(), np.zeros(npoint))).reshape(len(ells), npoint)
+    first = ic.compute_smooth3_ic_window((get_toy_ft(c=c), zero, None), window=get_toy_window3_points(kin, ells, ellsin=ells + [(2, 0, 2)]), nmu=8, nc=16, npsi=8, nx=4)
+    # B^{ABB}: one block per theory of fieldsin, here all the same constant
+    dB = sum(block.value() @ np.append(bth.ravel(), np.zeros(npoint)) for block in first['BB'].values()).reshape(len(ells), npoint)
     assert np.allclose(dB[0], c, rtol=1e-10, atol=0.)
     # B000 = k1' + 2 k2'
     qc = 0.075
     bth[0] = kin[:, 0] + 2. * kin[:, 1]
-    dB = (out['DBB'] @ bth.ravel()).reshape(len(ells), npoint)
+    dB = (out['BB'].value() @ bth.ravel()).reshape(len(ells), npoint)
     k1, k2 = kin[sel, 0], kin[sel, 1]
     k3 = get_mean_third_leg(k1, k2)
     expected = 0.5 * c * (2. * (qc + 2. * k2) + 2. * (k1 + 2. * qc) + (qc + 2. * k3) + (k3 + 2. * qc))
@@ -516,24 +540,50 @@ def test_smooth3():
     # same, k1' <-> k2': legs 1 and 2 swap
     bswap = np.zeros_like(bth)
     bswap[0] = 2. * kin[:, 0] + kin[:, 1]
-    dBs = (out['DBB'] @ bswap.ravel()).reshape(len(ells), npoint)
+    dBs = (out['BB'].value() @ bswap.ravel()).reshape(len(ells), npoint)
     swap = np.array([np.flatnonzero(np.all(kin == kk[::-1], axis=-1))[0] for kk in kin])
     print('k1 <-> k2 symmetry of B000', np.max(np.abs(dBs[0, swap] - dB[0])))
     assert np.allclose(dBs[0, swap][sel], dB[0][sel], rtol=1e-10, atol=0.)
     # modulation
     pth = np.zeros((3, nodes.size))
     pth[0] = p0
-    dB = (out['DBP'] @ pth.ravel()).reshape(len(ells), npoint)
+    dB = (out['BP'].value() @ pth.ravel()).reshape(len(ells), npoint)
     print('modulation: max |Delta B000 / (6 e P0) - 1|', np.max(np.abs(dB[0, sel] / (6. * e * p0) - 1.)))
     assert np.allclose(dB[0, sel], 6. * e * p0, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
+
+
+def test_smooth3_model():
+    """
+    compute_smooth3_ic_window with the IC2Model: the removal kernel and its shot noise are computed from the model on the grid of
+    get_smooth3_ic_kernel, the shot noise relative to the model of alpha alone; the same as the window of P^ft and the shot noise given.
+    """
+    from jaxpower import ic
+    redges, geometry, mean, norm = get_toy_geometry()
+    templates = ic.ric_templates(geometry, [ic.Template(m, reg.radial, redges) for m, reg in zip(mean, geometry)])
+    model = ic.IC2Model(geometry, templates, norm=norm, lmax=30)
+    nodes = np.linspace(0., 0.1, 11)
+    kin = np.column_stack([x.ravel() for x in np.meshgrid(nodes, nodes, indexing='ij')])
+    window = get_toy_window3_points(kin, [(0, 0, 0), (2, 0, 2)])
+    grid = dict(kmax=0.05, dk=0.01, qnodes=np.array([0., 0.02, 0.05]))
+    kw = dict(nmu=4, nc=8, npsi=4, nx=4)
+    out = ic.compute_smooth3_ic_window(model, window, shotnoise=True, **grid, **kw)
+    kernel = ic.get_smooth3_ic_kernel(window, **grid)
+    windows = ic.compute_smooth2_ic_window(model, kernel, terms=('ft',), shotnoise=True)
+    alone = ic.compute_smooth2_ic_window(ic.IC2Model(geometry, [], norm=norm, lmax=30), kernel, terms=('ft',), shotnoise=True)
+    noise = windows['ft'].observable.clone(value=np.ravel(windows['ft', 'shotnoise'] - alone['ft', 'shotnoise']))
+    expected = ic.compute_smooth3_ic_window(windows['ft'], window, shotnoise=noise, **kw)
+    for name in ['BB', 'BN']:
+        diff = np.max(np.abs(out[name].value() - expected[name].value())) / np.max(np.abs(expected[name].value()))
+        print(f'{name} from the model against the window of P^ft given: relative difference {diff:.1e}')
+        assert diff < 1e-10
 
 
 def test_smooth3_cross():
     """
     A cross bispectrum B^{ABB}: constant removal kernels c_A on leg 1 and c_B on legs 2 and 3 give, for constant B, Delta B000 = c_A + 2 c_B
     (test_smooth3_cross_direct has a theory which depends on the tracers); the swapped multipoles must then be given. The
-    modulation of each ordered pair of legs (l, i), P^{eta_l X_i} = e_{li}, with the theory P^{X_l X_j} = p_{lj} (two distinct spectra):
-    Delta B000 = sum_{i != j} e_{li} p_{lj}, l the third leg.
+    modulation of each ordered pair of fields (a, b), P^{eta_a X_b} = e_{ab}, with the theory P^{X_a X_c} = p_{ac}:
+    Delta B000 = sum_{i != j} e_{f(l) f(i)} p_{f(l) f(j)}, l the third leg, f the field of a leg.
     """
     from jaxpower import ic
     c_a, c_b = 0.1, 0.25
@@ -541,40 +591,43 @@ def test_smooth3_cross():
     kin = np.column_stack([x.ravel() for x in np.meshgrid(nodes, nodes, indexing='ij')])
     ells = [(0, 0, 0), (0, 2, 2), (1, 1, 0), (1, 1, 2), (2, 2, 0), (2, 2, 2)]
     ft_a, ft_b = get_toy_ft(c=c_a), get_toy_ft(c=c_b)
-    kw = dict(kin=kin, ells=ells, nmu=8, nc=16, npsi=8, nx=4)
+    kw = dict(nmu=8, nc=16, npsi=8, nx=4)
     try:  # legs 1 and 2 of different tracers, without the multipoles (2, 0, 2)
-        ic.compute_smooth3_ic_window((ft_a, ft_b, ft_b), **kw)
+        ic.compute_smooth3_ic_window((ft_a, ft_b, None), window=get_toy_window3_points(kin, ells), **kw)
     except ValueError as exc:
         print('cross without the swapped multipoles:', exc)
     else:
         raise AssertionError('the swapped multipoles of a cross bispectrum must be given')
     ellsin = ells + [(2, 0, 2)]
-    # the six ordered pairs of legs (l, i): P^eta of each, and the theory P of each (two distinct spectra: legs 1, 2 with 1, 2)
-    pairs = [(l, i) for l in range(3) for i in range(3) if l != i]
-    e = {pair: 0.3 * (1. + 0.1 * ipair) for ipair, pair in enumerate(pairs)}
-    p = {pair: 2. if 0 in pair else 3. for pair in pairs}
-    pins = {value: get_poles(nodes, [[value] * nodes.size, [0.] * nodes.size, [0.] * nodes.size], ells=[0, 2, 4]) for value in set(p.values())}
-    out = ic.compute_smooth3_ic_window((ft_a, ft_b, ft_b), ellsin=ellsin, modulation={pair: get_poles([0., 2.], [[e[pair], e[pair]]]) for pair in pairs},
-                                       pin={pair: pins[p[pair]] for pair in pairs}, **kw)
+    # the ordered pairs of fields (a, b) of the legs: P^eta of each, and the theory P of each
+    fields = ('A', 'B', 'B')
+    field_pairs = [('A', 'B'), ('B', 'A'), ('B', 'B')]
+    peta = {pair: 0.3 * (1. + 0.1 * ipair) for ipair, pair in enumerate(field_pairs)}
+    power = {pair: 2. if 'A' in pair else 3. for pair in field_pairs}
+    pins = {pair: get_poles(nodes, [[power[pair]] * nodes.size, [0.] * nodes.size, [0.] * nodes.size], ells=[0, 2, 4]) for pair in field_pairs}
+    out = ic.compute_smooth3_ic_window((ft_a, ft_b, None), window=get_toy_window3_points(kin, ells, ellsin=ellsin), fields=fields,
+                                       modulation={pair: get_poles([0., 2.], [[peta[pair], peta[pair]]]) for pair in field_pairs}, pin=pins, **kw)
     npoint = len(kin)
     sel = np.all(kin <= 0.4, axis=-1)  # all legs and replaced legs inside the nodes and the kernel
     bth = np.zeros((len(ellsin), npoint))
     bth[0] = 1.
-    dB = (out['DBB'] @ bth.ravel()).reshape(len(ells), npoint)
+    # one block per theory of fieldsin, ('A', 'B', 'B') and ('B', 'B', 'A'), here all the same constant
+    assert list(out['BB']) == [('A', 'B', 'B'), ('B', 'B', 'A')]
+    dB = sum(block.value() @ bth.ravel() for block in out['BB'].values()).reshape(len(ells), npoint)
     print('constant B: max |Delta B000 / (c_A + 2 c_B) - 1|', np.max(np.abs(dB[0, sel] / (c_a + 2. * c_b) - 1.)), 'other multipoles', np.max(np.abs(dB[1:, sel])))
     assert np.allclose(dB[0, sel], c_a + 2. * c_b, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
-    # modulation: one block per distinct theory P, keyed by its pairs of legs
-    dB = sum((out['DBP'][key] @ np.asarray(pins[p[key[0]]].value()).ravel()).reshape(len(ells), npoint) for key in out['DBP'])
-    expected = sum(e[3 - i - j, i] * p[3 - i - j, j] for i in range(3) for j in range(3) if i != j)
-    print('modulation: max |Delta B000 / sum e p - 1|', np.max(np.abs(dB[0, sel] / expected - 1.)), 'blocks', list(out['DBP']))
-    assert len(out['DBP']) == 2 and np.allclose(dB[0, sel], expected, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
+    # modulation: one block per theory P, keyed by its ordered pair of fields
+    dB = sum((out['BP'][pair].value() @ pins[pair].value().ravel()).reshape(len(ells), npoint) for pair in out['BP'])
+    expected = sum(peta[fields[3 - i - j], fields[i]] * power[fields[3 - i - j], fields[j]] for i in range(3) for j in range(3) if i != j)
+    print('modulation: max |Delta B000 / sum e p - 1|', np.max(np.abs(dB[0, sel] / expected - 1.)), 'blocks', list(out['BP']))
+    assert list(out['BP']) == field_pairs and np.allclose(dB[0, sel], expected, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
 
 
 def get_toy_ft_anisotropic(c=0.1):
     """Window of P^ft with all its multipoles, smooth in k, on three bands of q."""
     from jaxpower.types import WindowMatrix, Mesh2SpectrumPole, ObservableTree
     observable = get_toy_ft().observable
-    k, ells, ellsin = np.asarray(observable.get(ells=0).coords('k')), np.array(observable.ells), np.array([0, 2, 4])
+    k, ells, ellsin = observable.get(ells=0).coords('k'), np.array(observable.ells), np.array([0, 2, 4])
     edges = np.array([[0.02, 0.05], [0.05, 0.1], [0.1, 0.2]])
     value = -c * (1. + k[:, None, None]) * (1. + np.arange(len(edges))) / (1. + ells[:, None, None, None] + ellsin[:, None] / 2.)  # (ell, k, ell', q)
     theory = ObservableTree([Mesh2SpectrumPole(k=edges.mean(axis=-1), k_edges=edges, num_raw=np.zeros(len(edges))) for _ in ellsin], ells=list(ellsin))
@@ -589,28 +642,31 @@ def get_toy_window3_scoccimarro(edgesin, ellsin, rows=None):
     basis = _get_scoccimarro_theory_basis(edgesin)
     kpoints, project = _get_scoccimarro_theory_projection(basis)
     if np.ndim(rows) == 2:
-        k, inodes = rows, basis['inodes']
-        legs = [np.asarray(_get_scoccimarro_basis_weights(k[:, axis], basis, basis['shape'][axis])) for axis in range(3)]
+        kout, inodes = rows, basis['inodes']
+        legs = [np.asarray(_get_scoccimarro_basis_weights(kout[:, axis], basis, basis['shape'][axis])) for axis in range(3)]
         read = project(legs[0][:, inodes[:, 0]] * legs[1][:, inodes[:, 1]] * legs[2][:, inodes[:, 2]])
     else:
-        k, read = kpoints[rows], np.eye(len(kpoints))[rows]
-    observable = Mesh3SpectrumPoles([Mesh3SpectrumPole(k=k, k_edges=np.stack([k - 1e-8, k + 1e-8], axis=-1), nmodes=np.ones(len(k)), num_raw=np.zeros(len(k)),
-                                                       basis='scoccimarro', ell=ill) for ill in range(len(ellsin))])
-    theory = ObservableTree([Mesh3SpectrumPole(k=kpoints, num_raw=np.zeros(len(kpoints)), basis='sugiyama') for _ in ellsin], ells=list(ellsin))
-    return WindowMatrix(observable=observable, theory=theory, value=np.kron(np.eye(len(ellsin)), read)), k
+        kout, read = kpoints[rows], np.eye(len(kpoints))[rows]
+    observable = Mesh3SpectrumPoles([Mesh3SpectrumPole(k=kout, num_raw=np.zeros(len(kout)), basis='scoccimarro', ell=ill) for ill in range(len(ellsin))])
+    cells = np.column_stack([edgesin[:-1], edgesin[1:]])
+    kedges = cells[np.searchsorted(cells[:, 1], kpoints)]  # the cell of each point, on each leg
+    theory = ObservableTree([Mesh3SpectrumPole(k=kpoints, k_edges=kedges, num_raw=np.zeros(len(kpoints)), basis='sugiyama') for _ in ellsin], ells=list(ellsin))
+    return WindowMatrix(observable=observable, theory=theory, value=np.kron(np.eye(len(ellsin)), read)), kout
 
 
 def test_smooth3_cross_direct():
     """
-    Cross bispectra B^{ABB}, B^{ABA} against a direct sum over vectors, with a removal kernel and a theory which depend on the tracer of each leg,
-    B = 1 + sum_i a_i k_i^2 [1 + L_2(mu_i)]. With k3 = -(k1 + k2), its Sugiyama multipoles are B_000 = 1 + (a1 + a3) k1^2 + (a2 + a3) k2^2,
-    B_110 = B_112 = 2 a3 k1 k2, B_202 = (a1 + a3) k1^2, B_022 = (a2 + a3) k2^2. The closure leg cannot have a tracer of its own (B^{AAB}, B^{ABC}).
+    Cross bispectra B^{ABB}, B^{ABA}, B^{AAB}, B^{ABC} against a direct sum over vectors, with a removal kernel and a theory which depend on the
+    tracer of each leg, B = 1 + sum_i a_i k_i^2 [1 + L_2(mu_i)]. With k3 = -(k1 + k2), its Sugiyama multipoles are B_000 = 1 + (a1 + a3) k1^2
+    + (a2 + a3) k2^2, B_110 = B_112 = 2 a3 k1 k2, B_202 = (a1 + a3) k1^2, B_022 = (a2 + a3) k2^2; in another order of the legs, the same with the
+    amplitudes permuted. B^{ABB}, B^{ABA} with the theory of the fields of the legs only, and with those of all the orders the removal reads
+    (fieldsin, the default); B^{AAB}, B^{ABC} with all of them. Three equal tracers given as three fields give the window of one.
     """
     from scipy.special import eval_legendre
     from jaxpower import ic
     from jaxpower.types import WindowMatrix, Mesh3SpectrumPole, Mesh3SpectrumPoles, ObservableTree
     ft = get_toy_ft_anisotropic()
-    fts = {'A': ft, 'B': ft.clone(value=0.7 * np.asarray(ft.value()).reshape(5, -1)[::-1].reshape(np.shape(ft.value()))), 'C': ft.clone(value=1.3 * np.asarray(ft.value()))}
+    fts = {'A': ft, 'B': ft.clone(value=0.7 * ft.value().reshape(5, -1)[::-1].reshape(ft.value().shape)), 'C': ft.clone(value=1.3 * ft.value())}
     amplitudes = {'A': 1., 'B': 3., 'C': 2.}
     k1, k2 = 0.3, 0.25
     # nodes at k1, k2 and the bands of q, and high enough for all the legs of the replaced triangles
@@ -631,38 +687,49 @@ def test_smooth3_cross_direct():
     khat2 = c12[:, None] * khat1 + np.sqrt(1. - c12**2)[:, None] * (np.cos(psi)[:, None] * ehat1 + np.sin(psi)[:, None] * ehat2)
     legs = [k1 * khat1, k2 * khat2, -k1 * khat1 - k2 * khat2]
     mup, wmup = np.polynomial.legendre.leggauss(6)
-    kft, qmid = (np.asarray(tree.get(ells=0).coords('k')) for tree in (ft.observable, ft.theory))
-    for tracers in ['ABB', 'ABA']:
-        a1, a2, a3 = (amplitudes[tracer] for tracer in tracers)
-        out = ic.compute_smooth3_ic_window(tuple(fts[tracer] for tracer in tracers), window=window, nmu=16, nc=64, npsi=16, nx=6)
+    kft, qmid = (tree.get(ells=0).coords('k') for tree in (ft.observable, ft.theory))
+
+    def get_theory(a1, a2, a3):  # the multipoles ells on the grid, for the amplitudes of the tracers of leg 1, leg 2 and the closure leg
         cross = 2. * a3 * kin[:, 0] * kin[:, 1]
-        value = np.asarray(out['BB'].value()) @ np.concatenate([1. + (a1 + a3) * kin[:, 0]**2 + (a2 + a3) * kin[:, 1]**2, (a2 + a3) * kin[:, 1]**2, (a1 + a3) * kin[:, 0]**2, cross, cross])
+        return np.concatenate([1. + (a1 + a3) * kin[:, 0]**2 + (a2 + a3) * kin[:, 1]**2, (a2 + a3) * kin[:, 1]**2, (a1 + a3) * kin[:, 0]**2, cross, cross])
+
+    for tracers, one_order in [('ABB', True), ('ABA', True), ('ABB', False), ('ABA', False), ('AAB', False), ('ABC', False)]:
+        fields = tuple(tracers)
+        out = ic.compute_smooth3_ic_window(tuple(fts[tracer] for tracer in tracers), window=window, fields=fields, fieldsin=[fields] if one_order else None,
+                                           nmu=16, nc=64, npsi=16, nx=6)
+        # the theory of each block: of the fields of its key, for leg 1, leg 2 and the closure leg (ells holds its (l2, l1, L))
+        assert all([tuple(map(int, ell)) for ell in block.theory.ells] == ells for block in out['BB'].values())
+        value = sum(block.value() @ get_theory(*(amplitudes[field] for field in fieldin)) for fieldin, block in out['BB'].items())
         total = 0.
         for i in range(3):  # leg i replaced by q, leg j kept
-            table = -np.asarray(fts[tracers[i]].value()).reshape(5, kft.size, 3, qmid.size)
+            table = -fts[tracers[i]].value().reshape(5, kft.size, 3, qmid.size)
             knorm = np.linalg.norm(legs[i], axis=-1)
             perp = legs[i] * np.array([1., 1., 0.])
             perp = perp / np.linalg.norm(perp, axis=-1, keepdims=True)
             for iq, q in enumerate(qmid):
-                for mp, wmp in zip(mup, wmup / 2.):
-                    tau = sum(np.interp(knorm, kft, table[ill, :, illin, iq]) * eval_legendre(2 * ill, legs[i][:, 2] / knorm) * (4 * illin + 1) * eval_legendre(2 * illin, mp)
+                for mup_node, wmup_node in zip(mup, wmup / 2.):
+                    tau = sum(np.interp(knorm, kft, table[ill, :, illin, iq]) * eval_legendre(2 * ill, legs[i][:, 2] / knorm) * (4 * illin + 1) * eval_legendre(2 * illin, mup_node)
                               for ill in range(5) for illin in range(3))
-                    qvec = q * (mp * np.array([0., 0., 1.]) + np.sqrt(1. - mp**2) * perp)
+                    qvec = q * (mup_node * np.array([0., 0., 1.]) + np.sqrt(1. - mup_node**2) * perp)
                     for j in range(3):
                         if j == i: continue
                         new = {i: qvec, j: legs[j], 3 - i - j: -qvec - legs[j]}
                         bispectrum = 1. + sum(amplitudes[tracers[leg]] * (np.sum(kvec**2, axis=-1) / 2. + 3. * kvec[:, 2]**2 / 2.) for leg, kvec in new.items())
-                        total = total + 0.5 * wmp * tau * bispectrum
+                        total = total + 0.5 * wmup_node * tau * bispectrum
         expected = np.array([np.sum(wdir * total), np.sum(wdir * total * 5. * eval_legendre(2, khat2[:, 2])), np.sum(wdir * total * 5. * eval_legendre(2, khat1[:, 2]))])
-        print(tracers, 'B000, B022, B202: direct sum', expected, 'ratio - 1', value[:3] / expected - 1.)
+        print(tracers, 'fieldsin', list(out['BB']), 'B000, B022, B202: direct sum', expected, 'ratio - 1', value[:3] / expected - 1.)
         assert np.allclose(value[:3], expected, rtol=1e-3, atol=0.)  # linear interpolation between the nodes
-    for tracers in ['AAB', 'ABC']:
-        try:
-            ic.compute_smooth3_ic_window(tuple(fts[tracer] for tracer in tracers), window=window)
-        except NotImplementedError as exc:
-            print(f'{tracers}: {exc}')
-        else:
-            raise AssertionError('the closure leg must have the tracer of a binned leg')
+    # three equal tracers given as three fields (the default of three windows), the theory being the same in all orders of the legs
+    one = ic.compute_smooth3_ic_window(ft, window=window, nmu=8, nc=16, npsi=8, nx=4)['BB'].value()
+    three = ic.compute_smooth3_ic_window((ft, ft, ft), window=window, nmu=8, nc=16, npsi=8, nx=4)['BB']
+    assert list(three) == [(0, 1, 2), (2, 1, 0), (0, 2, 1)]
+    assert np.allclose(sum(block.value() for block in three.values()), one, rtol=1e-10, atol=1e-14)
+    try:
+        ic.compute_smooth3_ic_window(tuple(fts[tracer] for tracer in 'AAB'), window=window, fields=('A', 'A', 'B'), fieldsin=[('A', 'A', 'B')])
+    except NotImplementedError as exc:
+        print(f'AAB, fieldsin of the given order only: {exc}')
+    else:
+        raise AssertionError('B^{AAB} requires the theory in the other orders of the legs')
 
 
 def test_smooth3_scoccimarro():
@@ -675,16 +742,17 @@ def test_smooth3_scoccimarro():
     from jaxpower import ic
     ellsin = (0, 2, (2, 1), (2, 2))
     edgesin = np.linspace(0., 1., 7)
-    npoint = len(get_toy_window3_scoccimarro(edgesin, (0,), rows=[0])[0].theory.get(0).coords('k'))
-    kpoints = np.asarray(get_toy_window3_scoccimarro(edgesin, (0,), rows=[0])[0].theory.get(0).coords('k'))
+    kpoints = get_toy_window3_scoccimarro(edgesin, (0,), rows=[0])[0].theory.get(0).coords('k')
+    npoint = len(kpoints)
     rows = np.flatnonzero(np.all(kpoints < 0.6, axis=-1))[::37]  # all the replaced legs are below the last edge
     window, kout = get_toy_window3_scoccimarro(edgesin, ellsin, rows=rows)
     coeffs = np.array([[1., 2., 3.], [0.5, -1., 2.], [1., 0.3, -0.4], [-0.6, 1.2, 0.7]])  # of (k1, k2, k3), for each multipole
     offsets = np.array([0.2, -0.1, 0.3, 0.15])
     fts = tuple(get_toy_ft_anisotropic(c=c) for c in (0.1, 0.2, -0.15))
     nmu, npsi, nx = 12, 12, 4
-    out = ic.compute_smooth3_ic_window(fts, window=window, edgesin=edgesin, nmu=nmu, npsi=npsi, nx=nx)
-    value = (out['BB'].value() @ np.concatenate([kpoints @ coeff + offset for coeff, offset in zip(coeffs, offsets)])).reshape(len(ellsin), -1)
+    out = ic.compute_smooth3_ic_window(fts, window=window, nmu=nmu, npsi=npsi, nx=nx)
+    assert list(out['BB']) == [(0, 1, 2)]  # three fields (three windows): the theory is that of the fields in the order of the legs
+    value = (out['BB'][0, 1, 2].value() @ np.concatenate([kpoints @ coeff + offset for coeff, offset in zip(coeffs, offsets)])).reshape(len(ellsin), -1)
 
     def angular(kvecs, los):  # the four angular functions, from the closed forms of the harmonics
         zhat = kvecs[2] / np.linalg.norm(kvecs[2])
@@ -706,12 +774,12 @@ def test_smooth3_scoccimarro():
         expected = np.zeros(len(ellsin))
         tables = []
         for i in range(3):  # -W^ft at k_i, (ell, ell', q)
-            pole = fts[i].observable.get(ells=0).coords('k')
-            table = np.asarray(fts[i].value()).reshape(5, pole.size, 3, qmid.size)
-            tables.append(-np.apply_along_axis(lambda f: np.interp(kout[irow, i], pole, f), 1, table))
-        for m, wm in zip(mu, wmu / 2.):
+            kft = fts[i].observable.get(ells=0).coords('k')
+            table = fts[i].value().reshape(5, kft.size, 3, qmid.size)
+            tables.append(-np.apply_along_axis(lambda values: np.interp(kout[irow, i], kft, values), 1, table))
+        for mu_los, wmu_los in zip(mu, wmu / 2.):
             for phi in (np.arange(npsi) + 0.5) * 2. * np.pi / npsi:
-                los = rotation @ np.array([np.sqrt(1. - m**2) * np.cos(phi), np.sqrt(1. - m**2) * np.sin(phi), m])
+                los = rotation @ np.array([np.sqrt(1. - mu_los**2) * np.cos(phi), np.sqrt(1. - mu_los**2) * np.sin(phi), mu_los])
                 legs = [rotation @ kvec for kvec in kvecs]
                 total = 0.
                 for i in range(3):
@@ -719,26 +787,26 @@ def test_smooth3_scoccimarro():
                     perp = legs[i] - (legs[i] @ los) * los
                     perp = perp / np.linalg.norm(perp)
                     for iq, q in enumerate(qmid):
-                        for mp, wmp in zip(mup, wmup / 2.):
-                            tau = sum(tables[i][ill, illin, iq] * eval_legendre(2 * ill, cosine) * (4 * illin + 1) * eval_legendre(2 * illin, mp) for ill in range(5) for illin in range(3))
+                        for mup_node, wmup_node in zip(mup, wmup / 2.):
+                            tau = sum(tables[i][ill, illin, iq] * eval_legendre(2 * ill, cosine) * (4 * illin + 1) * eval_legendre(2 * illin, mup_node) for ill in range(5) for illin in range(3))
                             for j in range(3):
                                 if j == i: continue
                                 new = list(legs)
-                                new[i] = q * (mp * los + np.sqrt(1. - mp**2) * perp)
+                                new[i] = q * (mup_node * los + np.sqrt(1. - mup_node**2) * perp)
                                 new[3 - i - j] = -new[i] - new[j]
-                                total += 0.5 * wmp * tau * np.sum((coeffs @ np.linalg.norm(new, axis=-1) + offsets) * angular(new, los))
-                expected += wm / npsi * total * angular(legs, los) / norms
+                                total += 0.5 * wmup_node * tau * np.sum((coeffs @ np.linalg.norm(new, axis=-1) + offsets) * angular(new, los))
+                expected += wmu_los / npsi * total * angular(legs, los) / norms
         print('triangle', kout[irow], 'Scoccimarro / direct sum - 1', value[:, irow] / expected - 1.)
         assert np.allclose(value[:, irow], expected, rtol=1e-8, atol=1e-10)
-    # constant B: Delta B_0 = c_1 + c_2 + c_3, no other multipole; constant P^eta = e and theory P = P0: Delta B_0 = 6 e P0
-    e, p0 = 0.3, 2.
-    out = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=window, edgesin=edgesin, modulation=get_poles([0., 2.], [[e, e]]), shotnoise=get_poles([0., 2.], [[e, e]]), nmu=4, npsi=4)
+    # a constant B gives Delta B_0 = c_1 + c_2 + c_3 and no other multipole; constant P^eta and theory P = P0 give Delta B_0 = 6 P^eta P0
+    peta, p0 = 0.3, 2.
+    out = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=window, modulation=get_poles([0., 2.], [[peta, peta]]), shotnoise=get_poles([0., 2.], [[peta, peta]]), nmu=4, npsi=4)
     value = (out['BB'].value() @ np.repeat([1., 0., 0., 0.], npoint)).reshape(len(ellsin), -1)
     assert np.allclose(value[0], 0.3, rtol=1e-8, atol=0.) and np.allclose(value[1:], 0., atol=1e-8)
     for name, sign in [('BP', 1.), ('BN', -1.)]:
         pth = np.concatenate([np.full(pole.size, p0 * (ell == 0)) for ell, pole in zip(out[name].theory.ells, out[name].theory)])
         value = (out[name].value() @ pth).reshape(len(ellsin), -1)
-        assert np.allclose(value[0], sign * 6. * e * p0, rtol=1e-10, atol=0.) and np.allclose(value[1:], 0., atol=1e-10)
+        assert np.allclose(value[0], sign * 6. * peta * p0, rtol=1e-10, atol=0.) and np.allclose(value[1:], 0., atol=1e-10)
 
 
 def test_smooth3_scoccimarro_sugiyama():
@@ -753,7 +821,7 @@ def test_smooth3_scoccimarro_sugiyama():
     from jaxpower.utils import get_Ylm_all
     ft = get_toy_ft(c=0.1)
     rng = np.random.RandomState(seed=42)
-    table = np.asarray(ft.value()).reshape(5, 11, 3, 2).copy()
+    table = ft.value().reshape(5, 11, 3, 2).copy()
     table[:, :, :, 1] = -0.1 * rng.uniform(0.5, 1., size=(5, 1, 3)) / (1. + np.arange(5)[:, None, None])  # all multipoles, constant in k
     ft = ft.clone(value=table.reshape(55, -1))
     k1, k2 = 0.41, 0.33
@@ -772,22 +840,22 @@ def test_smooth3_scoccimarro_sugiyama():
     ellsin = (0, 2, (2, 1), (2, 2))
     edgesin = np.linspace(0., 0.8, 15)
 
-    def get_expansion(k):  # coefficients of L_2(mu1), L_2(mu2) on the last three multipoles, (2, 3, npoint)
-        cosines = [(k[:, 3 - 2 - i]**2 - k[:, i]**2 - k[:, 2]**2) / (2. * k[:, i] * k[:, 2]) for i in range(2)]
+    def get_expansion(ktriangles):  # coefficients of L_2(mu1), L_2(mu2) on the last three multipoles, (2, 3, npoint)
+        cosines = [(ktriangles[:, 3 - 2 - i]**2 - ktriangles[:, i]**2 - ktriangles[:, 2]**2) / (2. * ktriangles[:, i] * ktriangles[:, 2]) for i in range(2)]
         reduced = [np.asarray(get_Ylm_all(2, reduced=True)(np.clip(cosine, -1., 1.))) for cosine in cosines]
-        return np.array([[y[6]] + [2. * np.sqrt(4. * np.pi / 5.) * (-1.)**(i * M) * y[6 + M] for M in (1, 2)] for i, y in enumerate(reduced)])
+        return np.array([[ylms[6]] + [2. * np.sqrt(4. * np.pi / 5.) * (-1.)**(i * M) * ylms[6 + M] for M in (1, 2)] for i, ylms in enumerate(reduced)])
 
     c12, wc12 = np.polynomial.legendre.leggauss(24)
-    k = np.column_stack([np.full(c12.size, k1), np.full(c12.size, k2), np.sqrt(k1**2 + k2**2 + 2. * k1 * k2 * c12)])
-    window, _ = get_toy_window3_scoccimarro(edgesin, ellsin, rows=k)
-    out = ic.compute_smooth3_ic_window(ft, window=window, edgesin=edgesin, nmu=16, npsi=16, nx=6)
-    kpoints = np.asarray(window.theory.get(0).coords('k'))
+    ktriangles = np.column_stack([np.full(c12.size, k1), np.full(c12.size, k2), np.sqrt(k1**2 + k2**2 + 2. * k1 * k2 * c12)])  # at the c12 nodes
+    window, _ = get_toy_window3_scoccimarro(edgesin, ellsin, rows=ktriangles)
+    out = ic.compute_smooth3_ic_window(ft, window=window, nmu=16, npsi=16, nx=6)
+    kpoints = window.theory.get(0).coords('k')
     quadrupole = np.einsum('ipn,ni->pn', get_expansion(kpoints), kpoints[:, :2]**2)
     quadrupole[0] += kpoints[:, 2]**2
     poles = (out['BB'].value() @ np.concatenate([1. + np.sum(kpoints**2, axis=-1), quadrupole.ravel()])).reshape(len(ellsin), -1)
     # 5 < L_2(mu2) f >, with < L_2^2 > = 1 / 5 and < (Re Y_2M)^2 > = 1 / (8 pi)
     norm = np.array([1. / 5., 1. / (8. * np.pi), 1. / (8. * np.pi)])
-    scoccimarro = np.array([np.sum(wc12 / 2. * poles[0]), np.sum(wc12 / 2. * 5. * np.sum(get_expansion(k)[1] * norm[:, None] * poles[1:], axis=0))])
+    scoccimarro = np.array([np.sum(wc12 / 2. * poles[0]), np.sum(wc12 / 2. * 5. * np.sum(get_expansion(ktriangles)[1] * norm[:, None] * poles[1:], axis=0))])
     print('B_000 and B_022: Sugiyama', sugiyama, 'Scoccimarro', scoccimarro, 'ratio - 1', scoccimarro / sugiyama - 1.)
     # limited by the spline: without it (direct sums at the same triangles), the two bases agree to 2e-5. The multipole M = 1 behaves as the sine of
     # the angle between legs, i.e. as a square root close to folded triangles, where the spline is 3% off
@@ -839,8 +907,7 @@ def get_toy_window3(k, dk, nodes):
 def get_toy_closure_kernel(q, pedges, value=1.):
     """Closure kernel K(q; p): ``value`` from the isotropic input band containing q to the monopole at q, zero otherwise."""
     from jaxpower.types import WindowMatrix, Mesh2SpectrumPole, Mesh2SpectrumPoles, ObservableTree
-    observable = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=q, k_edges=np.column_stack([q - 1e-8, q + 1e-8]), nmodes=np.ones_like(q), num_raw=np.zeros_like(q),
-                                                       num_shotnoise=np.zeros_like(q), norm=np.ones_like(q), ell=ell) for ell in (0, 2, 4)])
+    observable = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=q, num_raw=np.zeros_like(q), ell=ell) for ell in (0, 2, 4)])
     pc = pedges.mean(axis=-1)
     theory = ObservableTree([Mesh2SpectrumPole(k=pc, k_edges=pedges, num_raw=np.zeros_like(pc)) for _ in (0, 2, 4)], ells=[0, 2, 4])
     K = np.zeros((3, q.size, 3, pc.size))
@@ -890,15 +957,15 @@ def test_smooth3_shotnoise():
     kin = np.column_stack([x.ravel() for x in np.meshgrid(nodes, nodes, indexing='ij')])
     ells = [(0, 0, 0), (0, 2, 2), (1, 1, 0), (1, 1, 2), (2, 2, 0), (2, 2, 2)]
     kn, N = np.array([0., 2.]), np.array([[n0, n0]])
-    kw = dict(kin=kin, ells=ells, nmu=8, nc=16, npsi=8, nx=4)
+    kw = dict(window=get_toy_window3_points(kin, ells), nmu=8, nc=16, npsi=8, nx=4)
     out = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), shotnoise=get_poles(kn, N), **kw)
     mod = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), modulation=get_poles(kn, -N), **kw)
-    assert np.array_equal(out['DBN'], mod['DBP'])
+    assert np.array_equal(out['BN'].value(), mod['BP'].value())
     npoint = len(kin)
     sel = np.all(kin <= 0.4, axis=-1)
     pth = np.zeros((3, nodes.size))
     pth[0] = p0
-    dB = (out['DBN'] @ pth.ravel()).reshape(len(ells), npoint)
+    dB = (out['BN'].value() @ pth.ravel()).reshape(len(ells), npoint)
     print('shot noise: max |Delta B000 / (-6 n0 P0) - 1|', np.max(np.abs(dB[0, sel] / (-6. * n0 * p0) - 1.)))
     assert np.allclose(dB[0, sel], -6. * n0 * p0, rtol=1e-10, atol=0.) and np.allclose(dB[1:, sel], 0., atol=1e-10)
     # exact closure leg
@@ -909,16 +976,19 @@ def test_smooth3_shotnoise():
     nodes = np.linspace(0., 0.2, 81)
     window = get_toy_window3(k, dk, nodes)
     n_w2 = np.array([np.full(q.size, 1.5), np.zeros(q.size), np.zeros(q.size)])
-    out = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=window, closure_kernel=get_toy_closure_kernel(q, pedges), shotnoise=get_poles(kn, N),
-                                       closure_shotnoise=get_poles(q, n_w2), qsplit=np.inf, pin=get_poles(nodes, np.zeros((3, nodes.size))),
-                                       nmu=4, nc=16, npsi=4, nx=2)
+    kw = dict(closure_kernel=get_toy_closure_kernel(q, pedges), shotnoise=get_poles(kn, N), closure_shotnoise=get_poles(q, n_w2), qsplit=np.inf,
+              pin=get_poles(nodes, np.zeros((3, nodes.size))), nmu=4, nc=16, npsi=4, nx=2)
+    out = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=window, **kw)
     kin = np.asarray(window.theory.get(ells=(0, 0, 0)).coords('k'))
     sel = np.all(kin <= 0.1, axis=-1) & np.all(kin > 0., axis=-1)  # the third leg |k1 + k2| inside the P nodes (<= 0.2)
     pth = np.zeros((3, nodes.size))
     pth[0] = p0
-    dB = (out['DBN'] @ pth.ravel()).reshape(-1, len(kin))[0]
-    print('shot noise, binned legs only: max |Delta B000 / (-4 n0 P0) - 1|', np.max(np.abs(dB[sel] / (-4. * n0 * p0) - 1.)))
-    assert np.allclose(dB[sel], -4. * n0 * p0, rtol=1e-10, atol=0.)
+    # D^BN at some of these points: a window reading the theory there, 'BN' minus the closure term 'CBN'
+    rows = np.flatnonzero(sel)[::97]
+    points = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=get_toy_window3_points(kin, [(0, 0, 0)], rows=rows, dk=dk), **kw)
+    dB = (points['BN'].value() - points['CBN'].value()) @ pth.ravel()
+    print('shot noise, binned legs only: max |Delta B000 / (-4 n0 P0) - 1|', np.max(np.abs(dB / (-4. * n0 * p0) - 1.)))
+    assert np.allclose(dB, -4. * n0 * p0, rtol=1e-10, atol=0.)
     collapsed = np.asarray(ic.compute_smooth3_closure_window(window, shotnoise=get_poles(q, n_w2), pin=get_poles(nodes, np.zeros((3, nodes.size))), qmax=np.inf)['CBN'].value())
     assert np.allclose(np.asarray(out['BN'].value()), collapsed, rtol=1e-12, atol=0.) and np.any(collapsed != 0.)
 
@@ -939,7 +1009,7 @@ def test_sketch_templates():
     def ft(tpl):  # P^ft and its shot noise at the toy theory, templates with the GIC minus the GIC alone
         out = []
         for t in [tpl, []]:
-            w = ic.compute_smooth2_ic_window(ic.IC2Model([region], t, norm=norm, lmax=30), edges, k, terms=('ft',))
+            w = ic.compute_smooth2_ic_window(ic.IC2Model([region], t, norm=norm, lmax=30), get_template(k, edges), terms=('ft',))
             out.append(apply_window(w, 'ft', edges, 3) + 1e3 * np.asarray(w['ft', 'shotnoise']))
         return out[0] - out[1]
 
@@ -983,18 +1053,18 @@ def test_ellcut_rank_deficient():
     assert np.allclose(got, foot * eps, rtol=0., atol=1e-8 * np.max(np.abs(foot * eps)))
 
 
-def get_toy_window3_pairs(pairs, dk, nodes):
-    """As get_toy_window3, with the bins given as pairs of centres (k1, k2), diagonal or not."""
+def get_toy_window3_pairs(pairs, dk, nodes, ells=((0, 0, 0), (2, 0, 2))):
+    """As get_toy_window3, with the bins given as pairs of centres (k1, k2), diagonal or not, and the multipoles ``ells``."""
     from jaxpower.types import WindowMatrix, Mesh3SpectrumPole, Mesh3SpectrumPoles, ObservableTree
     kk = np.asarray(pairs, dtype='f8')
     edges = np.stack([np.column_stack([kk[:, i] - dk / 2., kk[:, i] + dk / 2.]) for i in range(2)], axis=1)
     observable = Mesh3SpectrumPoles([Mesh3SpectrumPole(k=kk, k_edges=edges, nmodes=np.ones(len(kk)), num_raw=np.zeros(len(kk)), basis='sugiyama', ell=ell)
-                                     for ell in [(0, 0, 0), (2, 0, 2)]])
+                                     for ell in ells])
     kin = np.column_stack([x.ravel() for x in np.meshgrid(nodes, nodes, indexing='ij')])
     dn = nodes[1] - nodes[0]
     kin_edges = np.stack([np.column_stack([kin[:, i] - dn / 2., kin[:, i] + dn / 2.]) for i in range(2)], axis=1)
     theory = ObservableTree([Mesh3SpectrumPole(k=kin, k_edges=kin_edges, num_raw=np.zeros(len(kin)), basis='sugiyama')], ells=[(0, 0, 0)])
-    return WindowMatrix(observable=observable, theory=theory, value=np.zeros((2 * len(kk), len(kin))))
+    return WindowMatrix(observable=observable, theory=theory, value=np.zeros((len(ells) * len(kk), len(kin))))
 
 
 def test_smooth3_closure_split():
@@ -1020,14 +1090,12 @@ def test_smooth3_closure_split():
     plain = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=wgeo, modulation=get_poles(kn, -N), shotnoise=get_poles(kn, N), **kw)
     split0 = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=wgeo, closure_kernel=K, modulation=get_poles(kn, -N), closure_modulation=get_poles(q, -n_w2),
                                           shotnoise=get_poles(kn, N), closure_shotnoise=get_poles(q, n_w2), qsplit=0., **kw)
-    assert np.allclose(np.asarray(split0['BB'].value()), np.asarray(plain['BB'].value()), rtol=0., atol=0.) and np.any(np.asarray(plain['BB'].value()) != 0.)
-    for name in ['DBP', 'DBN']: assert np.array_equal(split0[name], plain[name])
+    assert np.allclose(split0['BB'].value(), plain['BB'].value(), rtol=0., atol=0.) and np.any(plain['BB'].value() != 0.)
     assert np.all(np.asarray(split0['CBB'].value()) == 0.)
     for name in ['BP', 'BN']: assert np.allclose(np.asarray(split0[name].value()), np.asarray(plain[name].value()), rtol=0., atol=0.)
     # all exact (qsplit = inf): the modulation P^eta = -N with P^eta_W2 = -N_W2 is the shot noise of the removal
     inf = ic.compute_smooth3_ic_window(get_toy_ft(c=0.1), window=window, modulation=get_poles(kn, -N), closure_modulation=get_poles(q, -n_w2), shotnoise=get_poles(kn, N),
                                        closure_shotnoise=get_poles(q, n_w2), qsplit=np.inf, **kw)
-    assert np.array_equal(inf['DBP'], inf['DBN'])
     assert np.allclose(np.asarray(inf['BP'].value()), np.asarray(inf['BN'].value()), rtol=1e-12, atol=0.) and np.any(np.asarray(inf['BP'].value()) != 0.)
     # off-diagonal bins: collapsed term and C^BB
     pairs = [(0.05, 0.05), (0.05, 0.055), (0.055, 0.05), (0.05, 0.07)]
@@ -1037,7 +1105,7 @@ def test_smooth3_closure_split():
     for name, value in [('collapsed', np.asarray(ic.compute_smooth3_closure_window(win, shotnoise=get_poles(q, n_w2), pin=get_poles(nodes, np.zeros((3, nodes.size))), qmax=np.inf)['CBN'].value()) @ pth.ravel()),
                         ('CBB', np.asarray(ic.compute_smooth3_closure_window(win, kernel=K, nmuq=24, nphi=32)['CBB'].value()) @ np.full(nodes.size**2, 2.))]:
         v = value.reshape(2, len(pairs))[0]
-        diag = (ic.compute_smooth3_closure_window(k=np.array([0.05]), kedges=np.array([[0.0475, 0.0525]]), shotnoise=get_poles(q, n_w2), pin=get_poles(nodes, np.zeros((3, nodes.size))), qmax=np.inf)['CBN'] @ pth.ravel())[0] \
+        diag = (ic.compute_smooth3_closure_window(get_toy_window3(np.array([0.05]), dk, nodes), shotnoise=get_poles(q, n_w2), pin=get_poles(nodes, np.zeros((3, nodes.size))), qmax=np.inf)['CBN'].value() @ pth.ravel())[0] \
             if name == 'collapsed' else v[0]
         print(f'{name}: diagonal {v[0]:.4e}, adjacent {v[1]:.4e} / {v[2]:.4e}, far {v[3]:.1e}')
         assert np.isclose(v[0], diag, rtol=1e-12) and np.isclose(v[1], v[2], rtol=2e-2) and 0. < abs(v[1]) < abs(v[0]) and v[3] == 0.
@@ -1061,7 +1129,8 @@ def test_smooth3_closure_exact():
     edges = np.stack([np.stack([pairs[:, i] - dk / 2., pairs[:, i] + dk / 2.], axis=-1) for i in range(2)], axis=1)
     ells = [(0, 0, 0), (2, 0, 2)]
     nodes = np.linspace(0., 0.2, 401)
-    out = ic.compute_smooth3_closure_window(modulation=get_poles(qedges.mean(axis=-1), X / 2.), k=pairs, kedges=edges, ells=ells, pin=get_poles(nodes, np.zeros((2, nodes.size))), nmu=32, nmuq=32, nphi=48)['CBP']
+    out = ic.compute_smooth3_closure_window(get_toy_window3_pairs(pairs, dk, nodes[::50], ells=ells), modulation=get_poles(qedges.mean(axis=-1), X / 2.),
+                                            pin=get_poles(nodes, np.zeros((2, nodes.size))), nmu=32, nmuq=32, nphi=48)['CBP'].value()
     # projection normalization <S_e^2>, as in the code
     mu, wmu = np.polynomial.legendre.leggauss(16)
     c, wc = np.polynomial.legendre.leggauss(64)
@@ -1099,10 +1168,10 @@ def test_smooth3_closure_exact():
                 print(f'collapsed, bins {pairs[ib]}, P{2 * ip}, B{"".join(map(str, ell))}: model {model[ie, ib]:.5e}, direct {direct:.5e} +- {err:.1e}')
                 assert abs(model[ie, ib] - direct) < 4. * err + 1e-2 * abs(direct)
     # symmetric in the two binned legs: B_{l1 l2 L}(k1, k2) = B_{l2 l1 L}(k2, k1)
-    swap = ic.compute_smooth3_closure_window(modulation=get_poles(qedges.mean(axis=-1), X / 2.), k=pairs[[1, 2]][:, ::-1], kedges=edges[[1, 2]][:, ::-1],
-                                             ells=[(0, 0, 0), (0, 2, 2)], pin=get_poles(nodes, np.zeros((2, nodes.size))), nmu=16, nmuq=16, nphi=16)['CBP']
-    direct = ic.compute_smooth3_closure_window(modulation=get_poles(qedges.mean(axis=-1), X / 2.), k=pairs[[1, 2]], kedges=edges[[1, 2]],
-                                               ells=[(0, 0, 0), (2, 0, 2)], pin=get_poles(nodes, np.zeros((2, nodes.size))), nmu=16, nmuq=16, nphi=16)['CBP']
+    swap = ic.compute_smooth3_closure_window(get_toy_window3_pairs(pairs[[1, 2]][:, ::-1], dk, nodes[::50], ells=[(0, 0, 0), (0, 2, 2)]),
+                                             modulation=get_poles(qedges.mean(axis=-1), X / 2.), pin=get_poles(nodes, np.zeros((2, nodes.size))), nmu=16, nmuq=16, nphi=16)['CBP'].value()
+    direct = ic.compute_smooth3_closure_window(get_toy_window3_pairs(pairs[[1, 2]], dk, nodes[::50], ells=[(0, 0, 0), (2, 0, 2)]),
+                                               modulation=get_poles(qedges.mean(axis=-1), X / 2.), pin=get_poles(nodes, np.zeros((2, nodes.size))), nmu=16, nmuq=16, nphi=16)['CBP'].value()
     print('collapsed: max |B_{l1 l2 L}(k1, k2) - B_{l2 l1 L}(k2, k1)| / max', np.max(np.abs(swap - direct)) / np.max(np.abs(direct)))
     assert np.allclose(swap, direct, rtol=0., atol=1e-12 * np.max(np.abs(direct)))
     # C^BB: an input quadrupole only, on an isotropic B: zero
@@ -1134,8 +1203,8 @@ def test_smooth3_collapsed_analytic():
     vk = 4. * np.pi / 3. * (kedges[:, 1]**3 - kedges[:, 0]**3)
     pth = np.zeros((3, k.size))
     pth[0], pth[1] = 3. + k, -1. + 2. * k
-    out = ic.compute_smooth3_closure_window(modulation=get_poles(qedges.mean(axis=-1), X / 2.), k=k, kedges=kedges, ells=[(0, 0, 0), (2, 0, 2)])
-    dB = (out['CBP'] @ pth.ravel()).reshape(2, k.size)
+    out = ic.compute_smooth3_closure_window(get_toy_window3(k, dk, np.linspace(0., 0.2, 9)), modulation=get_poles(qedges.mean(axis=-1), X / 2.))
+    dB = (out['CBP'].value() @ pth.ravel()).reshape(2, k.size)
     qq = np.linspace(0., qmax, 801)
     cc = np.linspace(-1., 1., 4001)
     w = np.array([[np.trapezoid(shell_overlap(q, cc, lo, hi), cc) / 2. for q in qq] for lo, hi in kedges])  # (nk, nq)
@@ -1219,11 +1288,13 @@ if __name__ == '__main__':
     test_sugiyama_norm()
     test_smooth3()
     test_smooth3_cross()
+    test_smooth3_cross_direct()
     test_smooth3_scoccimarro()
     test_smooth3_scoccimarro_sugiyama()
     test_fkp_modulation_templates()
     test_smooth3_closure_kernel()
     test_smooth3_shotnoise()
+    test_smooth3_model()
     test_smooth3_closure_split()
     test_smooth3_closure_exact()
     test_sketch_templates()

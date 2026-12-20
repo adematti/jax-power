@@ -1640,7 +1640,8 @@ def compute_smooth3_spectrum_window(window, edgesin: np.ndarray | tuple, ellsin:
         the window's theory coordinates ``(npoint, 3)``, points :math:`(k_1, k_2, k_3)` that all close a triangle (2
         Gauss-Legendre points per leg in the theory cells the triangle condition does not cut, 3 in those it cuts: ~71k for
         0.02 cells to 0.48, within 0.01 sigma of one mock of 5 everywhere on the LRG1 window): evaluate the model there and
-        multiply.
+        multiply. Their ``k_edges`` ``(npoint, 3, 2)`` are the theory cells of ``edgesin`` the points lie in, so that the theory
+        edges travel with the window (since 2026-12-20; :func:`ic.compute_smooth3_ic_window` reads them).
     identity : WindowMatrix, if ``return_identity`` (scoccimarro basis).
     """
     flags = _get_smooth_window_flags(flags)
@@ -1670,8 +1671,8 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
                                                 batch_size=1.5e5, pbar=False):
     """
     Scoccimarro window by deterministic quadrature; arguments as :func:`compute_smooth3_spectrum_window`. Returns (window
-    matrix (nrow, len(ellsin) x npoint), identity matrix or None, theory points (npoint, 3), None (no theory edges), theory
-    multipoles, wide-angle orders).
+    matrix (nrow, len(ellsin) x npoint), identity matrix or None, theory points (npoint, 3), the theory cell of each point on
+    each leg (npoint, 3, 2), theory multipoles, wide-angle orders).
     """
     periodic = isinstance(window, MeshAttrs)  # The window matrix is then the identity matrix, which only accounts for the binning
     if not periodic and 'wa_orders' in window.labels(return_type='keys') and any(np.any(np.asarray(wa)) for wa in window.wa_orders):
@@ -1744,7 +1745,12 @@ def _compute_smooth3_spectrum_window_scoccimarro(window, edgesin, ellsin=(0, 2, 
     #    (nrow, len(ellsin) x nnode), columns by theory multipole, then node)
     kpoints, project = _get_scoccimarro_theory_projection(basis)
     value, *identity = [np.concatenate([project(block) for block in np.split(matrix, len(ellsin), axis=1)], axis=1) for matrix in matrices]
-    return value, identity[0] if return_identity else None, kpoints, None, list(ellsin), [(0, 0)] * len(ellsin)
+    # the theory cell of each point on each leg (the points are inside the cells), so that the theory edges travel with the window:
+    # ic.compute_smooth3_ic_window rebuilds the basis from them
+    edgesin = np.asarray(edgesin[0] if isinstance(edgesin, (tuple, list)) else edgesin, dtype='f8')
+    if edgesin.ndim == 1: edgesin = np.column_stack([edgesin[:-1], edgesin[1:]])
+    kedges = edgesin[np.searchsorted(edgesin[:, 1], kpoints)]
+    return value, identity[0] if return_identity else None, kpoints, kedges, list(ellsin), [(0, 0)] * len(ellsin)
 
 
 def _compute_smooth3_spectrum_window_sugiyama(window, edgesin, ellsin=None, bin=None, batch_size=None, pbar=False, wide_angle=False, flags=('quadrature',)):
@@ -2195,11 +2201,12 @@ def _get_scoccimarro_basis_weights(k, basis, n=None):
 
 def _get_scoccimarro_theory_projection(basis):
     r"""
-    Projection of a model onto the theory ``basis`` (:func:`_get_scoccimarro_theory_basis`): the least-squares fit over the
-    theory cells with the measure :math:`k_1 k_2 k_3 \Theta`, :math:`G t = \Phi^T w B`, :math:`\Phi` the basis at the evaluation
-    points, :math:`w` their quadrature weights, :math:`G = \Phi^T w \Phi`. It takes 2 Gauss-Legendre points per leg in the cells
-    the triangle condition does not cut, and 3 in those it cuts (fewer points there misses by up to 1 sigma of one mock on the
-    LRG window).
+    Projection of a model onto the theory ``basis``, the least-squares fit over the theory cells with the measure :math:`k_1 k_2 k_3 \Theta`.
+
+    Parameters
+    ----------
+    basis : dict
+        Theory basis, from :func:`_get_scoccimarro_theory_basis`.
 
     Returns
     -------
@@ -2212,26 +2219,28 @@ def _get_scoccimarro_theory_projection(basis):
     import scipy.linalg
     import scipy.sparse
     cells, knodes, inodes, shape = (basis[name] for name in ['cells', 'knodes', 'inodes', 'shape'])
-    # evaluation points and weights, cell by cell
+    # G t = Phi^T w B, with Phi the basis at the evaluation points, w their quadrature weights and G = Phi^T w Phi. Evaluation points and weights,
+    # cell by cell: 2 Gauss-Legendre points per leg in the cells the triangle condition does not cut, 3 in those it cuts (fewer points there misses by
+    # up to 1 sigma of one mock on the LRG window)
     corners = np.stack([cells[:, axis, code] for axis, code in enumerate(np.array(list(itertools.product((0, 1), repeat=3))).T)], axis=-1)   # (ncell, 8, 3)
     cut = ~np.all(_scoccimarro_closes_triangle(*np.moveaxis(corners, -1, 0)), axis=-1)
     kpoints, weights = [], []
-    for n, mask in zip((2, 3), [~cut, cut]):
-        x, wx = np.polynomial.legendre.leggauss(n)
-        sub = np.stack(np.meshgrid(*[np.arange(n)] * 3, indexing='ij'), axis=-1).reshape(-1, 3)
-        lo, width = cells[mask][..., 0], cells[mask][..., 1] - cells[mask][..., 0]
-        k = lo[:, None, :] + width[:, None, :] * ((x + 1.) / 2.)[sub][None]
-        weight = np.prod(width[:, None, :] / 2. * wx[sub][None], axis=-1) * np.prod(k, axis=-1)
-        weight *= np.abs((k[..., 2]**2 - k[..., 0]**2 - k[..., 1]**2) / (2. * k[..., 0] * k[..., 1])) < 1.
-        kpoints.append(k[weight > 0.]); weights.append(weight[weight > 0.])
+    for npoint_leg, mask in zip((2, 3), [~cut, cut]):
+        nodes, wnodes = np.polynomial.legendre.leggauss(npoint_leg)
+        inodes_cell = np.stack(np.meshgrid(*[np.arange(npoint_leg)] * 3, indexing='ij'), axis=-1).reshape(-1, 3)  # node of each leg, for each point of a cell
+        klow, kwidth = cells[mask][..., 0], cells[mask][..., 1] - cells[mask][..., 0]
+        kcell = klow[:, None, :] + kwidth[:, None, :] * ((nodes + 1.) / 2.)[inodes_cell][None]
+        weight = np.prod(kwidth[:, None, :] / 2. * wnodes[inodes_cell][None], axis=-1) * np.prod(kcell, axis=-1)
+        weight *= np.abs((kcell[..., 2]**2 - kcell[..., 0]**2 - kcell[..., 1]**2) / (2. * kcell[..., 0] * kcell[..., 1])) < 1.
+        kpoints.append(kcell[weight > 0.]); weights.append(weight[weight > 0.])
     kpoints, weights = np.concatenate(kpoints), np.concatenate(weights)
     # sparse basis matrix Phi (npoint, nnode): the tensor products of the per-leg functions not vanishing at each point
     index, values = _get_scoccimarro_basis_weights(kpoints, basis)              # (npoint, 3, order + 1)
-    a, b, c = (i.ravel() for i in np.meshgrid(*[np.arange(index.shape[-1])] * 3, indexing='ij'))
+    leg1, leg2, leg3 = (ifunction.ravel() for ifunction in np.meshgrid(*[np.arange(index.shape[-1])] * 3, indexing='ij'))  # per-leg functions of each product
     lookup = np.full(np.prod(shape), -1)
     lookup[(inodes[:, 0] * shape[1] + inodes[:, 1]) * shape[2] + inodes[:, 2]] = np.arange(len(knodes))
-    col = lookup[(index[:, 0, a] * shape[1] + index[:, 1, b]) * shape[2] + index[:, 2, c]]
-    phivalue = values[:, 0, a] * values[:, 1, b] * values[:, 2, c]
+    col = lookup[(index[:, 0, leg1] * shape[1] + index[:, 1, leg2]) * shape[2] + index[:, 2, leg3]]
+    phivalue = values[:, 0, leg1] * values[:, 1, leg2] * values[:, 2, leg3]
     if np.any((col < 0) & (phivalue != 0.)): raise ValueError('a projection point reads a node outside the basis')
     col = np.maximum(col, 0)   # zero entries of the node windows
     phi = scipy.sparse.csr_matrix((phivalue.ravel(), (np.repeat(np.arange(len(kpoints)), col.shape[1]), col.ravel())), shape=(len(kpoints), len(knodes)))
