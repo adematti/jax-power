@@ -400,21 +400,25 @@ def compute_meshn_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
     if any(ell != 0 for ell in ells):
         mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.sqrt(sum(kk**2 for kk in kvec)).at[(0,) * mattrs.ndim].set(1.)
 
-    # one last leg per multipole: the field itself for ell = 0 (shared as the field is), weighted by the Legendre polynomial otherwise
+    # one last leg per multipole: the field itself for ell = 0 (shared as the field is), weighted by the Legendre polynomial otherwise.
+    # For odd ell the last leg is odd in k, anti-Hermitian for fields real in configuration space: the c2r of the binning, which assumes a
+    # Hermitian input on real meshes, drops it. Its product with i is Hermitian; the stored value is then Im(binned / i) = -Re(binned), for real
+    # and complex meshes alike (before 2026-12-19, odd ell were 0 on real meshes), as in compute_mesh3_spectrum.
+    phases = (1., 1j)
     lasts, shared_lasts = [], []
     for ill, ell in enumerate(ells):
         if ell == 0:
             lasts.append(meshes[-1])
             shared_lasts.append(shared[-1])
         else:
-            lasts.append(meshes[-1] * get_legendre(ell)(mu))
+            lasts.append(meshes[-1] * (phases[ell % 2] * get_legendre(ell)(mu)))
             shared_lasts.append(max(shared) + 1 + ill)
     # all multipoles in one binning pass, sharing the shell-filtered meshes of the first n - 1 legs
     binned = bin(*meshes[:-1], lasts, shared=shared[:-1] + shared_lasts)
     num = []
     for ill, ell in enumerate(ells):
         value = (2 * ell + 1) * binned[:, ill] / bin.nmodes[ill]
-        num.append(value.real if ell % 2 == 0 else value.imag)
+        num.append(value.real if ell % 2 == 0 else -value.real)
 
     spectrum = []
     for ill, ell in enumerate(ells):

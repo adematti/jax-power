@@ -708,13 +708,18 @@ def compute_mesh3_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
 
     num = []
     if 'scoccimarro' in bin.basis:
+        # For odd L the last leg is odd in k, anti-Hermitian for fields real in configuration space: the c2r of the binning, which
+        # assumes a Hermitian input on real meshes, drops it. Its product with i is Hermitian; the stored value is then
+        # Im(B_L) = -Re(binned), for real and complex meshes alike (before 2026-12-19, odd L was 0 on real meshes with a global
+        # line of sight and wrong with the local one).
+        phases = (1., 1j)
 
         if vlos is None:
             meshes = [_2c(mesh) for mesh in meshes[:2]] + [_2r(meshes[2])]
 
-            @partial(jax.checkpoint, static_argnums=0)
-            def f(Ylm, carry, im):
-                carry += _2c(meshes[2] * jax.lax.switch(im, Ylm, *xvec)) * jax.lax.switch(im, Ylm, *kvec)
+            @partial(jax.checkpoint, static_argnums=(0, 1))
+            def f(Ylm, phase, carry, im):
+                carry += _2c(meshes[2] * jax.lax.switch(im, Ylm, *xvec)) * (phase * jax.lax.switch(im, Ylm, *kvec))
                 return carry, im
 
             init = meshes[0].clone(value=jnp.zeros_like(meshes[0].value))
@@ -722,7 +727,7 @@ def compute_mesh3_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
             for ell3 in ells:
                 Ylms = [get_Ylm(ell3, m, reduced=False, real=True) for m in range(-ell3, ell3 + 1)]
                 xs = np.arange(len(Ylms))
-                accumulators.append(jax.lax.scan(partial(f, Ylms), init=init, xs=xs)[0])
+                accumulators.append(jax.lax.scan(partial(f, Ylms, phases[ell3 % 2]), init=init, xs=xs)[0])
                 # The next multipole's accumulator is this one times zero (not folded by XLA, NaN semantics): a data dependency, so that
                 # the accumulators are built one after the other. Independent zero initialisations are fused by XLA into one
                 # multi-output broadcast at the start of the program (see compute_mesh2_correlation)
@@ -730,15 +735,16 @@ def compute_mesh3_spectrum(*meshes: RealMeshField | ComplexMeshField, bin: BinMe
             # all multipoles in one binning pass, sharing the transforms of the first two legs
             binned = bin(*meshes[:2], accumulators)
             num = [(4. * np.pi) * binned[:, ill3] / bin.nmodes[ill3] for ill3 in range(len(ells))]
+            num = [num.real if ell % 2 == 0 else -num.real for ell, num in zip(ells, num)]
 
         else:
 
             meshes = [_2c(mesh) for mesh in meshes]
             mu = sum(kk * ll for kk, ll in zip(kvec, vlos)) / jnp.sqrt(sum(kk**2 for kk in kvec)).at[(0,) * mattrs.ndim].set(1.)
             # all multipoles in one binning pass, sharing the transforms of the first two legs
-            binned = bin(*meshes[:2], [meshes[2] * get_legendre(ell3)(mu) for ell3 in ells])
+            binned = bin(*meshes[:2], [meshes[2] * (phases[ell3 % 2] * get_legendre(ell3)(mu)) for ell3 in ells])
             num = [(2 * ell3 + 1) * binned[:, ill3] / bin.nmodes[ill3] for ill3, ell3 in enumerate(ells)]
-            num = [num.real if ell % 2 == 0 else num.imag for ell, num in zip(ells, num)]
+            num = [num.real if ell % 2 == 0 else -num.real for ell, num in zip(ells, num)]
 
     else:
         # Sugiyama basis, in real spherical harmonics: the binning of each leg on the layout of these meshes (that of the bin is on complex meshes)
