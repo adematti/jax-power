@@ -1150,8 +1150,9 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         of order :math:`p`. The first-point theory gives the plane-parallel multipoles all to the first galaxy, which lowers the
         :math:`\\ell > 0` peaks of the window less than the two lines of sight do at the separations of the survey (LRG 0.4 < z < 0.6 NGC:
         2 -> 2 by 7%, 4 -> 4 by 17%, Kaiser P4 by 1.6% at k = 0.1).
-    bin : BinMesh2SpectrumPoles
-        Output binning.
+    bin : BinMesh2SpectrumPoles, Mesh2SpectrumPoles
+        Output binning, or the observable of a window (lsstypes multipoles; e.g. ``window.observable``), which is then that of the output: the
+        window is averaged over its bins (weights :math:`k^2`) if it has edges, else taken at its wavenumbers (``flags=('quadrature',)`` only).
     flags : tuple, default=('quadrature',)
         Same flags as :func:`compute_smooth3_spectrum_window`: ``'quadrature'``, or ``'fftlog'`` with options ``'tophat'`` and ``'cubic'``.
         ``'fftlog'``: FFTlog transforms, ``window`` must be sampled on a log-spaced :math:`s` grid
@@ -1211,7 +1212,14 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
     ninsub, noutsub = kwargs.pop('ninsub', 1), kwargs.pop('noutsub', 1)
     if kwargs: raise TypeError(f'unexpected arguments {list(kwargs)}')
     flags = _get_smooth_window_flags(flags)
-    ells = bin.ells
+    if isinstance(bin, ObservableTree):  # the observable of a window: its multipoles, wavenumbers and edges (None at points)
+        pole = next(iter(bin))
+        ells, kout, out_edges = [int(ell) for ell in bin.ells], jnp.asarray(pole.coords('k')), pole.edges('k', default=None)
+        if not all(np.shape(other.coords('k')) == kout.shape and np.allclose(other.coords('k'), kout) for other in bin):
+            raise ValueError('the multipoles of the observable must share their wavenumbers')
+        if out_edges is None and 'quadrature' not in flags: raise NotImplementedError("an observable at points needs flags=('quadrature',)")
+    else:
+        ells, kout, out_edges = bin.ells, bin.xavg, bin.edges
 
     # theory line of sight: the first point, or 'local' with ellsin=(ellsin, 'local'), as compute_mesh2_spectrum_window
     theory_los = 'firstpoint'
@@ -1238,8 +1246,6 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         ellsin = list(ellsin)
     else:
         ellsin = [ellin if isinstance(ellin, tuple) else (ellin, 0) for ellin in ellsin]
-    #kout = jnp.where(bin.nmodes == 0, 0., bin.xavg)
-    kout = bin.xavg
     # window measured with the end-point line of sight: the order-n wide-angle terms change sign as (-1)^n
     window_los = next(iter(window)).attrs.get('los', None)
     wa_sign = -1 if isinstance(window_los, str) and window_los == 'endpoint' else 1
@@ -1247,8 +1253,15 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
     wmat_tmp = {}
     interp_order = 1
     periodic = isinstance(window, MeshAttrs)
-    out_edges = np.asarray(bin.edges)
-    if out_edges.ndim == 1: out_edges = np.column_stack([out_edges[:-1], out_edges[1:]])
+    if out_edges is not None:
+        out_edges = np.asarray(out_edges)
+        if out_edges.ndim == 1: out_edges = np.column_stack([out_edges[:-1], out_edges[1:]])
+    if periodic and out_edges is None: raise NotImplementedError('a periodic box needs output bins with edges')
+
+    def get_jout(ell):
+        # output side, (nquad, nout): the k^2-weighted average of j_ell(k s) over each output bin, or j_ell(k s) at the output points
+        if out_edges is None: return get_spherical_jn(ell)(squad[:, None] * kout[None, :])
+        return get_spherical_jn_tophat_integral(ell, norm=True)(squad, jnp.asarray(out_edges))
 
     if periodic:
         # Fraction of the k-space volume of each output bin that lies in each theory bin, (nbins, nbinsin)
@@ -1272,7 +1285,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         swindow = np.asarray(next(iter(window)).coords('s'))
         # envelope of the window multipoles, each relative to its maximum
         profile = np.max([np.abs(np.asarray(pole.value())) / np.abs(np.asarray(pole.value())).max() for pole in window if np.any(pole.value())], axis=0)
-        squad, wquad = _get_window_quadrature_nodes(swindow, profile, out_edges.max() + float(jnp.max(edgesin)))
+        squad, wquad = _get_window_quadrature_nodes(swindow, profile, float(np.max(kout if out_edges is None else out_edges)) + float(jnp.max(edgesin)))
         squad, wquad = jnp.asarray(squad), jnp.asarray(wquad)
 
     if theory_los == 'local' and not periodic:
@@ -1286,7 +1299,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
         tophats = {}
         rows = []
         for ell in ells:
-            jout = get_spherical_jn_tophat_integral(ell, norm=True)(squad, jnp.asarray(out_edges))
+            jout = get_jout(ell)
             row = []
             for icol in range(len(ellsin)):
                 # the kernel of this theory column, per order p of the product of the two legs' Legendre polynomials
@@ -1301,7 +1314,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
                                 raise ValueError(f'window has no blocks {missing}: compute it with compute_mesh2_correlation_window(ells={tuple(ells)}, ellsin=(ellsin, \'local\'))')
                             q = 4. * np.pi * sum(factor * blocks[key] for key, factor in factors[ell, ell1, ell2, p].items())
                             kernels[p] = kernels.get(p, 0.) + coeff * (4. * np.pi)**2 / ((2 * ell1 + 1) * (2 * ell2 + 1)) * q
-                tmp = jnp.zeros((out_edges.shape[0], edgesin.shape[0]))
+                tmp = jnp.zeros((kout.shape[0], edgesin.shape[0]))
                 for p, kernel in kernels.items():
                     if p not in tophats:
                         tophats[p] = BesselIntegral(edgesin, squad, ell=p, edges=True, method='exact', mode='backward').w
@@ -1335,8 +1348,7 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
                 # Q(s), smooth, onto the quadrature nodes: cubic spline in ln s through the window's own nodes
                 Qs = np.broadcast_to(np.asarray(Qs), swindow.shape)
                 Qquad = jnp.asarray(make_interp_spline(np.log(np.asarray(swindow)), Qs, k=3)(np.log(np.asarray(squad))))
-                # output side: k^2-weighted average of j_ell(k s) over each output bin, (nquad, nout)
-                jout = get_spherical_jn_tophat_integral(ell, norm=True)(squad, jnp.asarray(out_edges))
+                jout = get_jout(ell)
                 # theory side: the theory bin's top hat in configuration space, (nquad, nin), as with 'tophat'
                 tophat = BesselIntegral(edgesin, squad, ell=ellin, edges=True, method='exact', mode='backward').w
                 # forward transform convention of CorrelationToSpectrum, 4 pi (-1)^(ell // 2) int ds s^2 j_ell(k s) xi(s)
@@ -1391,13 +1403,13 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
                 Min = Min * in_range[:, None]
                 if noutsub > 1:
                     # explicit k^2-weighted Gauss-Legendre average over each output bin
-                    integ = integration(bin.edges[:, :1], bin.edges[:, 1:], size=noutsub)  # (nout, noutsub)
+                    integ = integration(out_edges[:, :1], out_edges[:, 1:], size=noutsub)  # (nout, noutsub)
                     _kout, _wout = integ.x(), integ.w * integ.x()**2
                     _I = matrix_spline_interp(to_spectrum.k, jnp.asarray(_kout.ravel()), interp_order=3 if 'cubic' in flags else interp_order)
                     _w = jnp.asarray(_wout / _wout.sum(axis=-1, keepdims=True))
                     Mout = jnp.einsum('bs,bsk->bk', _w, _I.reshape(*_kout.shape, _I.shape[-1]))
                 else:
-                    Mout = matrix_rebin(bin.edges, to_spectrum.k, wt=to_spectrum.k**2, interp_order=3 if 'cubic' in flags else interp_order)
+                    Mout = matrix_rebin(out_edges, to_spectrum.k, wt=to_spectrum.k**2, interp_order=3 if 'cubic' in flags else interp_order)
 
                 def convolve(idx):
                     if 'tophat' in flags:
@@ -1423,10 +1435,11 @@ def compute_smooth2_spectrum_window(window, edgesin: np.ndarray, ellsin: tuple=N
     if theory_los == 'firstpoint' and not periodic:
         wmat = jnp.concatenate(list(wmat_tmp.values()), axis=1)
 
-    observable = []
-    for ill, ell in enumerate(ells):
-        observable.append(Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=jnp.zeros_like(bin.xavg), num_shotnoise=jnp.zeros_like(bin.xavg), norm=jnp.ones_like(bin.xavg), ell=ell))
-    observable = Mesh2SpectrumPoles(observable)
+    if isinstance(bin, ObservableTree):
+        observable = bin
+    else:
+        observable = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=bin.xavg, k_edges=bin.edges, nmodes=bin.nmodes, num_raw=jnp.zeros_like(bin.xavg), num_shotnoise=jnp.zeros_like(bin.xavg),
+                                                           norm=jnp.ones_like(bin.xavg), ell=ell) for ell in ells])
 
     theory = []
     kin, edgesin = jnp.mean(edgesin, axis=-1), edgesin

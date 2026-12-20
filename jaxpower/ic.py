@@ -31,6 +31,11 @@ are one angular integral weighted by the pair-count function :math:`\Pi^{\phi\ps
 :math:`\xi(r, s, \theta)` the theory correlation function, plane parallel for each pair. All terms are linear in the theory multipoles
 :math:`P_{\ell'}(q)`: one evaluation per theory band. A white shot noise :math:`N` adds :math:`N \delta_D(r - s) / r^2 \int \phi \psi` to the kernels.
 
+Randoms that copy the data (e.g. shuffled randoms, which take their redshifts) carry the removed field themselves: their window exceeds that
+of the selection by the correlation of the copied templates. The window matrix of this excess is subtracted from theirs
+(:func:`compute_smooth2_ic_window_excess`; for the bispectrum, :func:`compute_smooth3_ic_window_excess`, the pair excess acting as the
+removal kernel of each leg).
+
 Regions of the survey and templates are both :class:`Template`: a HEALPix map of the sky pattern (from the randoms) times a radial
 profile on distance shells (shared by all, the model's), plus, for templates, the sky area over which their amplitude is measured and
 how it follows the data. Footprints and mean windows are normalized to :math:`\int \Theta = 1`, the pixel window deconvolved; products
@@ -77,12 +82,14 @@ likewise for BP and BN (Eq. 154). The :math:`D` act on the theory before the geo
 
 - :math:`D^{BB}` (Eqs. 143-144) replaces each leg :math:`\mathbf{k}_i` of the triangle by the modes :math:`\mathbf{q}` the templates draw on,
   weighted by the removal kernel :math:`\tau(k, \mu; q, \mu')` (Eq. 145), from the window matrix of :math:`-P^{\rm ft}` (Eq. 142), i.e.
-  :func:`compute_smooth2_ic_window` with output multipoles :math:`\ell \leq 8`. :math:`\mathbf{q}` is taken in the plane of
+  :func:`compute_smooth2_ic_window` with output multipoles :math:`\ell \leq 8`, which :func:`compute_smooth3_ic_window` computes from the
+  :class:`IC2Model` on the grid of :func:`get_smooth3_ic_kernel`. :math:`\mathbf{q}` is taken in the plane of
   :math:`\mathbf{k}_i` and the line of sight, :math:`\tau` being averaged over azimuths. The kernel only depends on the geometry and the
-  templates, so :math:`D^{BB}` is a theory-independent sparse matrix on the theory's Sugiyama multipoles on the :math:`(k_1', k_2')` grid
-  of the geometry window. When the third leg is replaced, the new triangles are read as the pairs :math:`(\mathbf{q}, \mathbf{k}_2)` and
-  :math:`(\mathbf{k}_1, \mathbf{q})`: the small removed leg is then a grid magnitude, and the window's six multipoles nearly suffice (as
-  :math:`(-(\mathbf{q} + \mathbf{k}_2), \mathbf{k}_2)` the squeezed triangle sits in the opening angle, and the multipoles converge very slowly).
+  templates, so :math:`D^{BB}` is a theory-independent matrix on the theory's Sugiyama multipoles on the :math:`(k_1', k_2')` grid
+  of the geometry window. The two other legs absorb the change of the triangle, half each: one of them, :math:`\mathbf{k}_j`, is kept and
+  the last one closes the triangle. The new triangle is read as the pair of :math:`\mathbf{q}` and :math:`\mathbf{k}_j`. The small removed
+  leg is then a grid magnitude, and the window's six multipoles nearly suffice (read as the pair of :math:`\mathbf{k}_j` and
+  :math:`-(\mathbf{q} + \mathbf{k}_j)`, the squeezed triangle sits in the opening angle, and the multipoles converge very slowly).
 - :math:`D^{BP}` (Eqs. 148-149) is the Gaussian four-point term of weights :math:`1 + \eta` that follow the density:
   :math:`P^\eta = \tau^\eta \ast P^{\rm th}` (Eq. 147) on one leg times :math:`P^{\rm th}` on the other two. Examples are FKP weights from each
   catalog's own :math:`n(z)` (RIC; :func:`fkp_modulation_templates`, :func:`compute_smooth2_modulation_window`), or
@@ -100,6 +107,10 @@ terms vanish for shells further apart than :math:`q_{\rm split}`. Terms with the
 the forward tests). A cut of the window-scale modes applied to the catalogs (e.g. the angular modes of the projected density,
 :func:`ellcut_templates`) is a removed field like the others. A fixed data / randoms mismatch (weights that do not restore the counts in the
 mocks) is a defect of the catalogs, not modelled here.
+
+In the Scoccimarro basis, the same function applies the same :math:`D` to the multipoles :math:`B_L(k_1, k_2, k_3)`. All three legs are
+binned, so that there is no closure leg and no exact term :math:`C`. Any replaced leg is compensated by the two others, half each, which keeps
+the symmetry of :math:`B_0` in its three legs.
 
 Angular power spectrum (:func:`compute_angular2_ic_window`). The angular map of the catalog is the same field and removed field summed along
 the line of sight, so the same :class:`IC2Model` gives the change of the pseudo-:math:`C_\ell`. In projection every template is of rank one,
@@ -133,8 +144,10 @@ import numpy as np
 import jax
 from jax import numpy as jnp
 
-from .types import WindowMatrix, Mesh2SpectrumPole, Mesh2SpectrumPoles, ObservableTree
-from .utils import BesselIntegral, get_S, wigner_3j, get_peak_memory, matrix_linear_interp
+from .mesh3 import _get_scoccimarro_theory_basis, _get_scoccimarro_theory_projection, _get_scoccimarro_basis_weights
+from .types import WindowMatrix, Mesh2SpectrumPole, Mesh2SpectrumPoles, ObservableLeaf, ObservableTree
+from .mesh import __format_meshes
+from .utils import BesselIntegral, get_S, get_Ylm_all, wigner_3j, get_peak_memory, matrix_linear_interp
 
 
 logger = logging.getLogger('IC')
@@ -1191,6 +1204,9 @@ class IC2Model(object):
         The shells of the templates.
     geometry, norm, lmax, theta, qmax, ds, splits
         As the parameters (``qmax`` None for a given ``theta``).
+    gic, deconvolve, iter, lexact, mpicomm, cache
+        As the parameters, so that a model of the same geometry can be built from this one (e.g. that of :math:`\alpha` alone, the
+        reference of the shot noise of the removal in :func:`compute_smooth3_ic_window`).
     wtheta : array
         Quadrature weights of :math:`d\theta \sin\theta` at ``theta``.
     separations : array
@@ -1219,8 +1235,10 @@ class IC2Model(object):
           the regular templates of ``ic`` plus, if ``gic``, the :math:`\alpha` template (nregion x (nregion + one per group of
           ``'outer'`` templates + one per ``'diag'`` / ``'dense'`` template)). ``cross_pairs`` (n1, n2, ntheta) counts, at each angular separation,
           the pairs of points used to measure two templates: it fixes how the measured template numbers correlate with each other;
-          ``auto_pairs`` (n1, n2) is the same at zero separation, for the shot noise; ``C`` (n1, n2, lmax + 1) is the overlap of the two
-          templates' sky patterns at each degree :math:`L' = 0..\,lmax`, :math:`C_{L'}[\Theta_{a_1}, \Theta_{a_2}]`.
+          ``auto_pairs`` (n1, n2) is the same at zero separation, for the shot noise; ``C`` (n1, n2, 3 nside) is the overlap of the two
+          templates' sky patterns at each degree :math:`L'` up to that of the maps, :math:`3 n_{\rm side} - 1`,
+          :math:`C_{L'}[\Theta_{a_1}, \Theta_{a_2}]`: the windows use :math:`L' \leq` ``lmax``, the excess of the window of shuffled
+          randoms (:func:`compute_smooth2_ic_window_excess`) all degrees.
         - ``('f', 'h')``, ``('h', 'h')``, ``kind='harmonic'``: ``M`` (nregion, nh, lmax + 1, lmax + 1) and (npairs, lmax + 1, lmax + 1), how the
           footprints mix the angular modes of the field and of the harmonic templates: last two axes (:math:`L'`, :math:`L`), the degree of
           the pair and that of the removed mode, both ``0..lmax``. ``('h', 'h')`` has all pairs of harmonic templates (``index``), as they
@@ -1244,6 +1262,11 @@ class IC2Model(object):
     separations: np.ndarray
     pairs: dict
     cross: bool = False
+    gic: bool = True
+    deconvolve: bool = True
+    iter: int = 0
+    mpicomm: object = None
+    cache: dict = None
 
     def __init__(self, geometry: list, ic: list, norm: float, lmax: int, wsum: float=None, gic: bool=True,
                  deconvolve: bool=True, qmax: float=0.5, ds: float=0.25, splits: tuple=(0, 1, 2), iter: int=0, lexact: int=100, mpicomm=None,
@@ -1329,7 +1352,8 @@ class IC2Model(object):
             integral = sum(np.sum((np.diff(np.asarray(redges) ** 3) / 3.) * reg.radial) for reg in leg_geometry)  # int d^3x W, footprints integrating to 1
             norm = norm * (integral / leg_wsum)
         attrs = dict(redges=redges, geometry=legs_geometry if cross else legs_geometry[0], norm=float(norm), lmax=lmax, theta=theta, wtheta=wtheta, qmax=qmax, lexact=lexact, ds=float(ds),
-                     splits=tuple(splits), separations=separations, cross=cross)
+                     splits=tuple(splits), separations=separations, cross=cross, gic=gic, deconvolve=deconvolve, iter=iter, mpicomm=mpicomm,
+                     cache=cache)
 
         # Nothing here depends on the data realization. A template is not given by its measured amplitude delta^t_a but by how that amplitude
         # is obtained from the density: delta^t_a(r) = int ds Lambda_a(r, s) \bar{delta}_{U_a}(s), \bar{delta}_{U_a}(s) = int d^2x U_a delta(s x) the
@@ -1581,7 +1605,8 @@ class IC2Model(object):
 
             means1, means2 = [get_mean(a1.mean, s1) for a1 in templates1], [get_mean(a2.mean, s2) for a2 in templates2]
             cl = cross_cls([U[0] for U in means1], [U[0] for U in means2], lm)
-            C = cross_cls([get(a1.angular, s0)[0] for a1 in templates1], [get(a2.angular, s1)[0] for a2 in templates2], lmax)
+            # to the degree of the maps: the windows use L' <= lmax, the excess of the window of shuffled randoms all degrees
+            C = cross_cls([get(a1.angular, s0)[0] for a1 in templates1], [get(a2.angular, s1)[0] for a2 in templates2], lm)
             auto = np.array([U[1] for U in means1]) @ np.array([U[1] for U in means2]).T * pixarea
             return dict(kind='M', cross_pairs=pair_counts(cl), auto_pairs=auto, C=C)
 
@@ -1825,14 +1850,34 @@ def _bessel_projector(redges, lmax: int, norm: float, k, ells):
 
 # Window matrices
 
-def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarray, ells: tuple=(0, 2, 4), ellsin: tuple=(0, 2, 4),
-                              terms: tuple=('total',), shotnoise: bool=True, batch_size: int=4, radial_groups: int=4, nodes: np.ndarray=None,
-                              mpicomm=None) -> dict:
+def _get_theory_bands(theory: ObservableTree, ninsub: int=10):
+    r"""
+    The top-hat bands ``(nband, 2)`` over which the windows integrate a theory of power spectrum multipoles (lsstypes, e.g. the theory of a
+    window), and the matrix ``(nband, npoint)`` of the theory values at its points in the bands, or None. With edges, the theory is constant in
+    its bands. At points, it is linear in between, equal to the first value below the first point and zero above the last one (the rule of
+    :func:`utils.matrix_linear_interp`); these hat functions are integrated over ``ninsub`` bands of each interval between the points, and
+    from 0 to the first point.
+    """
+    pole = next(iter(theory))
+    k, edges = np.asarray(pole.coords('k'), dtype='f8'), pole.edges('k', default=None)
+    if not all(np.shape(other.coords('k')) == k.shape and np.allclose(other.coords('k'), k) for other in theory):
+        raise ValueError('the theory multipoles must share their wavenumbers')
+    if edges is not None:
+        edges = np.asarray(edges, dtype='f8')
+        return (np.column_stack([edges[:-1], edges[1:]]) if edges.ndim == 1 else edges), None
+    knots = np.concatenate([[0.], k]) if k[0] > 0. else k
+    edges = np.concatenate([np.linspace(klo, khi, ninsub + 1)[:-1] for klo, khi in zip(knots[:-1], knots[1:])] + [knots[-1:]])
+    edges = np.column_stack([edges[:-1], edges[1:]])
+    return edges, np.asarray(matrix_linear_interp(np.mean(edges, axis=-1), k))
+
+
+def compute_smooth2_ic_window(model: IC2Model, window: WindowMatrix, terms: tuple=('total',), shotnoise: bool=True, batch_size: int=4,
+                              radial_groups: int=4, noutsub: int=1, ninsub: int=10, mpicomm=None) -> dict:
     r"""
     Window matrices of the change of the measured power spectrum when the templates are removed:
     :math:`\Delta P_\ell = P_\ell^{\rm obs\,obs} - P_\ell^{\rm ff} = -P^{\rm ft}_\ell - P^{\rm tf}_\ell + P^{\rm tt}_\ell`, with
     :math:`\delta^{\rm f} = W \delta` the field and :math:`\delta^{\rm t}` what the templates remove (with the global integral constraint, see
-    :class:`IC2Model`), for a theory piecewise constant in the bands ``edgesin`` (or linear between ``nodes``). Add it to the geometry window, applied to the same theory.
+    :class:`IC2Model`), on the observable and the theory of ``window``. Add it to the geometry window, applied to the same theory.
 
     For harmonic templates (weights calibrated on mocks, see :class:`IC2Model`), the sums over the harmonics are done analytically:
 
@@ -1858,14 +1903,16 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
     Parameters
     ----------
     model : IC2Model
-    edgesin : array
-        Theory bands, ``(nband + 1,)`` or ``(nband, 2)``.
-    k : array
-        Output wavenumbers (unbinned).
-    ells : tuple, default=(0, 2, 4)
-        Output multipoles; :math:`\ell \leq 8` for the bispectrum removal kernels.
-    ellsin : tuple, default=(0, 2, 4)
-        Theory multipoles :math:`\ell'` (any; the correlation function is rebuilt as :math:`\sum_{\ell'} \xi_{\ell'} \mathcal{L}_{\ell'}`).
+    window : WindowMatrix
+        The windows are on its observable and act on its theory (values ignored): the geometry window of the measurement, or a template
+        built for them. The observable multipoles (even) at its wavenumbers: averaged over its bins with the measure :math:`k^2 dk` if it
+        has edges (``noutsub``), as :func:`mesh2.compute_smooth2_spectrum_window` (the windows are quadratic in :math:`j_L(kr)`, so the average is
+        over the windows at points of the bin, not over the Bessel functions); else taken at its wavenumbers, e.g. the removal kernels of
+        :func:`compute_smooth3_ic_window`, which reads them as functions of :math:`k` (:math:`\ell \leq 8`). The theory multipoles
+        :math:`\ell'` (even, any; the correlation function is rebuilt as :math:`\sum_{\ell'} \xi_{\ell'} \mathcal{L}_{\ell'}`): piecewise
+        constant in its bands if it has edges; else linear between its wavenumbers, zero above the last one and equal to the first value below
+        the first one, one theory column per point instead of one per band (the cost scales with the number of columns, so points are cheaper
+        than fine bands).
     terms : tuple, default=('total',)
         Among ``'total'`` (:math:`\Delta P`), ``'ft'`` (:math:`P^{\rm ft}`, line of sight on the field), ``'tf'``, ``'tt'``.
     shotnoise : bool, default=True
@@ -1873,14 +1920,15 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
     batch_size : int, default=4
         Theory columns evaluated together (they share the geometry of the angular integrals: more is faster on CPU, at the cost of memory).
     radial_groups : int, default=4
-        Groups of consecutive shells r of the field x template kernels, each with the degrees :math:`L' \leq k_{\rm max} r + 20 + \ell_{\rm max}`
-        of its farthest shell only (:math:`j_{L'}(kr)` vanishes above), the rule of ``lmax`` at the largest shell; 1: all degrees everywhere.
-    nodes : array, optional
-        A theory linear between these wavenumbers (strictly increasing) instead of piecewise constant in the bands: one column per node, the
-        response to its hat function (1 at the node, 0 at its neighbours; the first value below the first node, zero above the last, the
-        rule of :func:`compute_smooth3_ic_window`), integrated over the bands ``edgesin`` taken as the quadrature (each band at the hat's value at
-        its centre: the bands fine compared to the nodes). The theory of the windows is then read at the nodes (their coordinates; their
-        edges the support of each hat). The cost of the theory columns scales with the number of nodes, not of bands.
+        Speeds up the field x template terms, without changing them. A shell at distance :math:`r` needs the template degrees :math:`L'` up
+        to about :math:`k_{\rm max} r` only, since :math:`j_{L'}(kr)` vanishes above. The shells are cut into this many groups of
+        consecutive shells, and each group keeps the degrees :math:`L' \leq k_{\rm max} r + 20 + \max(\ell)` of its farthest shell. With 1,
+        every shell keeps all degrees up to ``lmax``.
+    noutsub : int, default=1
+        With output bins, the number of Gauss-Legendre points of each bin, weighted by :math:`k^2`, as ``noutsub`` of
+        :func:`mesh2.compute_smooth2_spectrum_window` (1: the centre of the bin). The cost of the projection scales with the number of points.
+    ninsub : int, default=10
+        With a theory at points, the number of top-hat bands of each interval between them over which their hat functions are integrated.
     mpicomm : MPI communicator, optional
         Split the theory columns over the MPI ranks; all ranks get the whole result.
 
@@ -1909,22 +1957,45 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
     >>> ic = ric_templates(geometry, shuffle)  # shell means of each shuffle region
     >>> norm, wsum = spectrum.norm, np.sum(data['w'])  # the measured spectrum's normalization and the sum of its data weights
     >>> model = IC2Model(geometry, ic, norm=norm, wsum=wsum, lmax=int(0.2 * rmax) + 20)  # adds the global integral constraint
-    >>> out = compute_smooth2_ic_window(model, edgesin=np.arange(0., 0.3, 0.005), k=np.arange(0.005, 0.2, 0.005))
-    >>> pband = ...  # theory P_ell'(q) averaged in the bands, (nell', nband)
-    >>> dP = (np.asarray(out['total'].value()) @ pband.ravel()).reshape(3, -1) + shotnoise * out['total', 'shotnoise']
+    >>> out = compute_smooth2_ic_window(model, wgeo)  # wgeo: the geometry window of the measured power spectrum
+    >>> pth = ...  # theory P_ell'(q) on the theory of wgeo (averaged in its bands), (nell', nband)
+    >>> dP = (np.asarray(out['total'].value()) @ pth.ravel()).reshape(3, -1) + shotnoise * out['total', 'shotnoise']
+
+    The window of the theory of the geometry window can be computed on coarser theory bands, or at points, then mapped onto the theory of
+    the geometry window: the template ``WindowMatrix(observable=wgeo.observable, theory=coarse, value=np.zeros(...))``, with ``coarse`` the
+    theory multipoles at points (lsstypes, e.g. :class:`Mesh2SpectrumPoles` with ``k`` only), gives the windows on these points.
 
     A shuffle region spanning both caps is given to :func:`ric_templates` as the list of its parts (in this cap and in the other one);
-    imaging-regression templates come from :func:`amr_templates`; for the bispectrum, pass ``out['ft']``
-    computed with ``ells=(0, 2, 4, 6, 8)``, ``terms=('ft',)`` to :func:`compute_smooth3_ic_window`.
+    imaging-regression templates come from :func:`amr_templates`. For the bispectrum, ``out['ft']`` with ``terms=('ft',)`` on a template
+    whose observable has the multipoles 0 to 8 at points ``k`` (no edges) and whose theory has the multipoles 0, 2, 4 in bands or at points
+    ``q`` is the removal kernel of :func:`compute_smooth3_ic_window`, which computes it on the template of :func:`get_smooth3_ic_kernel`:
+
+    >>> kernel = get_smooth3_ic_kernel(wgeo3)  # wgeo3: the geometry window of the bispectrum
+    >>> ft = compute_smooth2_ic_window(model, kernel, terms=('ft',), shotnoise=False)['ft']
     """
-    edgesin = np.asarray(edgesin, dtype='f8')
-    if edgesin.ndim == 1: edgesin = np.column_stack([edgesin[:-1], edgesin[1:]])
+    # the output: the multipoles of the observable of window, at its wavenumbers, or with bins at noutsub Gauss-Legendre points of each,
+    # averaged below with the weights k^2 dk
+    pole = next(iter(window.observable))
+    ells, k, kedges = [int(ell) for ell in window.observable.ells], np.asarray(pole.coords('k'), dtype='f8'), pole.edges('k', default=None)
+    if not all(np.shape(other.coords('k')) == k.shape and np.allclose(other.coords('k'), k) for other in window.observable):
+        raise ValueError('the observable multipoles of window must share their wavenumbers')
+    kweights = None
+    if kedges is not None:
+        from .pt import integration
+        kedges = np.asarray(kedges, dtype='f8')
+        quadrature = integration(kedges[:, :1], kedges[:, 1:], size=noutsub)
+        k = np.asarray(quadrature.x())  # (nk, noutsub)
+        kweights = quadrature.w * k**2
+        kweights, k = kweights / np.sum(kweights, axis=-1, keepdims=True), k.ravel()
+    # the theory of window: its bands, or the bands integrating the hat functions of its points
+    ellsin = [int(ell) for ell in window.theory.ells]
+    edgesin, hats = _get_theory_bands(window.theory, ninsub=ninsub)
     if getattr(model, 'qmax', None) is not None and np.max(edgesin) > model.qmax * (1. + 1e-9):
         logger.warning(f'theory bands up to q = {np.max(edgesin):.3f} > qmax = {model.qmax} of the model\'s angular quadrature: not integrated exactly')
     # the phases i^(L' - L) of the projection (_bessel_projector) and i^ell' of the correlation multipoles are taken real: even multipoles only
     if any(int(ell) % 2 for ell in list(ells) + list(ellsin)): raise ValueError('only even multipoles ells, ellsin are supported')
     # the projection takes j_L(kr) at the centre of each shell (midpoint rule): the shells must be thin compared to 1 / k
-    kr_shell = float(np.max(np.asarray(k))) * float(np.max(np.diff(np.asarray(model.redges))))
+    kr_shell = float(np.max(k)) * float(np.max(np.diff(np.asarray(model.redges))))
     if kr_shell > 0.5: logger.warning(f'k max(dr) = {kr_shell:.2f} > 0.5: the shells are too wide for the midpoint rule in j_L(kr)')
     s = jnp.asarray(model.separations)
     # Eq. 138 [eq:ric_window_matrix]: a column of W^PP is the model for P^th_ell'(q) = 1 in one band of q, i.e. the correlation multipoles xi_ell'(s)
@@ -1935,12 +2006,8 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         w = BesselIntegral(jnp.asarray(edgesin), s, ell=ell, edges=True, method='exact', mode='backward', volume=True).w  # (ns, nband)
         xi = xi.at[ill, :, ill].set(w.T)
     xi = xi.reshape(nin * len(edgesin), nin, s.size)
-    if nodes is not None:  # the hat functions of the nodes, from the bands (the window is linear in xi): (nin * nnodes, nin, ns)
-        nodes = np.asarray(nodes, dtype='f8')
-        centres = np.mean(edgesin, axis=-1)
-        if centres.max() > nodes[-1] * (1. + 1e-9): logger.warning(f'bands above the last node {nodes[-1]:.4f}: their theory is zero')
-        hats = matrix_linear_interp(centres, nodes)  # (nband, nnodes)
-        xi = jnp.einsum('bn,ibjs->injs', hats, xi.reshape(nin, len(edgesin), nin, s.size)).reshape(nin * nodes.size, nin, s.size)
+    if hats is not None:  # the hat functions of the theory points, from the bands (the window is linear in xi): (nin * npoint, nin, ns)
+        xi = jnp.einsum('bn,ibjs->injs', hats, xi.reshape(nin, len(edgesin), nin, s.size)).reshape(nin * hats.shape[1], nin, s.size)
     if shotnoise: xi = jnp.concatenate([jnp.zeros((1, nin, s.size)), xi], axis=0)  # W^N of Eq. 138 [eq:ric_window_matrix]: zero correlation function, unit noise
     noise = jnp.zeros(len(xi)).at[:int(shotnoise)].set(1.)
 
@@ -2073,7 +2140,7 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         # degrees of the field x template kernels per group of consecutive blocks: L' <= kmax r + 20 + max(ells) at the farthest shell r of the
         # group (j_L'(kr) of the projection vanishes above), at most lmax; each group is a scan of its own, with the full and rank-one field x
         # template columns cut to its degrees (the columns of a (region, group of templates) are n_degrees consecutive ones)
-        chunk_degrees = np.minimum(n_degrees, (float(np.max(np.asarray(k))) * np.asarray(model.redges)[1:][chunk_shells].max(axis=-1)).astype(int)
+        chunk_degrees = np.minimum(n_degrees, (float(np.max(k)) * np.asarray(model.redges)[1:][chunk_shells].max(axis=-1)).astype(int)
                                    + 21 + max(ells))
         radial_group_chunks = [np.asarray(index) for index in np.array_split(np.arange(n_chunks), max(min(radial_groups, n_chunks), 1)) if len(index)]
         radial_group_degrees = [int(chunk_degrees[index].max()) for index in radial_group_chunks]
@@ -2331,23 +2398,307 @@ def compute_smooth2_ic_window(model: IC2Model, edgesin: np.ndarray, k: np.ndarra
         logger.info(f'{len(xi)} theory columns in {time.time() - t0:.0f} s (including compilation), peak memory {get_peak_memory()}')
     allterms = {'ft': ft, 'tf': tf, 'tt': tt, 'total': -ft - tf + tt}  # Eq. 126 [eq:ric_cross_auto]
 
-    # observable multipoles at k (unbinned), theory piecewise constant in the bands
-    k = np.asarray(k)
-    observable = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=k, k_edges=np.column_stack([k - 1e-8, k + 1e-8]), nmodes=np.ones_like(k), num_raw=np.zeros_like(k),
-                                                       num_shotnoise=np.zeros_like(k), norm=np.ones_like(k), ell=ell) for ell in ells])
-    kin, kin_edges = np.mean(edgesin, axis=-1), edgesin
-    if nodes is not None:  # the nodes, with the support of their hat functions
-        kin, kin_edges = nodes, np.column_stack([np.concatenate([nodes[:1], nodes[:-1]]), np.concatenate([nodes[1:], nodes[-1:]])])
-    theory = ObservableTree([Mesh2SpectrumPole(k=kin, k_edges=kin_edges, num_raw=np.zeros_like(kin)) for _ in ellsin], ells=list(ellsin))
+    # the observable multipoles averaged over the bins, on the observable and the theory of window
+    if kweights is not None:
+        average = lambda value: np.sum(np.reshape(value, np.shape(value)[:-1] + kweights.shape) * kweights, axis=-1)
+        allterms = {term: average(value) for term, value in allterms.items()}
+        if additive is not None: additive = average(additive)
+    nk, nkin = len(pole.coords('k')), len(edgesin) if hats is None else hats.shape[1]
     out = {}
     for term in terms:
         val = allterms[term]  # (ncol, nell, nk)
-        W = val[int(shotnoise):].reshape(len(ellsin), len(kin), len(ells), len(k))
-        out[term] = WindowMatrix(observable=observable, theory=theory, value=np.transpose(W, (2, 3, 0, 1)).reshape(len(ells) * len(k), -1))
+        W = val[int(shotnoise):].reshape(len(ellsin), nkin, len(ells), nk)
+        out[term] = WindowMatrix(observable=window.observable, theory=window.theory, value=np.transpose(W, (2, 3, 0, 1)).reshape(len(ells) * nk, -1))
         if shotnoise: out[term, 'shotnoise'] = val[0]
         if additive is not None and term in ('tt', 'total'): out[term, 'additive'] = additive
     return out
 
+
+def compute_smooth2_ic_window_excess(model: IC2Model, theory: ObservableTree, window: WindowMatrix=None, separations: np.ndarray=None,
+                                     shotnoise: float=0., flags: tuple=('quadrature',), return_correlation: bool=False, nquad: int=4,
+                                     ninsub: int=10, batch_size: int=8, mpicomm=None) -> WindowMatrix:
+    r"""
+    Window matrix of the expected excess of the window of randoms that follow the data, e.g. shuffled randoms, which take the redshifts of the
+    data. Their density is :math:`W (1 + \delta^{\rm t})`, with :math:`\delta^{\rm t}` the field of the templates they copy from the data, so
+    their window correlation multipoles are those of the selection :math:`W` plus the correlation function of the copied field, the expected
+    excess of the random pairs (:math:`IC^{ic,ic}` of Eq. 3.2 of arXiv:1904.08851). Over the pairs of points at distances :math:`r_1, r_2` from
+    the observer and separated by :math:`s`,
+
+    .. math::
+
+        \Delta Q_\ell(s) = \frac{2\ell + 1}{4\pi \mathcal{N} s} \sum_{a_1, a_2} \int dr_1\, dr_2\, r_1 r_2\, g_{a_1}(r_1) g_{a_2}(r_2)
+        [\Lambda_{a_1} M_{a_1 a_2} \Lambda_{a_2}^T](r_1, r_2)\, \Pi_{a_1 a_2}(\cos\theta)\, \mathcal{L}_\ell(\mu_1),
+
+    with :math:`\theta` the angle between the two points, :math:`\mu_1` the cosine of their separation to the line of sight of the first one,
+    and :math:`\mathcal{N}` the normalization of ``model``. For each pair of templates :math:`(a_1, a_2)`, :math:`g` are their radial profiles,
+    :math:`\Lambda` their responses, :math:`M_{a_1 a_2}(s, s')` the covariance of the means of the density over their mean windows in the
+    shells :math:`s, s'` at the fiducial power spectrum ``theory``, plus the shot noise of the data, and :math:`\Pi_{a_1 a_2}` the pair counts
+    of their sky patterns per unit :math:`\cos\theta`, to the degree of the maps, :math:`3 n_{\rm side} - 1`. These are the quantities of the
+    template auto term :math:`P^{\rm tt}` of :func:`compute_smooth2_ic_window`, here in configuration space, with no wavenumbers. The template
+    field is constant within each shell, so over a pair of shells the integral runs over :math:`r_2 - r_1`, whose distribution is linear on at
+    most three pieces. :math:`\Delta Q_\ell` multiplies the theory correlation function as the window does (a term of second order in the power
+    spectrum, taken at the fiducial one). Its window matrix is built as the geometry window (:func:`mesh2.compute_smooth2_spectrum_window`), and
+    the window of the selection is the window of these randoms minus it.
+
+    Parameters
+    ----------
+    model : IC2Model
+        The templates the randoms copy from the data alone, e.g. those of the RIC without the global integral constraint (the normalization
+        of the window cancels it), with the normalization ``norm`` of the window. Regular templates only, not harmonic ones.
+    theory : ObservableTree
+        The fiducial power spectrum multipoles, labelled by ``ells`` (even), all on the same ``k`` bins, over each of which it is constant (top
+        hats), as the geometry window reads its theory, e.g. a model on the theory bins of that window. Up to the ``qmax`` of ``model``, the
+        largest wavenumber its angular integrals treat exactly.
+    window : WindowMatrix
+        The window matrix is on its observable and acts on its theory (values ignored), as :func:`compute_smooth2_ic_window`: the geometry
+        window of the measurement, or a template, e.g. at points ``k`` (no edges) for a removal kernel, with a theory in bands or at points.
+        Not needed with ``return_correlation``.
+    separations : array, optional
+        Separations at which :math:`\Delta Q_\ell` is computed, and from which its window matrix is integrated. Default: 4096 separations spaced
+        logarithmically from 0.01 to twice the largest distance of the shells of ``model``, the largest separation of a pair. The multipoles
+        are the even ones the window matrix reads, up to the largest observable plus the largest theory multipole of ``window``; 0 to 8
+        without ``window``.
+    shotnoise : float, default=0.
+        Shot noise of the data the templates are measured from (e.g. that of the measured power spectrum).
+    flags : tuple, default=('quadrature',)
+        As :func:`mesh2.compute_smooth2_spectrum_window`, e.g. those of the geometry window.
+    return_correlation : bool, default=False
+        Return :math:`\Delta Q_\ell(s)` instead of its window matrix (``window`` is then not needed).
+    nquad : int, default=4
+        Gauss-Legendre points on each linear piece of the distribution of :math:`r_2 - r_1` over a pair of shells.
+    ninsub : int, default=10
+        With a theory of ``window`` at points, as :func:`compute_smooth2_ic_window`.
+    batch_size : int, default=8
+        Separations evaluated together, each on about :math:`3\, n_{\rm quad}\, n_{\rm shell}^2` points per pair of templates (memory).
+    mpicomm : MPI communicator, optional
+        Splits the separations over the MPI ranks; all ranks get the result.
+
+    Returns
+    -------
+    excess : WindowMatrix
+        The window matrix of :math:`\Delta Q_\ell`, or with ``return_correlation`` :math:`\Delta Q_\ell(s)` (ObservableTree of the multipoles
+        ``ells`` on the separations ``s``, with the line of sight of the first point).
+
+    Examples
+    --------
+    The window matrix of the selection from randoms shuffled from the data, with ``correlation`` their window correlation multipoles (e.g.
+    from :func:`mesh2.compute_mesh2_correlation_window`), ``bin`` the binning of the power spectrum, ``edgesin`` the theory bins, ``theory``
+    the fiducial power spectrum on them and ``shotnoise`` that of the measured power spectrum (the excess has the normalization of ``model``,
+    which must be that of ``wgeo``):
+
+    >>> wgeo = compute_smooth2_spectrum_window(correlation, edgesin=edgesin, ellsin=(0, 2, 4), bin=bin)
+    >>> model = IC2Model(geometry, ric_templates(geometry, shuffle), norm=norm, lmax=lmax, wsum=wsum, gic=False)
+    >>> excess = compute_smooth2_ic_window_excess(model, theory, wgeo, shotnoise=shotnoise)
+    >>> wselection = wgeo.clone(value=wgeo.value() - excess.value())
+    """
+    if not return_correlation and window is None: raise ValueError('the window matrix needs window')
+    (_, removed_a), (_, removed_b) = model.legs()
+    if 'h' in removed_a or 'h' in removed_b: raise NotImplementedError('harmonic templates: randoms copy the regular templates only')
+    if ('t', 't') not in model.pairs: raise ValueError('the model has no templates')
+    t0 = time.time()
+    redges = np.asarray(model.redges, dtype='f8')
+    separations = np.geomspace(1e-2, 2. * redges[-1], 4096) if separations is None else np.asarray(separations, dtype='f8')
+    # the multipoles of Delta Q that the window matrix reads: up to the largest output plus the largest theory multipole
+    ellmax = 8
+    if window is not None:
+        ellmax = max(int(ell) for ell in window.observable.ells) + max(int(ell[0] if isinstance(ell, tuple) else ell) for ell in window.theory.ells)
+    ells = list(range(0, ellmax + 1, 2))
+    # the fiducial correlation function multipoles at the separations of the model, from the theory constant in each of its bins, as the
+    # geometry window reads it
+    theory_ells = list(theory.ells)
+    theory_edges = theory.get(ells=theory_ells[0]).edges('k')
+    if not all(np.shape(theory.get(ells=ell).edges('k')) == theory_edges.shape and np.allclose(theory.get(ells=ell).edges('k'), theory_edges) for ell in theory_ells):
+        raise ValueError('theory: the multipoles must share their k bins')
+    if np.any(np.diff(theory_edges, axis=-1) <= 0.): raise ValueError('theory: its k bins must have a width (top hats)')
+    if getattr(model, 'qmax', None) is not None and np.max(theory_edges) > model.qmax * (1. + 1e-9):
+        logger.warning(f'theory up to k = {np.max(theory_edges):.3f} > qmax = {model.qmax} of the model\'s angular quadrature: not integrated exactly')
+    model_separations = jnp.asarray(model.separations)
+    xi = jnp.array([BesselIntegral(jnp.asarray(theory_edges), model_separations, ell=ell, edges=True, method='exact', mode='backward', volume=True)(theory.get(ells=ell).value())
+                    for ell in theory_ells])  # (len(theory_ells), n_separations)
+
+    # g_a1(r1) [Lambda_a1 M Lambda_a2^T](r1, r2) g_a2(r2) of each pair of templates, M(s, s') the covariance of their means in the shells s, s':
+    # the angular integral of the theory against the pair counts of their mean windows (as for P^tt), plus the shot noise
+    template_template = model.pairs['t', 't']
+    templates_a, templates_b = removed_a['t'], removed_b['t']
+    pairs = [(i1, i2) for i1 in range(len(templates_a)) for i2 in range(len(templates_b))]
+    shell_centers = (redges[1:] + redges[:-1]) / 2.
+    pair_counts = jnp.asarray(np.array([template_template['cross_pairs'][i1, i2] for i1, i2 in pairs]).T)  # (n_theta, n_pairs)
+    covariances = np.asarray(_angular_kernels(shell_centers, model.theta, model_separations, xi[None], theory_ells, full_pair_counts=pair_counts)[0][0])
+    responses = {'diag': lambda t: np.diag(t.response[1]), 'dense': lambda t: t.response[1], 'outer': lambda t: np.outer(*t.response[1:])}
+    radial_weights = []
+    for ipair, (i1, i2) in enumerate(pairs):
+        template1, template2 = templates_a[i1], templates_b[i2]
+        covariance = covariances[..., ipair] + shotnoise * template_template['auto_pairs'][i1, i2] * np.diag(3. / np.diff(redges**3))
+        covariance = responses[template1.kind](template1) @ covariance @ responses[template2.kind](template2).T
+        radial_weights.append(template1.radial[:, None] * covariance * template2.radial[None, :])
+    radial_weights = jnp.asarray(np.array(radial_weights))  # (n_pairs, n_shells, n_shells)
+
+    # the pair counts of the sky patterns per unit cos(theta), 2 pi sum_L (2L + 1) C_L L_L(cos theta), on a grid of theta fine enough for
+    # linear interpolation: 16 points per pi / (L_max + 1), about 32 per oscillation of the highest degree
+    overlaps = np.array([template_template['C'][i1, i2] for i1, i2 in pairs])  # (n_pairs, L_max + 1)
+    degrees = np.arange(overlaps.shape[-1])
+    theta = np.linspace(0., np.pi, 16 * degrees.size + 1)
+    theta_step = theta[1] - theta[0]
+    patterns = jnp.asarray(2. * np.pi * ((2 * degrees + 1) * overlaps) @ np.asarray(_legendre_matrix(degrees[-1], np.cos(theta))))  # (n_pairs, n_theta)
+
+    # Over the pair of shells (i, j), d = r2 - r1 has the density T(d), the length of the overlap of [a_i, b_i] + d and [a_j, b_j]. It is
+    # linear between the breaks a_j - b_i, then a_j - a_i and b_j - b_i (in increasing order), then b_j - a_i
+    lower, upper = redges[:-1], redges[1:]
+    breaks = jnp.asarray(np.stack([lower[None, :] - upper[:, None], np.minimum(lower[None, :] - lower[:, None], upper[None, :] - upper[:, None]),
+                                   np.maximum(lower[None, :] - lower[:, None], upper[None, :] - upper[:, None]), upper[None, :] - lower[:, None]]))
+    nodes, node_weights = np.polynomial.legendre.leggauss(nquad)
+    ell_weights = (2 * np.array(ells) + 1) / (4. * np.pi * model.norm)
+
+    def excess_at(separation, arrays):
+        # Delta Q_ell at one separation s, (len(ells),); s = 0 is the limit, taken just above
+        breaks, radial_weights, patterns = arrays
+        separation = jnp.maximum(separation, 1e-8 * redges[-1])
+        low, high = jnp.clip(breaks[:-1], -separation, separation), jnp.clip(breaks[1:], -separation, separation)  # the pieces within |d| <= s
+        half = (high - low)[..., None] / 2.
+        difference = (low + high)[..., None] / 2. + half * nodes  # d at the Gauss-Legendre points of each piece, (3, n_shells, n_shells, nquad)
+        # at d, r1 runs over the overlap of [a_i, b_i] and [a_j, b_j] - d, of length T(d); r1 r2 is taken at its centre
+        start = jnp.maximum(lower[:, None, None], lower[None, :, None] - difference)
+        stop = jnp.minimum(upper[:, None, None], upper[None, :, None] - difference)
+        r1 = (start + stop) / 2.
+        r2 = r1 + difference
+        sin2 = (separation**2 - difference**2) / (4. * r1 * r2)  # sin^2(theta / 2), from s^2 = d^2 + 4 r1 r2 sin^2(theta / 2)
+        valid = (stop > start) & (sin2 <= 1.)
+        sin2 = jnp.where(valid, sin2, 0.)
+        mu = (difference - 2. * r2 * sin2) / separation  # (x2 - x1) . x1^ / s = (r2 cos(theta) - r1) / s
+        # the pattern pair counts at theta, linearly interpolated
+        position = 2. * jnp.arcsin(jnp.sqrt(sin2)) / theta_step
+        index = jnp.clip(jnp.floor(position).astype(jnp.int32), 0, theta.size - 2)
+        fraction = position - index
+        pattern = patterns[:, index] * (1. - fraction) + patterns[:, index + 1] * fraction  # (n_pairs, 3, n_shells, n_shells, nquad)
+        integrand = jnp.einsum('pij,pkijq->kijq', radial_weights, pattern) * jnp.where(valid, (stop - start) * r1 * r2, 0.) * half * node_weights
+        return jnp.sum(_legendre(ells, mu) * integrand, axis=(1, 2, 3, 4)) * ell_weights / separation
+
+    index = np.arange(separations.size) if mpicomm is None else np.array_split(np.arange(separations.size), mpicomm.size)[mpicomm.rank]
+    run = jax.jit(lambda separations, arrays: jax.lax.map(lambda separation: excess_at(separation, arrays), separations, batch_size=batch_size))
+    values = np.asarray(run(jnp.asarray(separations[index]), (breaks, radial_weights, patterns))) if index.size else np.zeros((0, len(ells)))
+    if mpicomm is not None: values = np.concatenate(mpicomm.allgather(values), axis=0)
+    logger.info(f'window excess: {separations.size} separations, {len(pairs)} pairs of templates, {redges.size - 1} shells, in {time.time() - t0:.0f} s')
+    excess = ObservableTree([ObservableLeaf(value=values[:, ill], s=separations, coords=['s'], attrs=dict(los='firstpoint')) for ill in range(len(ells))],
+                            ells=ells)
+    if return_correlation: return excess
+    from .mesh2 import compute_smooth2_spectrum_window
+    # built as the geometry window, on the observable of window and its theory: its bands, or the hat functions of its points
+    edgesin, hats = _get_theory_bands(window.theory, ninsub=ninsub)
+    if hats is None:
+        value = compute_smooth2_spectrum_window(excess, edgesin=window.theory, bin=window.observable, flags=flags).value()
+    else:
+        ellsin = [int(ell) for ell in window.theory.ells]
+        value = np.asarray(compute_smooth2_spectrum_window(excess, edgesin=edgesin, ellsin=ellsin, bin=window.observable, flags=flags).value())
+        value = (value.reshape(len(value), len(ellsin), len(edgesin)) @ hats).reshape(len(value), -1)
+    return WindowMatrix(observable=window.observable, theory=window.theory, value=value)
+
+
+def get_smooth3_ic_kernel(window: WindowMatrix, kmax: float=None, dk: float=0.002, qnodes: np.ndarray | str='auto', dq: float=0.005,
+                          qmax: float=None, ells: tuple=(0, 2, 4, 6, 8), ellsin: tuple=(0, 2, 4)) -> WindowMatrix:
+    r"""
+    The grid of the removal kernels of :func:`compute_smooth3_ic_window`: a window matrix of zeros, on which :func:`compute_smooth2_ic_window`
+    computes the window of :math:`P^{\rm ft}` (or of another power spectrum the bispectrum window reads, e.g. :math:`P^\eta` with
+    ``ells=(0, 2, 4)``). Its observable has the multipoles ``ells`` at the points :math:`k` spaced by ``dk`` from ``dk / 2`` to ``kmax``, without
+    edges (the kernels are read as functions of :math:`k`, linear in between); its theory has the multipoles ``ellsin`` at the nodes ``qnodes``,
+    or in the top-hat bands of width ``dq``.
+
+    Parameters
+    ----------
+    window : WindowMatrix
+        The geometry window of the bispectrum, which sets the defaults of ``kmax`` and ``qmax``.
+    kmax : float, optional
+        Largest leg removed, at most the largest wavenumber of the theory of ``window``. Default: the largest leg edge of the observable of
+        ``window`` (its largest point if it has no edges), so that every measured triangle has all its legs removed (e.g. 0.205 for the Sugiyama-diagonal LRG bispectrum, 0.4 for the
+        Scoccimarro one). Below that, the larger legs of a triangle get no removal.
+    dk : float, default=0.002
+        Spacing of the points :math:`k`, finer than the variation of the kernel.
+    qnodes : array, 'auto' or None, default='auto'
+        Nodes of :math:`q` between which the theory is linear (a theory at points of :func:`compute_smooth2_ic_window`, one theory column per
+        node). With 'auto', from 0, spaced 0.005 below :math:`q = 0.06`, where the kernels vary on the window scale, and 0.01 above, up to
+        ``qmax`` (37 nodes at ``kmax`` 0.2); on the B(k) IC window of the DR2 LRG 0.4-0.6 NGC with the angular cut, these nodes are within
+        0.002 sigma_DR2 of bands of 0.005. With None, the theory is constant in the bands of width ``dq``.
+    dq : float, default=0.005
+        With ``qnodes=None``, the width of the theory bands, from 0 to ``qmax``.
+    qmax : float, optional
+        Largest :math:`q` of the theory, the modes the removal reads in the theory bispectrum. Default: 1.5 ``kmax``, at most the largest
+        wavenumber of the theory of ``window``.
+    ells, ellsin : tuple, default=(0, 2, 4, 6, 8), (0, 2, 4)
+        Multipoles of the observable and of the theory.
+
+    Returns
+    -------
+    kernel : WindowMatrix
+    """
+    kmax_theory = np.max(next(iter(window.theory)).coords('k'))
+    if kmax is None:  # the largest leg edge of the observable (its largest point without edges)
+        poles = [window.observable.get(**label) for label in window.observable.labels()]
+        kmax = max(np.max(pole.coords('k') if pole.edges('k', default=None) is None else pole.edges('k')) for pole in poles)
+    kmax = min(kmax, kmax_theory)
+    if qmax is None: qmax = min(1.5 * kmax, kmax_theory)
+    if isinstance(qnodes, str) and qnodes == 'auto':
+        qnodes = np.unique(np.round(np.concatenate([np.arange(0., 0.06, 0.005), np.arange(0.06, qmax + 1e-9, 0.01)]), 10))
+        qnodes = qnodes[qnodes <= qmax + 1e-9]
+    if qnodes is None:
+        qedges = np.arange(0., qmax + 1e-9, dq)
+        coords = dict(k=(qedges[:-1] + qedges[1:]) / 2., k_edges=np.column_stack([qedges[:-1], qedges[1:]]))
+    else:
+        coords = dict(k=np.asarray(qnodes, dtype='f8'))
+    k = np.arange(dk / 2., kmax + dk, dk)
+    observable = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=k, num_raw=np.zeros_like(k), ell=ell) for ell in ells])
+    theory = Mesh2SpectrumPoles([Mesh2SpectrumPole(**coords, num_raw=np.zeros_like(coords['k']), ell=ell) for ell in ellsin])
+    return WindowMatrix(observable=observable, theory=theory, value=np.zeros((observable.size, theory.size)))
+
+
+def compute_smooth3_ic_window_excess(model: IC2Model, theory: ObservableTree, window: WindowMatrix, shotnoise: float=0., kmax: float=None,
+                                     dk: float=0.002, qnodes: np.ndarray | str='auto', dq: float=0.005, qmax: float=None, ninsub: int=10,
+                                     batch_size: int=8, mpicomm=None, **kwargs) -> WindowMatrix:
+    r"""
+    Window matrix of the expected excess of the bispectrum window of randoms that follow the data, e.g. shuffled randoms, which take the
+    redshifts of the data: the bispectrum window of the selection is the window of these randoms minus it. Their triplets are those of the
+    selection times :math:`1 + \sum_{i < j} \delta^{\rm t}_i \delta^{\rm t}_j` (the cubic term neglected), with :math:`\delta^{\rm t}` the
+    field of the templates they copy. On the pair of legs :math:`(i, j)`, the third leg :math:`m` unchanged, the excess acts on the bispectrum
+    as the excess of the pairs :math:`\Delta Q_\ell(s)` acts on the power spectrum, through its window matrix :math:`E(k, q)`
+    (:func:`compute_smooth2_ic_window_excess`). This is the form of the removal of one leg, with :math:`E` in place of the window of
+    :math:`P^{\rm ft}`. :func:`compute_smooth3_ic_window` with :math:`E` as ``model`` (the same for the three legs) reads the removal kernel
+    :math:`\tau = -E` on each leg, the triangle of the replaced leg and either of the two others, half each, so that each pair :math:`(i, j)` is
+    counted once, as leg :math:`i` and as leg :math:`j` replaced with :math:`m` kept, half each. Its ``'BB'``, composed with the geometry window
+    as the removal is (the same approximations), is minus the window matrix of the excess.
+
+    Parameters
+    ----------
+    model : IC2Model
+        The templates the randoms copy from the data alone, e.g. those of the RIC without the global integral constraint (the normalization
+        of the window cancels it), with the field weights and the normalization of the integral-constraint window of the bispectrum.
+    theory : ObservableTree
+        The fiducial power spectrum multipoles, as :func:`compute_smooth2_ic_window_excess` (on their own bins, not those of the kernel).
+    window : WindowMatrix
+        The geometry window of the bispectrum, as :func:`compute_smooth3_ic_window`: the output is on its observable and acts on its theory.
+    shotnoise : float, default=0.
+        Shot noise of the data the templates are measured from (e.g. that of the measured power spectrum).
+    kmax, dk, qnodes, dq, qmax : as :func:`get_smooth3_ic_kernel`, the grid of :math:`E`, as that of a removal kernel.
+    ninsub, batch_size, mpicomm : as :func:`compute_smooth2_ic_window_excess` (``batch_size``: separations of the pair excess evaluated
+        together; ``mpicomm`` splits them over the MPI ranks, and all ranks get the result).
+    **kwargs : dict
+        Other arguments of :func:`compute_smooth3_ic_window`, e.g. its quadrature ``nmu``, ``nc``, ``npsi``, ``nx``.
+
+    Returns
+    -------
+    excess : WindowMatrix
+
+    Examples
+    --------
+    The bispectrum window matrix of the selection from randoms shuffled from the data, with ``wgeo`` the geometry window of the bispectrum
+    (computed with the theory multipoles the removal needs), ``theory`` the fiducial power spectrum and ``shotnoise`` that of the measured
+    power spectrum:
+
+    >>> model = IC2Model(geometry, ric_templates(geometry, shuffle), norm=norm, lmax=lmax, wsum=wsum, gic=False)
+    >>> excess = compute_smooth3_ic_window_excess(model, theory, wgeo, shotnoise=shotnoise)
+    >>> wselection = wgeo.clone(value=wgeo.value() - excess.value())
+    """
+    kernel = get_smooth3_ic_kernel(window, kmax=kmax, dk=dk, qnodes=qnodes, dq=dq, qmax=qmax)
+    excess = compute_smooth2_ic_window_excess(model, theory, kernel, shotnoise=shotnoise, ninsub=ninsub, batch_size=batch_size, mpicomm=mpicomm)
+    excess = compute_smooth3_ic_window(excess, window, **kwargs)['BB']
+    return excess.clone(value=-excess.value())
 
 # Angular power spectrum
 
@@ -2609,9 +2960,8 @@ def compute_angular2_ic_window(model: IC2Model, angular_spectrum=None, terms: tu
     return out
 
 
-def compute_smooth2_modulation_window(geometry: list, eta: list, removed: list, norm: float, lmax: int, edgesin: np.ndarray, k: np.ndarray,
-                                      ells: tuple=(0, 2, 4), ellsin: tuple=(0, 2, 4), wsum: float=None, shotnoise: bool=True, batch_size: int=4,
-                                      mpicomm=None) -> dict:
+def compute_smooth2_modulation_window(geometry: list, eta: list, removed: list, norm: float, lmax: int, window: WindowMatrix, wsum: float=None,
+                                      shotnoise: bool=True, batch_size: int=4, noutsub: int=1, ninsub: int=10, mpicomm=None) -> dict:
     r"""
     Window matrix :math:`\tau^\eta` of :math:`P^\eta = \tau^\eta \ast P^{\rm th}` (notes, Eq. 147 [eq:ric_eta_kernel]), the input of
     :math:`D^{BP}`.
@@ -2651,7 +3001,8 @@ def compute_smooth2_modulation_window(geometry: list, eta: list, removed: list, 
     removed : list of Template
         Templates removed from the observed field (with the global integral constraint given explicitly if it applies).
     norm, lmax, wsum : as :class:`IC2Model`.
-    edgesin, k, ells, ellsin, shotnoise, batch_size, mpicomm : as :func:`compute_smooth2_ic_window`.
+    window, shotnoise, batch_size, noutsub, ninsub, mpicomm : as :func:`compute_smooth2_ic_window` (``window`` a template at points ``k`` for
+        :math:`D^{BP}`, read as a function of :math:`k`).
 
     Returns
     -------
@@ -2659,10 +3010,10 @@ def compute_smooth2_modulation_window(geometry: list, eta: list, removed: list, 
         ``'eta'``: :class:`WindowMatrix` of :math:`P^\eta`; ``('eta', 'shotnoise')`` (nell, nk) per unit shot noise if ``shotnoise``.
     """
     kw = dict(norm=norm, lmax=lmax, wsum=wsum, gic=False, mpicomm=mpicomm)
-    wkw = dict(edgesin=edgesin, k=k, ells=ells, ellsin=ellsin, shotnoise=shotnoise, batch_size=batch_size, mpicomm=mpicomm)
-    w_eta = compute_smooth2_ic_window(IC2Model(geometry, list(eta), **kw), terms=('ft', 'tt'), **wkw)
-    w_rem = compute_smooth2_ic_window(IC2Model(geometry, list(removed), **kw), terms=('tt',), **wkw)
-    w_both = compute_smooth2_ic_window(IC2Model(geometry, list(removed) + list(eta), **kw), terms=('tt',), **wkw)
+    wkw = dict(shotnoise=shotnoise, batch_size=batch_size, noutsub=noutsub, ninsub=ninsub, mpicomm=mpicomm)
+    w_eta = compute_smooth2_ic_window(IC2Model(geometry, list(eta), **kw), window, terms=('ft', 'tt'), **wkw)
+    w_rem = compute_smooth2_ic_window(IC2Model(geometry, list(removed), **kw), window, terms=('tt',), **wkw)
+    w_both = compute_smooth2_ic_window(IC2Model(geometry, list(removed) + list(eta), **kw), window, terms=('tt',), **wkw)
     value = lambda w, t: np.asarray(w[t].value())
     out = {'eta': w_eta['ft'].clone(value=value(w_eta, 'ft') - 0.5 * (value(w_both, 'tt') - value(w_rem, 'tt') - value(w_eta, 'tt')))}
     if shotnoise:
@@ -2671,10 +3022,11 @@ def compute_smooth2_modulation_window(geometry: list, eta: list, removed: list, 
     return out
 
 
-def compute_smooth3_ic_window(ft: WindowMatrix | tuple, window: WindowMatrix=None, kin: np.ndarray=None, ells: tuple=None, ellsin: tuple=None,
-                              closure_kernel: WindowMatrix=None, modulation: ObservableTree | dict=None, closure_modulation: ObservableTree=None,
-                              shotnoise: ObservableTree | dict=None, closure_shotnoise: ObservableTree=None, qsplit: float=0.02, pin: ObservableTree | dict=None,
-                              nmu: int=16, nc: int=64, npsi: int=16, nx: int=6, batch_size: int=8) -> dict:
+def compute_smooth3_ic_window(model: IC2Model | WindowMatrix | tuple, window: WindowMatrix, closure_kernel: WindowMatrix=None, modulation: ObservableTree | dict=None,
+                              closure_modulation: ObservableTree=None, shotnoise: bool | ObservableTree | dict=None, closure_shotnoise: ObservableTree=None,
+                              qsplit: float=0.02, pin: ObservableTree | dict=None, fields: tuple=None, fieldsin: list=None, kmax: float=None, dk: float=0.002,
+                              qnodes: np.ndarray | str='auto', dq: float=0.005, qmax: float=None, nmu: int=16, nc: int=64, npsi: int=16, nx: int=6,
+                              batch_size: int=8, kernel_batch_size: int=4, mpicomm=None) -> dict:
     r"""
     The window matrices of the change of the measured bispectrum when the templates are removed (notes, Sec. V G), at first order in the
     removed field, on one leg at a time, linear in the theory:
@@ -2696,12 +3048,19 @@ def compute_smooth3_ic_window(ft: WindowMatrix | tuple, window: WindowMatrix=Non
           \qquad
           \tau(k, \mu; q, \mu') = -\sum_{\ell \ell'} W^{\rm ft}_{\ell \ell'}(k, q)\, \mathcal{L}_\ell(\mu)\, (2\ell' + 1)\, \mathcal{L}_{\ell'}(\mu'),
 
-      :math:`W^{\rm ft}` the window of :math:`P^{\rm ft}` (``ft``; with ``gic=True`` it includes the global integral constraint, so that
+      :math:`W^{\rm ft}` the window of :math:`P^{\rm ft}` (of ``model``; with ``gic=True`` it includes the global integral constraint, so that
       :math:`\Delta B` is relative to the bispectrum of :math:`W \delta`). :math:`\mathbf{q}` has the norm of the band centre and lies in the
-      plane of :math:`\mathbf{k}_i` and the line of sight (:math:`\tau` is averaged over azimuths). When the closure leg is replaced, either
-      binned leg absorbs the change, half each, the triangles read from the theory as the pairs :math:`(\mathbf{q}, \mathbf{k}_2)` and
-      :math:`(\mathbf{k}_1, \mathbf{q})`. Legs below the smallest :math:`k` of :math:`W^{\rm ft}` take its kernel there, legs above the
-      largest are not removed.
+      plane of :math:`\mathbf{k}_i` and the line of sight (:math:`\tau` is averaged over azimuths). Each of the two other legs absorbs the
+      change, half each, whatever the leg replaced: the triangles are :math:`(\mathbf{q}, \mathbf{k}_j, -\mathbf{q} - \mathbf{k}_j)`, :math:`j \neq i`,
+      read from the theory as the pair of :math:`\mathbf{q}` and the kept leg :math:`\mathbf{k}_j`. When a binned leg absorbs the change, the
+      closure leg takes its place in this pair. For a cross bispectrum, where these two legs have different fields (tracers), these triangles need the
+      theory with the two legs swapped, so that each leg keeps its field: it is taken with the fields in that order (``fieldsin``). If it is not given
+      and the closure leg has the field of a binned leg (:math:`B^{ABB}`, :math:`B^{ABA}`), it is computed from the theory given (with the theory at
+      the last node for legs above the grid), which is less accurate at low :math:`k` (:math:`B_{202}` up to 20% off below :math:`k = 0.02` on the
+      DR2 LRG kernel). Otherwise (:math:`B^{AAB}`, :math:`B^{ABC}`), the field of the closure leg is on the closure leg only, so that a small
+      :math:`\mathbf{q}` replacing it would be read in the opening angle, where the multipoles do not converge (the change of the bispectrum would be up
+      to 50% to 70% too small): the theory in the swapped orders is required. Where the closure leg :math:`k_3` is above the theory grid, the other binned leg is kept
+      instead, with all the weight. Legs below the smallest :math:`k` of :math:`W^{\rm ft}` take its kernel there, legs above the largest are not removed.
     - :math:`D^{BP}` (Eq. 149 [eq:ric_bispectrum_eta]), the modulation: data weights that follow the density, the observed field
       :math:`(1 + \eta)\, \delta^{\rm obs}` (FKP weights from the data's own :math:`n(z)`, :math:`\eta = -\beta \bar{\delta}_{\rm cap}`,
       :func:`fkp_modulation_templates`; imaging weights fitted on the data, :math:`\eta = -\epsilon`), one leg carrying
@@ -2733,31 +3092,57 @@ def compute_smooth3_ic_window(ft: WindowMatrix | tuple, window: WindowMatrix=Non
     above them. The corrected multipoles are projected with the weights :math:`w = \Phi / \langle \Phi^2 \rangle` (Eqs. 139-140,
     :func:`utils.get_S`).
 
+    Scoccimarro basis (that of the observable of ``window``). The theory is given by its multipoles at the points :math:`(k_1', k_2', k_3')` of
+    the theory of ``window``, :math:`B = \sum_L B_L \mathcal{L}_L(\mu_3)`, plus, for the multipoles given as tuples :math:`(L, M)`,
+    :math:`B_{LM}\, \mathrm{Re}\, Y_{LM}` of the line of sight in the frame of the triangle (as in :func:`mesh3.compute_smooth3_spectrum_window`).
+    :math:`D^{BB}`, :math:`D^{BP}` and :math:`D^{BN}` are the sums above, averaged over the orientation of the triangle at fixed :math:`(k_1, k_2, k_3)`.
+    It differs from the Sugiyama basis in two ways.
+
+    - There is no closure leg: all legs are binned, and all are composed with the geometry window. The exact terms do not apply. The composition is
+      inaccurate in bins with a leg at the window scale (below about 0.02), as it is for the closure leg of the Sugiyama basis.
+    - The theory between the points of ``window`` is that of the geometry window, a cubic spline on its theory cells. Legs below the
+      first edge take the theory there, and the theory is zero above the last edge. The removal of a leg at low :math:`k` draws on squeezed triangles
+      with :math:`q` around 0.01, so that the theory cells of ``window`` must resolve the theory there. Close to folded triangles, the multipoles of odd :math:`M` vary as a
+      square root, which the spline follows to a few percent only.
+
     Parameters
     ----------
-    ft : WindowMatrix or tuple of 3 WindowMatrix
-        Window of :math:`P^{\rm ft}`, ``compute_smooth2_ic_window(..., ells=(0, 2, 4, 6, 8), terms=('ft',))['ft']``, on a ``k`` grid
-        covering the legs to remove (e.g. up to 0.2), finer than the variation of the kernel. For a cross bispectrum (e.g. B^{ABB}), one per
-        leg (k1, k2, the closure leg), each from the model of the tracer of that leg (its own templates: the removal of a leg reads the
-        density of its own tracer), all on the same ``k`` grid, multipoles and theory bands. Legs 1 and 2 of different kernels: B is not
-        symmetric in its two binned legs, and ``ellsin`` must list the multipoles :math:`(\ell_2, \ell_1, L)` itself.
-    window : WindowMatrix, optional
-        Geometry window of the bispectrum (Sugiyama basis, e.g. from :func:`mesh3.compute_smooth3_spectrum_window`), whose theory
-        gives the grid ``kin`` and the multipoles ``ells`` (all its theory multipoles on the same grid).
-    kin : array, optional
-        Theory grid ``(npoint, 2)``, all pairs of the nodes in :math:`k_1'` and :math:`k_2'`, if ``window`` is not given (else it must be
-        that of ``window``).
-    ells : tuple, optional
-        Output Sugiyama multipoles; default: those of ``window``'s theory, else ``(0, 0, 0), (0, 2, 2), (1, 1, 0), (1, 1, 2), (2, 2, 0), (2, 2, 2)``.
-    ellsin : tuple, optional
-        Theory Sugiyama multipoles, default ``ells``. More multipoles than the geometry window takes can be given: the removal moves
-        power between multipoles. Multipoles :math:`(\ell_2, \ell_1, L)` not listed are taken from :math:`(\ell_1, \ell_2, L)` at
-        :math:`(k_2', k_1')`, as in the geometry window. For the RIC of BGS (tree level), adding :math:`(0, 4, 4), (2, 2, 4), (2, 4, 2)` to
-        the window's six brings :math:`W^{\rm geo} D^{BB}` within 1% of the full theory for :math:`k < 0.11` (the six alone: 3% on
-        :math:`B_{000}`, 7% on :math:`B_{202}`).
+    model : IC2Model, WindowMatrix or tuple
+        The templates removed: their window of :math:`P^{\rm ft}` (``compute_smooth2_ic_window(model, kernel, terms=('ft',))['ft']``) is
+        the removal kernel, computed on the grid ``kernel`` of :func:`get_smooth3_ic_kernel` (``kmax``, ``dk``, ``qnodes``, ``dq``, ``qmax``).
+        Or that window itself, on such a grid (the multipoles 0 to 8 at points :math:`k` covering the legs to remove, finer than the variation
+        of the kernel; the theory multipoles in bands or at points :math:`q`), e.g. the window of the excess of
+        :func:`compute_smooth3_ic_window_excess`. For a cross bispectrum (e.g. B^{ABB}), one per leg (k1, k2, the closure leg), each the model
+        of the field (tracer) of that leg (its own templates: the removal of a leg reads the density of its own tracer), the windows all on
+        the same grid; ``None`` for a leg of the same field as the previous one, e.g. ``(model_a, model_b, None)`` for B^{ABB}, as the meshes
+        of :func:`mesh3.compute_fkp3_normalization`.
+    fields : tuple, optional
+        The field of each leg (k1, k2, the closure leg), any hashable labels, e.g. ``('A', 'B', 'B')``. The legs of one field take the ``model``
+        of its first leg. Default as the meshes of :func:`mesh3.compute_fkp3_normalization`: one model is one field; with a tuple of models,
+        a new field for each model, the previous one for ``None``. Legs 1 and 2 of different fields: B is not symmetric in its two binned legs, and
+        the theory of ``window`` must list the multipoles :math:`(\ell_2, \ell_1, L)` itself.
+    fieldsin : list of tuples, optional
+        The fields of the theory bispectra the window acts on, one tuple per theory, the fields of its leg 1, leg 2 and closure leg, e.g.
+        ``[('A', 'B', 'B'), ('B', 'B', 'A')]`` for B^{ABB}. Sugiyama basis, cross bispectrum: besides ``fields``, the theory of the legs in the
+        orders where the closure leg is swapped with a binned leg of another field, :math:`B^{X_c X_2 X_a}` (swapped with leg 1) and
+        :math:`B^{X_a X_c X_b}` (with leg 2), for ``fields`` :math:`(a, b, c)`. These theories are not symmetric in their two legs: they take
+        the theory multipoles of ``window`` and their :math:`(\ell_2, \ell_1, L)`, on the same grid. Default: all
+        of them. Without one of these, it is computed from the theory of ``fields``, which is less accurate (see above) and not possible for
+        B^{AAB}, B^{ABC}. Scoccimarro basis: ``fields`` only, the theory being a function of the three binned legs.
+    window : WindowMatrix
+        Geometry window of the bispectrum (from :func:`mesh3.compute_smooth3_spectrum_window`). It decides the output and the theory: the
+        windows are on its observable (bins, multipoles and basis, Sugiyama or Scoccimarro) and act on its theory (grid, multipoles, and in the
+        Scoccimarro basis the theory cells, from which the spline of the theory is rebuilt to the last digit: :func:`mesh3.compute_smooth3_spectrum_window`
+        stores them since 2026-12-20). The removal moves power between multipoles, so that the geometry window must be computed with the theory
+        multipoles the removal needs, even those it barely depends on itself. For the RIC of BGS (tree level), adding :math:`(0, 4, 4), (2, 2, 4),
+        (2, 4, 2)` to the six Sugiyama multipoles brings :math:`W^{\rm geo} D^{BB}` within 1% of the full theory for :math:`k < 0.11` (the six
+        alone: 3% on :math:`B_{000}`, 7% on :math:`B_{202}`). Sugiyama multipoles :math:`(\ell_2, \ell_1, L)` not listed are taken from
+        :math:`(\ell_1, \ell_2, L)` at :math:`(k_2', k_1')`, as in the geometry window. Scoccimarro basis: the replaced triangles have other
+        orientations than the observed one, so that the multipoles :math:`(L, M)`, :math:`M \neq 0`, of the theory contribute, even to the output
+        :math:`L = 0`; with integer multipoles only, they are neglected.
     closure_kernel : WindowMatrix, optional
         :math:`W^{\rm ft}_{W^2}`, the window of :math:`P^{\rm ft}` with the field leg :math:`W^2`, giving :math:`\tau_{W^2}` and :math:`C^{BB}`
-        below ``qsplit``, see :func:`compute_smooth3_closure_window`. Requires ``window``, and ``ellsin`` equal to its theory multipoles.
+        below ``qsplit``, see :func:`compute_smooth3_closure_window`.
     modulation : ObservableTree, optional
         :math:`P^\eta`, for weights that depend on the density (see above), as lsstypes multipoles (e.g. :class:`Mesh2SpectrumPoles`, its
         multipoles on the same ``k``). :math:`P^\eta` is the cross power spectrum
@@ -2765,20 +3150,21 @@ def compute_smooth3_ic_window(ft: WindowMatrix | tuple, window: WindowMatrix=Non
         so it is a template field: for the FKP example, shell means of the cap (as :func:`ric_templates`) with response
         :math:`-\beta(r)`; for imaging weights, :math:`W \eta = -\delta^{\rm t}` and :math:`P^\eta = -P^{\rm ft} + P^{\rm tt}`, the windows
         ``'ft'`` and ``'tt'`` of :func:`compute_smooth2_ic_window` applied to the fiducial theory (with its shot noise). If given, also
-        return :math:`D^{BP}`. For a cross bispectrum, a dict over the ordered pairs of legs ``(l, i)``, ``l != i`` (all six), of
-        :math:`P^{\eta_l X_i}`: the cross power spectrum of the weights of leg :math:`l` (of its tracer) with the field of leg :math:`i`
-        (the weights of leg :math:`l` multiply leg :math:`l`; leg :math:`i` carries their cross power with its own field, the third leg
-        :math:`j` the theory :math:`P^{X_l X_j}`).
+        return :math:`D^{BP}`. For a cross bispectrum, a dict over the ordered pairs of fields ``(a, b)`` of the legs (those of the six
+        ordered pairs of legs, e.g. ``('A', 'B')``, ``('B', 'A')``, ``('B', 'B')`` for B^{ABB}) of :math:`P^{\eta_a X_b}`: the cross power
+        spectrum of the weights of field :math:`a` with field :math:`b` (the weights of a leg of field :math:`a` multiply that leg; another leg,
+        of field :math:`b`, carries their cross power with its own field, the third leg the theory :math:`P^{X_a X_c}`, :math:`c` its field).
     closure_modulation : ObservableTree, optional
         With ``modulation`` and ``window``: :math:`C^{BP}` below ``qsplit`` (Eq. 153), from :math:`P^\eta_{W^2}`, the :math:`P^\eta` of
         ``modulation`` with the window :math:`W^2` on the field and the normalization :math:`\int W^3` (the window of
         :func:`compute_smooth2_modulation_window` with the geometry :math:`W^2`, as the closure kernel, applied to the fiducial theory), as
         lsstypes multipoles at points ``q`` fine at the window scale (see :func:`compute_smooth3_closure_window`).
-    shotnoise : ObservableTree, optional
-        :math:`N`, the shot noise removed with the templates, as lsstypes multipoles: ``compute_smooth2_ic_window(..., terms=('ft',),
-        shotnoise=True)['ft', 'shotnoise']`` on the observable of ``['ft']``, relative to the reference as ``ft`` (the model with the global
-        integral constraint minus that of :func:`gic_templates` alone). If given, also return :math:`D^{BN}`, per unit shot noise:
-        :math:`\Delta B^N = \bar{n}^{-1} D^{BN} P`.
+    shotnoise : bool, ObservableTree or dict, optional
+        :math:`N`, the shot noise removed with the templates per unit shot noise, that of :math:`P^{\rm ft}`. With True, from ``model``
+        (``compute_smooth2_ic_window(model, kernel, terms=('ft',), shotnoise=True)['ft', 'shotnoise']``), relative to the reference of the
+        measurement: if ``model`` has the global integral constraint, minus the same of the model of :math:`\alpha` alone,
+        ``IC2Model(model.geometry, [], ...)`` (one field only). Or given, as lsstypes multipoles (e.g. on the observable of the window of
+        :math:`P^{\rm ft}`). If any, also return :math:`D^{BN}`, per unit shot noise: :math:`\Delta B^N = \bar{n}^{-1} D^{BN} P`.
     closure_shotnoise : ObservableTree, optional
         With ``shotnoise`` and ``window``: :math:`C^{BN}` below ``qsplit`` (Eq. 153 with :math:`P^\eta_{W^2} \to -N_{W^2}`), from
         :math:`N_{W^2}`, the shot noise of the closure kernel (an
@@ -2787,98 +3173,179 @@ def compute_smooth3_ic_window(ft: WindowMatrix | tuple, window: WindowMatrix=Non
         is neglected, which overcounts the anisotropic part (:math:`B_{202}` 2.5x on a synthetic angular cut, :math:`B_{000}` unaffected). As
         lsstypes multipoles: the ``'shotnoise'`` entry of the kernel's :func:`compute_smooth2_ic_window` (``shotnoise=True``) on the points
         ``q`` of the kernel, relative to :math:`\alpha` as the kernel.
-        For a cross bispectrum, ``shotnoise`` as ``modulation``: a dict over the ordered pairs of legs (closure terms: one tracer only).
+        For a cross bispectrum, ``shotnoise`` as ``modulation``, a dict over the ordered pairs of fields (the closure terms are for one field only).
     qsplit : float, default=0.02
         :math:`q_{\rm split}`: the closure leg is composed with the window above ``qsplit``, and given by the exact terms below (when
         given): a few times the window scale, above which the composition holds on the closure leg as on the binned legs.
     pin : ObservableTree, optional
         With ``modulation`` or ``shotnoise``: the grid (``k`` and multipoles; values ignored) on which :math:`D^{BP}` (:math:`D^{BN}`) takes the
         theory power spectrum :math:`P`, e.g. the fiducial power spectrum itself, so that ``out['BP'].dot(pin)`` applies it; default the
-        multipoles 0, 2, 4 at the :math:`k_1'` nodes. For a cross bispectrum, a dict over the ordered pairs of legs ``(l, j)`` (all six) of
-        the theory :math:`P^{X_l X_j}` (pairs of the same tracers may share one object); ``'BP'`` (``'BN'``, ``'DBP'``, ``'DBN'``) is then a
-        dict over the distinct ones, keyed by the tuple of the pairs that use it: ``sum(out['BP'][pairs].dot(pin[pairs[0]]) for pairs in out['BP'])``.
+        multipoles 0, 2, 4 at the :math:`k_1'` nodes. For a cross bispectrum, a dict over the ordered pairs of fields ``(a, c)`` of the legs, of
+        the theory :math:`P^{X_a X_c}`; ``'BP'`` (``'BN'``) is then a dict over the same pairs:
+        ``sum(out['BP'][pair].dot(pin[pair]) for pair in out['BP'])``.
     nmu, nc, npsi : int, default=16, 64, 16
         Directions: Gauss-Legendre in :math:`\mu_1` and in the cosine of the angle between :math:`\hat{k}_1` and :math:`\hat{k}_2`, on
         sub-intervals clustered at :math:`\cos\theta_{12} = -1` (which resolves the squeezed third leg down to :math:`k_3 / k \sim 0.03`),
         uniform in the azimuth of :math:`\hat{k}_2` around :math:`\hat{k}_1`.
+        Scoccimarro basis: Gauss-Legendre in :math:`\mu_3`, uniform in the azimuth of the line of sight around :math:`\hat{k}_3` (``npsi`` over
+        the full circle, even); ``nc`` is not used.
     nx : int, default=6
         Gauss-Legendre nodes in :math:`\mu'`.
     batch_size : int, default=8
         Grid points evaluated together.
+    kmax, dk, qnodes, dq, qmax : optional
+        With an :class:`IC2Model` ``model``: the grid of the removal kernel, as :func:`get_smooth3_ic_kernel`; ``qmax`` by default at most
+        that of the models, the largest :math:`q` their angular quadrature treats exactly.
+    kernel_batch_size : int, default=4
+        Theory columns of the removal kernel evaluated together (``batch_size`` of :func:`compute_smooth2_ic_window`).
+    mpicomm : MPI communicator, optional
+        Split the theory columns of the removal kernel over the MPI ranks: all ranks call this function, and all get the result.
 
     Returns
     -------
     out : dict
-        ``'DBB'``, :math:`D^{BB}` as a ``scipy.sparse.csr_matrix`` ``(len(ells) * npoint, len(ellsin) * npoint)`` (multipole, then grid
-        point, as the theory of the window), and with ``modulation``, ``'DBP'``, :math:`D^{BP}` ``(len(ells) * npoint, pin.size)``;
-        with ``shotnoise``, ``'DBN'``, the same shape (the closure leg at :math:`k_3 \geq` ``qsplit`` only, with the exact term).
-        With ``window``, also ``'BB'``, ``'BP'``, ``'BN'``: :class:`WindowMatrix`, the geometry window applied (``'BB'`` including
-        :math:`C^{BB}` with ``closure_kernel``, also returned alone, ``'CBB'``; ``'BP'``, ``'BN'`` including the collapsed terms :math:`C^{BP}`,
-        :math:`C^{BN}` of the closure leg, also returned alone, ``'CBP'``, ``'CBN'``).
+        ``'BB'``, with ``modulation`` ``'BP'``, with ``shotnoise`` ``'BN'``: :class:`WindowMatrix`, on the observable of ``window``, the theory being
+        that of ``window`` for ``'BB'`` and ``pin`` for ``'BP'``, ``'BN'``. For a cross bispectrum (more than one field), ``'BB'`` is a dict over
+        ``fieldsin``, the theory of these fields being applied to its block: ``sum(out['BB'][fields].value() @ bth[fields].ravel() for fields in out['BB'])``.
+        Sugiyama basis: ``'BB'`` includes :math:`C^{BB}` with ``closure_kernel``, also returned alone, ``'CBB'``; ``'BP'``, ``'BN'`` include the
+        collapsed terms :math:`C^{BP}`, :math:`C^{BN}` of the closure leg, also returned alone, ``'CBP'``, ``'CBN'`` (without them, the closure leg
+        at :math:`k_3 \geq` ``qsplit`` only).
 
     Examples
     --------
-    >>> ft = compute_smooth2_ic_window(model, edgesin, k=np.arange(0.001, 0.2, 0.001), ells=(0, 2, 4, 6, 8), terms=('ft',), shotnoise=False)['ft']
-    >>> out = compute_smooth3_ic_window(ft, window=wgeo)  # wgeo: read('window_mesh3_spectrum_sugiyama-diagonal_poles_*.h5')
+    >>> out = compute_smooth3_ic_window(model, window=wgeo)  # model: IC2Model; wgeo: read('window_mesh3_spectrum_sugiyama-diagonal_poles_*.h5')
     >>> dB = out['BB'].value() @ bth.ravel()  # bth: theory multipoles on the grid of wgeo's theory, (len(ells), npoint)
 
     With the exact closure leg, ``wft_w2`` the window of :math:`P^{\rm ft}` with the field leg :math:`W^2` (see
     :func:`compute_smooth3_closure_window`):
 
-    >>> out = compute_smooth3_ic_window(ft, window=wgeo, closure_kernel=wft_w2)
+    >>> out = compute_smooth3_ic_window(model, window=wgeo, closure_kernel=wft_w2)
 
-    With the shot noise of the removal, ``N`` and ``n_w2`` the ``'shotnoise'`` entries of ``ft`` and ``wft_w2`` on their observables,
-    ``sn`` the shot noise of the power spectrum, ``pth`` its theory multipoles (lsstypes):
+    With the shot noise of the removal, ``n_w2`` the ``'shotnoise'`` entry of ``wft_w2`` on its observable, ``sn`` the shot noise of the power
+    spectrum, ``pth`` its theory multipoles (lsstypes):
 
-    >>> out = compute_smooth3_ic_window(ft, window=wgeo, closure_kernel=wft_w2, shotnoise=ft.observable.clone(value=N.ravel()),
+    >>> out = compute_smooth3_ic_window(model, window=wgeo, closure_kernel=wft_w2, shotnoise=True,
     ...                                 closure_shotnoise=wft_w2.observable.clone(value=n_w2.ravel()), pin=pth)
     >>> dB = out['BB'].value() @ bth.ravel() + sn * out['BN'].dot(pth)
+
+    For :math:`B^{AAB}`, ``bth`` a dict of the theory multipoles of the fields in each order of the legs (``out['BB']``: ``('A', 'A', 'B')``,
+    ``('B', 'A', 'A')``, ``('A', 'B', 'A')``, see ``fieldsin``):
+
+    >>> out = compute_smooth3_ic_window((model_a, None, model_b), window=wgeo, fields=('A', 'A', 'B'))
+    >>> dB = sum(out['BB'][fields].value() @ bth[fields].ravel() for fields in out['BB'])
+
+    In the Scoccimarro basis, the geometry window computed with the multipoles :math:`M \neq 0` the removal reads:
+
+    >>> wgeo = compute_smooth3_spectrum_window(window, edgesin=edgesin, ellsin=(0, 2, (2, 1), (2, 2), 4), bin=bin)
+    >>> out = compute_smooth3_ic_window(model, window=wgeo)
     """
-    # the removal kernel of each leg (k1, k2, closure leg): one window for all, or one per leg (a cross bispectrum)
-    fts = list(ft) if isinstance(ft, tuple) else [ft] * 3
-    if len(fts) != 3: raise ValueError('ft: one window, or one per leg (k1, k2, the closure leg)')
-    crossed = not (fts[0] is fts[1] is fts[2]) or any(isinstance(term, dict) for term in [modulation, shotnoise, pin])
-    if crossed and any(term is not None for term in [closure_kernel, closure_modulation, closure_shotnoise]):
-        raise NotImplementedError('the exact closure terms are for one tracer only')
-    if closure_kernel is not None and window is None: raise ValueError('closure_kernel requires the geometry window')
-    if closure_shotnoise is not None and (window is None or shotnoise is None): raise ValueError('closure_shotnoise requires window and shotnoise')
-    if closure_modulation is not None and (window is None or modulation is None): raise ValueError('closure_modulation requires window and modulation')
+    # the field of each leg (k1, k2, closure leg), as the meshes of the FKP functions: one model is one field, a tuple a new field per model, None
+    # the previous field; the legs of one field take the removal kernel of its first leg
+    models = model if isinstance(model, tuple) else (model,)
+    if len(models) > 3: raise ValueError('model: one model, or one per leg (k1, k2, the closure leg)')
+    models, fields = __format_meshes(*models, fields=fields, nmeshes=3)
+    crossed = len(set(fields)) > 1
+    with_noise = shotnoise is True  # N from the models
+    if shotnoise is False: shotnoise = None
+    if with_noise and crossed: raise NotImplementedError('the shot noise of the removal of a cross bispectrum: give it as a dict over the ordered pairs of fields')
+    if with_noise and not isinstance(models[0], IC2Model): raise ValueError('shotnoise=True reads the shot noise of the removal from the IC2Model: give the model')
+    if (crossed or any(isinstance(term, dict) for term in [modulation, shotnoise, pin])) and any(term is not None for term in [closure_kernel, closure_modulation, closure_shotnoise]):
+        raise NotImplementedError('the exact closure terms are for one field only')
+    if closure_shotnoise is not None and shotnoise is None: raise ValueError('closure_shotnoise requires shotnoise')
+    if closure_modulation is not None and modulation is None: raise ValueError('closure_modulation requires modulation')
+    scoccimarro = 'scoccimarro' in next(iter(window.observable)).basis
+    if scoccimarro:
+        if any(term is not None for term in [closure_kernel, closure_modulation, closure_shotnoise]):
+            raise ValueError('the scoccimarro basis has no closure leg: the exact closure terms do not apply')
+        if fieldsin is not None and [tuple(fieldin) for fieldin in fieldsin] != [fields]:
+            raise ValueError(f'fieldsin: the theory of the scoccimarro basis is a function of the three legs, of the fields {fields} only')
+        # the theory edges: the cells of the theory points of the window, each 1D cell of edgesin on some leg of some point
+        kedges = next(iter(window.theory)).edges('k', default=None)
+        if kedges is None:
+            raise ValueError('the theory of window has no edges: compute it with mesh3.compute_smooth3_spectrum_window, which stores them since 2026-12-20')
+        edgesin = np.unique(np.reshape(kedges, (-1, 2)), axis=0)
+    # the removal kernel of each field: the window of P^ft of its model, on the grid of get_smooth3_ic_kernel, the theory read up to the qmax of
+    # the models' angular quadrature
+    fts = {}
+    ic_models = [leg_model for leg_model in models if isinstance(leg_model, IC2Model)]
+    if ic_models:
+        kernel = get_smooth3_ic_kernel(window, kmax=kmax, dk=dk, qnodes=qnodes, dq=dq, qmax=qmax)
+        qmax_models = min(leg_model.qmax for leg_model in ic_models)
+        if qmax is None and np.max(_get_theory_bands(kernel.theory)[0]) > qmax_models * (1. + 1e-9):
+            kernel = get_smooth3_ic_kernel(window, kmax=kmax, dk=dk, qnodes=qnodes, dq=dq, qmax=qmax_models)
+    for field in dict.fromkeys(fields):
+        leg_model = models[fields.index(field)]
+        if not isinstance(leg_model, IC2Model):
+            fts[field] = leg_model
+            continue
+        windows = compute_smooth2_ic_window(leg_model, kernel, terms=('ft',), shotnoise=with_noise, batch_size=kernel_batch_size, mpicomm=mpicomm)
+        fts[field] = windows['ft']
+        if with_noise:
+            # N, relative to the reference of the measurement, which has alpha: minus the shot noise of the model of alpha alone, on one theory
+            # band (its shot noise does not depend on the theory)
+            noise = windows['ft', 'shotnoise']
+            if leg_model.gic:
+                reference = IC2Model(leg_model.geometry, [], norm=leg_model.norm, lmax=leg_model.lmax, gic=True, deconvolve=leg_model.deconvolve,
+                                     qmax=leg_model.qmax, ds=leg_model.ds, splits=leg_model.splits, iter=leg_model.iter, lexact=leg_model.lexact,
+                                     mpicomm=leg_model.mpicomm, cache=leg_model.cache)
+                qband = _get_theory_bands(kernel.theory)[0][:1]
+                theory = Mesh2SpectrumPoles([Mesh2SpectrumPole(k=np.mean(qband, axis=-1), k_edges=qband, num_raw=np.zeros(1), ell=0)])
+                band = WindowMatrix(observable=kernel.observable, theory=theory, value=np.zeros((kernel.observable.size, 1)))
+                noise = noise - compute_smooth2_ic_window(reference, band, terms=('ft',), shotnoise=True, batch_size=kernel_batch_size, mpicomm=mpicomm)['ft', 'shotnoise']
+            shotnoise = fts[field].observable.clone(value=np.ravel(noise))
+    fts = [fts[field] for field in fields]
+    if scoccimarro:
+        return _compute_smooth3_ic_window_scoccimarro(fts, fields, window, edgesin, modulation=modulation, shotnoise=shotnoise, pin=pin,
+                                                      nmu=nmu, npsi=npsi, nx=nx, batch_size=batch_size)
+    return _compute_smooth3_ic_window_sugiyama(fts, fields, window, fieldsin=fieldsin, closure_kernel=closure_kernel,
+                                               modulation=modulation, closure_modulation=closure_modulation, shotnoise=shotnoise,
+                                               closure_shotnoise=closure_shotnoise, qsplit=qsplit, pin=pin, nmu=nmu, nc=nc, npsi=npsi, nx=nx,
+                                               batch_size=batch_size)
+
+
+def _compute_smooth3_ic_window_sugiyama(fts, fields, window, fieldsin=None, closure_kernel=None, modulation=None,
+                                        closure_modulation=None, shotnoise=None, closure_shotnoise=None, qsplit=0.02, pin=None, nmu=16, nc=64, npsi=16,
+                                        nx=6, batch_size=8):
+    r"""
+    :func:`compute_smooth3_ic_window` in the Sugiyama basis. ``fts`` holds the window of :math:`P^{\rm ft}` of each leg, ``fields`` its field.
+    It returns the dictionary of :func:`compute_smooth3_ic_window`.
+    """
+    crossed = len(set(fields)) > 1
+    # The binned legs of another field than the closure leg: the triangles where the closure leg takes the place of such a leg (exchanged_leg) need the
+    # theory with that leg and the closure leg swapped, read from fieldsin, or computed from the theory of fields by get_exchange if the closure leg has
+    # the field of the other binned leg
+    exchanged = [exchanged_leg for exchanged_leg in range(2) if fields[exchanged_leg] != fields[2]]
+    swapped_fields = {}  # the fields of the legs of these theories, for each leg of exchanged
+    for exchanged_leg in exchanged:
+        order = [0, 1, 2]
+        order[exchanged_leg], order[2] = 2, exchanged_leg
+        swapped_fields[exchanged_leg] = tuple(fields[leg] for leg in order)
+    if fieldsin is None: fieldsin = [fields] + list(swapped_fields.values())
+    fieldsin = [tuple(fieldin) for fieldin in fieldsin]
+    if fields not in fieldsin: raise ValueError(f'fieldsin must hold the fields of the legs, {fields}')
+    unused = [fieldin for fieldin in fieldsin if fieldin != fields and fieldin not in swapped_fields.values()]
+    if unused: raise ValueError(f'fieldsin: the removal does not read the theories {unused} (fields {fields})')
+    swapped_fields = {exchanged_leg: fieldin for exchanged_leg, fieldin in swapped_fields.items() if fieldin in fieldsin}
+    if fields[2] not in fields[:2] and len(swapped_fields) < len(exchanged):
+        raise NotImplementedError(f'B^{{AAB}}, B^{{ABC}}: the closure leg has a field of its own, the theory multipoles of {fields} do not describe the triangles '
+                                  'where it is replaced by small q, so that the theory is required in the other orders of the legs (fieldsin)')
     # the closure leg: composed with the window (in D^BB, D^BP, D^BN) for k3 >= qsplit, and below qsplit too unless its exact term is given
-    if window is not None:  # the theory grid and multipoles of the window (all its theory multipoles on the same grid)
-        pole = next(iter(window.theory))
-        kin_window, ells_window = np.asarray(pole.coords('k')), [tuple(int(l) for l in ell) for ell in window.theory.ells]
-        if not all(np.shape(other.coords('k')) == kin_window.shape and np.allclose(other.coords('k'), kin_window) for other in window.theory):
-            raise ValueError('the theory multipoles of window must share their grid')
-        if kin is not None and not (np.shape(kin) == kin_window.shape and np.allclose(kin, kin_window)): raise ValueError('kin differs from the theory grid of window')
-        if ells is not None and [tuple(ell) for ell in ells] != ells_window: raise ValueError('ells differs from the theory multipoles of window')
-        kin, ells = kin_window, ells_window
-    if ells is None: ells = [(0, 0, 0), (0, 2, 2), (1, 1, 0), (1, 1, 2), (2, 2, 0), (2, 2, 2)]
-    ells = [tuple(ell) for ell in ells]
-    ellsin = ells if ellsin is None else [tuple(ell) for ell in ellsin]
+    # the theory grid and multipoles of the window (all its theory multipoles on the same grid): the theory of the output
+    pole = next(iter(window.theory))
+    kin, ells = np.asarray(pole.coords('k')), [tuple(map(int, ell)) for ell in window.theory.ells]
+    if not all(np.shape(other.coords('k')) == kin.shape and np.allclose(other.coords('k'), kin) for other in window.theory):
+        raise ValueError('the theory multipoles of window must share their grid')
+    ellsin = ells
     # The theory grid: npoint points (k1', k2'), all pairs of the nodes k1n (n1 values) and k2n (n2 values); i1, i2 the node indices of each
     # point, index[i1, i2] the point at given nodes
-    kin = np.asarray(kin, dtype='f8')
     npoint = len(kin)
     k1n, i1 = np.unique(kin[:, 0], return_inverse=True)
     k2n, i2 = np.unique(kin[:, 1], return_inverse=True)
     index = np.full((k1n.size, k2n.size), -1)
     index[i1, i2] = np.arange(npoint)
-    if np.any(index < 0): raise ValueError('kin must hold all pairs of the k1\' and k2\' nodes')
-    if pin is None:  # the grid of the theory power spectrum of D^BP, D^BN: default its multipoles 0, 2, 4 at the k1' nodes
-        pin = ObservableTree([Mesh2SpectrumPole(k=k1n, k_edges=np.column_stack([k1n - 1e-8, k1n + 1e-8]), num_raw=np.zeros(k1n.size)) for _ in range(3)], ells=[0, 2, 4])
-    # the ordered pairs of legs (l, i), l != i; the theory P of each pair (one pin for all, or one per pair), the distinct ones once each
-    pairs = [(l, i) for l in range(3) for i in range(3) if l != i]
-
-    def as_pairs(value, name):  # {(l, i): value} for the six ordered pairs of legs
-        if not isinstance(value, dict): return {pair: value for pair in pairs}
-        missing = [pair for pair in pairs if pair not in value]
-        if missing: raise ValueError(f'{name}: the ordered pairs of legs {missing} are missing')
-        return {pair: value[pair] for pair in pairs}
-
-    pin_pairs = as_pairs(pin, 'pin')
-    pins = list({id(value): value for value in pin_pairs.values()}.values())  # distinct, in the order of the pairs
-    pin_index = {pair: [id(value) for value in pins].index(id(value)) for pair, value in pin_pairs.items()}
-    pin_grids = [tuple(_spectrum_poles(value, 'pin')[:2]) for value in pins]  # (k, multipoles) of each
+    if np.any(index < 0): raise ValueError('the theory grid of window must hold all pairs of the k1\' and k2\' nodes')
+    # the terms of the D^BP form: D^BP, Eq. 149 [eq:ric_bispectrum_eta], and D^BN, Eq. 150 [eq:ric_bispectrum_shotnoise]; pin defaults to the k1' nodes
+    _, pin_keys, pins, pin_index, pin_grids, power_terms = _get_smooth3_BP_terms(k1n, fields, pin=pin, modulation=modulation, shotnoise=shotnoise)
     # multipoles (l2, l1, L) not given are those of (l1, l2, L) at (k2', k1'), B being symmetric in its two legs (as in the geometry window)
     # ellsfull: the theory multipoles the integrand needs, ellsin and these swapped ones; source[f] = (index in ellsin, swapped or not)
     ellsfull, source = list(ellsin), [(ill, False) for ill in range(len(ellsin))]
@@ -2886,8 +3353,8 @@ def compute_smooth3_ic_window(ft: WindowMatrix | tuple, window: WindowMatrix=Non
         if ell[0] != ell[1] and (ell[1], ell[0], ell[2]) not in ellsin:
             ellsfull.append((ell[1], ell[0], ell[2]))
             source.append((ill, True))
-    if len(ellsfull) > len(ellsin) and fts[0] is not fts[1]:
-        raise ValueError(f'legs 1 and 2 of different tracers: B is not symmetric in its two legs, give the multipoles {ellsfull[len(ellsin):]} in ellsin')
+    if len(ellsfull) > len(ellsin) and fields[0] != fields[1]:
+        raise ValueError(f'legs 1 and 2 of different fields: B is not symmetric in its two legs, compute the geometry window with the theory multipoles {ellsfull[len(ellsin):]}')
     if len(ellsfull) > len(ellsin) and not (k1n.size == k2n.size and np.allclose(k1n, k2n)):
         raise ValueError('the k1\' and k2\' nodes must be the same to take the multipoles (l2, l1, L) from (l1, l2, L)')
 
@@ -2931,27 +3398,7 @@ def compute_smooth3_ic_window(ft: WindowMatrix | tuple, window: WindowMatrix=Non
     # removal kernel, Eq. 142 [eq:ric_tau_kernel]: -P^ft(k, mu) = int dq dmu' / 2 tau(k, mu; q, mu') P^th(q, mu'), i.e. tau the window of -P^ft with
     # the Legendre factors, Eq. 145 [eq:ric_tau_matrix]: tau(k, mu; q_b, mu'_j) = sum_l L_l(mu) T[k, l, b, j], the Gauss-Legendre weights of mu'_j included (P^ft for all legs;
     # the line of sight on the removed field, P^tf, differs by 0.3%)
-    kft, ellsft, _ = _spectrum_poles(fts[0].observable, 'ft (observable)')  # k and multipoles l of W^ft
-    ellsq = [int(ell) for ell in fts[0].theory.ells]  # its theory multipoles l', on the bands in q (the same for all, checked)
-    qedges, qcoords = np.asarray(next(iter(fts[0].theory)).edges('k')), np.asarray(next(iter(fts[0].theory)).coords('k'))
-    band = np.diff(qedges, axis=-1)[:, 0] > 0.  # non-empty bands
-    qmid = jnp.asarray(qcoords[band])  # band coordinates q_b
-    mup, wmup = np.polynomial.legendre.leggauss(nx)  # mu'_j and their Gauss-Legendre weights
-    taus = {}  # the kernel of each distinct window of the legs
-    for leg_ft in fts:
-        if id(leg_ft) in taus: continue
-        leg_kft, leg_ellsft, _ = _spectrum_poles(leg_ft.observable, 'ft (observable)')
-        if not (leg_kft.shape == kft.shape and np.allclose(leg_kft, kft) and list(leg_ellsft) == list(ellsft) and [int(ell) for ell in leg_ft.theory.ells] == ellsq):
-            raise ValueError('the windows ft of the legs must share their k, multipoles and theory multipoles')
-        if not all(np.shape(pole.edges('k')) == qedges.shape and np.allclose(pole.edges('k'), qedges) for pole in leg_ft.theory):
-            raise ValueError('the theory multipoles of ft must share their bands')
-        wft = np.asarray(leg_ft.value()).reshape(len(ellsft), kft.size, len(ellsq), len(qedges))
-        # tau(k, mu; q_b, mu'_j) = sum_l L_l(mu) tau[k, l, b, j], (nk, nl, nb, nx), with (2l' + 1) L_l'(mu'_j) w_j / 2
-        taus[id(leg_ft)] = jnp.asarray(-np.einsum('lkpb,pj->klbj', wft[..., band], np.asarray(_legendre(ellsq, mup)) * (2 * np.array(ellsq) + 1)[:, None] * wmup / 2.))
-    leg_taus = [taus[id(leg_ft)] for leg_ft in fts]
-
-    def tau_at(k, leg):  # tau of leg at the wavenumbers k (k.size, nl, nb, nx), linear within the table, its first value below it, zero above
-        return jnp.tensordot(matrix_linear_interp(k, kft), leg_taus[leg], axes=1)
+    ellsft, qmid, mup, tau_at = _get_smooth3_removal_kernel(fts, nx=nx)
 
     def rotate(leg):  # unit vectors at angle arccos(mu'_j) to the line of sight, in the plane of the leg and the line of sight: (ndir, nx, 3)
         perp = leg.at[..., 2].set(0.)
@@ -2960,159 +3407,412 @@ def compute_smooth3_ic_window(ft: WindowMatrix | tuple, window: WindowMatrix=Non
         return np.sqrt(1. - mup**2)[None, :, None] * ehat[:, None, :] + mup[None, :, None] * zhat
 
     # Eq. 144 [eq:ric_bispectrum_rem]: sum_i < w int dq dmu' / 2 tau(k_i, mu_i; q, mu') B^th |_{k_i -> q} >, q in the plane of k_i and the line of
-    # sight (tau being averaged over azimuths), the theory B from its multipoles, B = sum_ell B_ell(k1', k2') S_ell, interpolated on the nodes. Legs 1
-    # and 2: the replaced leg q is on a grid axis and its direction does not depend on (k1, k2): the sum over directions is done once
+    # sight (tau being averaged over azimuths), the theory B from its multipoles, B = sum_ell B_ell(k1', k2') S_ell, interpolated on the nodes
     nell, nellin, nellfull, grid = len(ells), len(ellsin), len(ellsfull), (nmu, nc, npsi)
-    # leg 1 replaced by q: for output multipole e, kernel multipole l, theory multipole m and mu'_j, the sum over directions of
-    # Sw_e L_l(mu1) S_m(q^, k2^), q^ the rotated k1^: (nell, nl, nellfull, nx); proj2 the same for leg 2
-    proj1 = jnp.einsum('ed,ld,mdj->elmj', Sw, _legendre(ellsft, khat1[:, 2]), sugiyama(ellsfull, rotate(khat1), khat2[:, None, :]))
-    proj2 = jnp.einsum('ed,ld,mdj->elmj', Sw, _legendre(ellsft, khat2[:, 2]), sugiyama(ellsfull, khat1[:, None, :], rotate(khat2)))
-    k1n, k2n, c12_nodes = jnp.asarray(k1n), jnp.asarray(k2n), jnp.asarray(c12_nodes)
-    qmid_on_k1n, qmid_on_k2n = matrix_linear_interp(qmid, k1n), matrix_linear_interp(qmid, k2n)  # band centres on the nodes, (nb, n1), (nb, n2)
-    if float(qmid[0]) < float(k1n[0]):
-        logger.warning(f'the bands of q below the first theory node k = {float(k1n[0]):.4f} take the theory at that node')
-    # the terms of the D^BP form, sum over legs i of P^eta(k_i, mu_i) [P(k_j) + P(k_l)]: name, k, multipoles, values (nell_eta, nk), whether
-    # the closure leg below qsplit is left to its exact term
-    # each: name, {(l, i): (k, multipoles, values (nell_eta, nk))} the function carried by leg i for the weights of leg l, and whether the
-    # closure leg below qsplit is left to its exact term
-    etas = []
+    nodes = [jnp.asarray(k1n), jnp.asarray(k2n)]
+    qmid_on_nodes = [matrix_linear_interp(qmid, node) for node in nodes]  # band centres on the k1' and k2' nodes, (nb, n1), (nb, n2)
+    c12_nodes = jnp.asarray(c12_nodes)
+    # A triangle is known by the replaced leg and the kept one. When a binned leg absorbs the change, they are the closure leg and the other binned leg,
+    # and the theory is read with the closure leg in place of the absorbing leg, which requires the same field. Otherwise, it is read from the
+    # multipoles of B with the absorbing leg and leg 2 swapped, given (fieldsin) or computed by get_exchange from those of the theory
 
-    def eta_pairs(value, name, sign=1.):
-        out, done = {}, {}
-        for pair, term in as_pairs(value, name).items():
-            if id(term) not in done:
-                kmod, ellseta, values = _spectrum_poles(term, name)
-                done[id(term)] = (jnp.asarray(kmod), ellseta, sign * jnp.asarray(values))
-            out[pair] = done[id(term)]
-        return out
+    def fold(matrix):  # sum the theory multipoles ellsfull (axis 1) into ellsin, the swapped ones being transposed back
+        toret = jnp.zeros((matrix.shape[0], nellin, k1n.size, k2n.size))
+        for ifull, (ill, swapped) in enumerate(source):
+            toret = toret.at[:, ill].add(jnp.swapaxes(matrix[:, ifull], -1, -2) if swapped else matrix[:, ifull])
+        return toret
 
-    if modulation is not None:  # D^BP, Eq. 149 [eq:ric_bispectrum_eta]; its closure leg below qsplit is C^BP with closure_modulation
-        etas.append(('DBP', eta_pairs(modulation, 'modulation'), closure_modulation is not None))
-    if shotnoise is not None:  # D^BN, Eq. 150 [eq:ric_bispectrum_shotnoise], P^eta -> -N; its closure leg below qsplit is C^BN with closure_shotnoise
-        etas.append(('DBN', eta_pairs(shotnoise, 'shotnoise', sign=-1.), closure_shotnoise is not None))
-    pin_grids = [(jnp.asarray(kpin), ellspin) for kpin, ellspin in pin_grids]
+    if qmid[0] < k1n[0]:
+        logger.warning(f'the bands of q below the first theory node k = {k1n[0]:.4f} take the theory at that node')
+    # each term of the D^BP form: name, the function carried by each leg, and whether the closure leg below qsplit is left to its exact term,
+    # C^BP with closure_modulation, C^BN with closure_shotnoise
+    exact = {'DBP': closure_modulation is not None, 'DBN': closure_shotnoise is not None}
+    etas = [(name, term, exact[name]) for name, term in power_terms.items()]
 
-    def one_point(inodes):
-        # The entries of one grid point (k1', k2') = (k1n[inodes[0]], k2n[inodes[1]]) of D^BB: row, on the theory points (any k1' node, this
-        # k2'), and col, on (this k1', any k2' node), each (nell, nellfull, n_nodes); and of D^BP, bp (nell, len(ellspin), nkp)
-        k1, k2 = k1n[inodes[0]], k2n[inodes[1]]
+    def one_point(k1, k2):
+        # The entries of one grid point (k1', k2'): of D^BB, on all the theory points, (nell, nellin, n1, n2), then on the multipoles of the theory with
+        # the closure leg in place of each leg of exchanged, (nell, nellfull, n1, n2); and of each term of the D^BP form, one block (nell, len(ellspin), nkp)
+        # per distinct theory P
         kvec3 = -(k1 * khat1 + k2 * khat2)  # third leg, closing the triangle, for each direction (ndir, 3)
         knorm3 = jnp.sqrt(jnp.sum(kvec3**2, axis=-1))
-        mu3 = kvec3[:, 2] / jnp.maximum(knorm3, 1e-10)  # its cosine to the line of sight
-        knorm3_c12 = jnp.sqrt(k1**2 + k2**2 + 2. * k1 * k2 * c12_nodes)  # its norm, a function of c12 only, (nc,)
-        # first leg replaced: B(q, k2), nodes (., k2); second: B(k1, q), nodes (k1, .)
-        row = jnp.einsum('elmj,lbj->emb', proj1, tau_at(k1, 0)[0]) @ qmid_on_k1n  # (nell, nellfull, n1)
-        col = jnp.einsum('elmj,lbj->emb', proj2, tau_at(k2, 1)[0]) @ qmid_on_k2n  # (nell, nellfull, n2)
-        # third leg replaced (Eq. 143 [eq:bispectrum_rem]: "one side absorbs the change, averaged over the two choices"): the triangles {q, k2, -(q +
-        # k2)} and {k1, q, -(k1 + q)}, half each, taken as the pairs (q, k2) and (k1, q), so that q, small where the kernel is largest, is a grid
-        # magnitude (as the pairs (-(q + k2), k2), (k1, -(k1 + q)), the multipoles converge slowly: the squeezed triangle is then in the opening
-        # angle). The kernel at k3 is taken per c12.
-        qhat3 = rotate(kvec3)  # directions of q replacing the third leg, (ndir, nx, 3)
-        Sw_legendre3 = (Sw[:, None] * _legendre(ellsft, mu3)[None]).reshape((nell, len(ellsft)) + grid)  # Sw_e L_l(mu3), (e, l, mu1, c12, psi)
-        tau3 = 0.5 * tau_at(knorm3_c12, 2)  # the kernel at the third leg, half for each of the two choices, (nc, nl, nb, nx)
-        if closure_kernel is not None: tau3 = tau3 * (knorm3_c12 >= qsplit)[:, None, None, None]  # below qsplit: C^BB instead (Eq. 154)
-        # the triangle read as (q, k2), on the k1' axis (added to row), then as (k1, q), on the k2' axis (added to col)
-        for sugiyama3, qmid_on_nodes, on_k1n in [(sugiyama(ellsfull, qhat3, khat2[:, None, :]), qmid_on_k1n, True),
-                                                 (sugiyama(ellsfull, khat1[:, None, :], qhat3), qmid_on_k2n, False)]:
-            # sum over mu1 and psi at each c12 (the kernel depends on c12 through k3), then contracted with the kernel and put on the nodes
-            proj3 = jnp.einsum('elacp,macpj->celmj', Sw_legendre3, sugiyama3.reshape((nellfull,) + grid + (nx,)))
-            entries = jnp.einsum('celmj,clbj->emb', proj3, tau3) @ qmid_on_nodes
-            if on_k1n: row = row + entries
-            else: col = col + entries
-        if not etas: return row, col
+        khats = [khat1, khat2, kvec3 / jnp.maximum(knorm3, 1e-10)[:, None]]
+        # the three legs: cosines to the line of sight, norms per direction, and norms per c12 (that of the third leg depends on c12 only)
+        mus = [khat[:, 2] for khat in khats]
+        knorms = [k1, k2, knorm3]
+        knorms_c12 = [jnp.broadcast_to(k1, c12_nodes.shape), jnp.broadcast_to(k2, c12_nodes.shape), jnp.sqrt(k1**2 + k2**2 + 2. * k1 * k2 * c12_nodes)]
+        dbbs = [0.] * (1 + len(exchanged))
+        for i in range(3):
+            # leg i replaced by q (Eq. 143 [eq:bispectrum_rem]), one of the two others being kept and the last one absorbing the change, half each. The
+            # triangle is read as the pair of q and the kept leg, so that q, small where the kernel is largest, is a grid magnitude (as a pair with the
+            # leg absorbing the change, the multipoles converge slowly: the squeezed triangle is then in the opening angle)
+            qhat = rotate(khats[i])  # directions of q, (ndir, nx, 3)
+            Sw_legendre = (Sw[:, None] * _legendre(ellsft, mus[i])[None]).reshape((nell, len(ellsft)) + grid)  # Sw_e L_l(mu_i), (e, l, mu1, c12, psi)
+            tau = tau_at(knorms_c12[i], i)  # the kernel at leg i, (nc, nl, nb, nx)
+            if i == 2 and closure_kernel is not None: tau = tau * (knorms_c12[i] >= qsplit)[:, None, None, None]  # below qsplit: C^BB instead (Eq. 154)
+            for j in range(3):  # leg j is kept
+                if j == i: continue
+                absorbing = 3 - i - j  # the leg absorbing the change
+                iq = i if i < 2 else absorbing  # the axis of q: that of the binned leg it replaces, or that of the absorbing leg for the closure leg; the kept leg is on the other one
+                share = jnp.full(c12_nodes.shape, 0.5)
+                if i < 2:  # where the third leg is above the theory nodes, the other binned leg is kept, with all the weight
+                    within = knorms_c12[2] <= nodes[1 - i][-1]
+                    share = jnp.where(within, 0.5, 0. if j == 2 else 1.)
+                legs = (qhat, khats[j][:, None, :])
+                angular = sugiyama(ellsfull, *(legs if iq == 0 else legs[::-1])).reshape((nellfull,) + grid + (nx,))
+                # sum over mu1 and psi at each c12 (the norms depend on c12 only), then contracted with the kernel and put on the nodes
+                proj = jnp.einsum('elacp,macpj->celmj', Sw_legendre, angular)
+                entries = jnp.einsum('celmj,clbj->cemb', proj, tau * share[:, None, None, None]) @ qmid_on_nodes[iq]
+                kept_on_nodes = matrix_linear_interp(knorms_c12[j], nodes[1 - iq])  # (nc, number of nodes)
+                itheory = 1 + exchanged.index(absorbing) if absorbing in exchanged else 0
+                dbbs[itheory] += jnp.einsum('cemq,ck->emqk' if iq == 0 else 'cemq,ck->emkq', entries, kept_on_nodes)
+        dbbs[0] = fold(dbbs[0])
         # modulation, Eq. 149 [eq:ric_bispectrum_eta]: sum_j < w P^eta(k_j, mu_j) [P^th(k_i, mu_i) + P^th(k_l, mu_l)] > (Eq. 148 [eq:bispectrum_eta],
         # the Gaussian four-point term of the weights 1 + eta), P^eta = tau^eta * P^th at the fiducial theory (Eq. 147 [eq:ric_eta_kernel]), the
         # theory P interpolated on the nodes kpin; the shot noise of the removal has the same form
-        # the three legs: norms per direction, norms per c12 and cosines to the line of sight
-        knorms = [k1, k2, knorm3]
-        knorms_c12 = [jnp.broadcast_to(k1, c12_nodes.shape), jnp.broadcast_to(k2, c12_nodes.shape), knorm3_c12]
-        mus = [khat1[:, 2], khat2[:, 2], mu3]
         bps = []
         for _, peta_pairs, cut3 in etas:
             bp = [0.] * len(pin_grids)  # one block per distinct theory P
             for i in range(3):  # leg i carries P^eta
                 for j in range(3):  # leg j carries P
                     if j == i: continue
-                    l = 3 - i - j  # the leg of the weights: P^{eta_l X_i}(k_i) P^{X_l X_j}(k_j); one tracer: P^eta(k_i) P(k_j)
-                    kmod, ellseta, peta = peta_pairs[l, i]
+                    weighted = 3 - i - j  # the leg of the weights, for P^{eta_weighted X_i}(k_i) P^{X_weighted X_j}(k_j), P^eta(k_i) P(k_j) for one field
+                    kmod, ellseta, peta = peta_pairs[weighted, i]
                     # P^eta(k_i, mu_i), from its multipoles, its first value below kmod, zero above
                     peta_i = jnp.sum((matrix_linear_interp(knorms[i], kmod) @ peta.T).T * _legendre(ellseta, mus[i]), axis=0)
                     if i == 2 and cut3: peta_i = peta_i * (knorms[2] >= qsplit)  # the closure leg below qsplit: C^BP or C^BN instead (Eq. 154)
-                    ipin = pin_index[l, j]
+                    ipin = pin_index[weighted, j]
                     kpin, ellspin = pin_grids[ipin]
                     # multipole e of P^eta(k_i, mu_i) L_l'(mu_j), per c12 (summed over mu1 and psi: the third leg's norm depends on c12 only),
                     # (nell, len(ellspin), nc); P_l'(k_j) interpolated on the nodes kpin
                     proj = (Sw[:, None] * (peta_i * _legendre(ellspin, mus[j]))[None]).reshape((nell, len(ellspin)) + grid).sum(axis=(-3, -1))
                     bp[ipin] = bp[ipin] + jnp.einsum('epc,cn->epn', proj, matrix_linear_interp(knorms_c12[j], kpin))
-            bps.append(tuple(bp))
-        return row, col, tuple(bps)
+            bps.append(bp)
+        return dbbs, bps
 
+    def get_exchange(exchanged_leg):
+        # The multipoles ellsfull, at one grid point (k1', k2'), of B with the closure leg in place of exchanged_leg, from those of the theory: the function
+        # of (k1', k2') returning the matrix (nellfull, nellin, n1, n2). exchanged_leg closes the triangle. The two others have the same field, and the smaller one is
+        # taken as the other leg of the pair, as the multipoles converge fast then
+        projection = sugiyama(ellsfull, khat1, khat2) * wdir / jnp.asarray(_sugiyama_norm(ellsfull))[:, None]
+
+        def one_point(k1, k2):
+            knorms, khats = [k1, k2], [khat1, khat2]
+            kvec3 = -(k1 * khat1 + k2 * khat2)
+            khat3 = kvec3 / jnp.maximum(jnp.linalg.norm(kvec3, axis=-1, keepdims=True), 1e-10)
+            # exchanged_leg above the theory nodes takes the theory at the last one
+            knorm3_on_nodes = matrix_linear_interp(jnp.minimum(jnp.sqrt(k1**2 + k2**2 + 2. * k1 * k2 * c12_nodes), nodes[exchanged_leg][-1]), nodes[exchanged_leg])
+            smaller = knorms[exchanged_leg] < knorms[1 - exchanged_leg]
+            other_on_nodes = matrix_linear_interp(jnp.where(smaller, knorms[exchanged_leg], knorms[1 - exchanged_leg]), nodes[1 - exchanged_leg])[0]
+            legs = [jnp.where(smaller, khats[exchanged_leg], khats[1 - exchanged_leg])] * 2
+            legs[exchanged_leg] = khat3
+            # sum over mu1 and psi at each c12, on which only the norm of exchanged_leg depends
+            proj = jnp.einsum('eacp,macp->emc', projection.reshape((nellfull,) + grid), sugiyama(ellsfull, *legs).reshape((nellfull,) + grid))
+            entries = jnp.einsum('emc,ck->emk', proj, knorm3_on_nodes)
+            return fold(jnp.einsum('emk,q->emkq' if exchanged_leg == 0 else 'emk,q->emqk', entries, other_on_nodes))
+
+        return one_point
+
+    @jax.jit
+    def add_batch(totals, knorms, wgeo):  # wgeo: the geometry window on the points of the batch, (nobs, nell, batch_size)
+        dbbs, bps = jax.vmap(one_point)(*knorms.T)
+        return [total + jnp.tensordot(wgeo, jnp.moveaxis(dbb, 0, 1), axes=2) for total, dbb in zip(totals, dbbs)], bps
+
+    # Eqs. 141 [eq:ric_bispectrum_window] and 154 [eq:ric_bispectrum_full], W^BB = W^geo D^BB (+ C^BB below): summed over the grid points batch by batch, as
+    # D^BB is dense, too large to be stored for a production grid
     t0 = time.time()
-    # all grid points: res = (row, col[, bp]), each with a leading axis npoint (lax.map compiles one_point)
-    res = jax.lax.map(one_point, jnp.asarray(np.column_stack([i1, i2])), batch_size=batch_size)
-    res = jax.block_until_ready(res)
+    wgeo = np.asarray(window.value()).reshape(-1, nell, npoint)
+    totals, res = [jnp.zeros((len(wgeo), n, k1n.size, k2n.size)) for n in [nellin] + [nellfull] * len(exchanged)], []
+    for start in range(0, npoint, batch_size):
+        # the last batch is filled with points of zero weight, such that the function is compiled once
+        points = np.arange(start, start + batch_size)
+        totals, bps = add_batch(totals, jnp.asarray(kin[np.minimum(points, npoint - 1)]), jnp.asarray(wgeo[..., np.minimum(points, npoint - 1)] * (points < npoint)))
+        res.append(jax.tree.map(lambda block: np.asarray(block)[:npoint - start], bps))
+    res = jax.tree.map(lambda *blocks: np.concatenate(blocks), *res)  # each block of the terms of the D^BP form, (npoint, nell, len(ellspin), nkp)
+    total, swapped_totals = totals[0], {}
+    for exchanged_leg, weights in zip(exchanged, totals[1:]):  # from the multipoles with the closure leg in place of exchanged_leg to those of the theory
+        if exchanged_leg in swapped_fields:  # the theory with exchanged_leg and leg 2 swapped is given, of the fields in that order
+            swapped_totals[swapped_fields[exchanged_leg]] = weights
+            continue
+        exchange = get_exchange(exchanged_leg)
+
+        @jax.jit
+        def add_exchange(total, knorms, weights):
+            return total + jnp.tensordot(weights, jnp.moveaxis(jax.vmap(exchange)(*knorms.T), 0, 1), axes=2)
+
+        for start in range(0, npoint, batch_size):
+            points = np.minimum(np.arange(start, start + batch_size), npoint - 1)
+            total = add_exchange(total, jnp.asarray(kin[points]), weights[:, :, i1[points], i2[points]] * (np.arange(start, start + batch_size) < npoint))
+
+    def to_points(matrix):  # (nobs, nmultipole, n1, n2) on the nodes to (nobs, nmultipole * npoint) on the theory points
+        value = np.zeros(matrix.shape[:2] + (npoint,))
+        value[..., index.ravel()] = np.asarray(matrix).reshape(matrix.shape[:2] + (-1,))
+        return value.reshape(len(matrix), -1)
+
+    value = to_points(total)
+    # a cross bispectrum: one block per theory of fieldsin, in its order
+    if crossed: value = {fieldin: value if fieldin == fields else to_points(swapped_totals[fieldin]) for fieldin in fieldsin}
     logger.info(f'{npoint} grid points in {time.time() - t0:.1f} s (including compilation)')
-
-    # D^BB in CSR: each row (ell, point) holds, for each theory multipole, the points of the same k2' node (first leg replaced), then
-    # of the same k1' node (second), or the transposed points; the point itself appears more than once (summed in products)
-    t0 = time.time()
-    import scipy.sparse
-    src, transposed = np.array([s for s, _ in source]), np.array([t for _, t in source])[None, :, None]  # source of each multipole of ellsfull
-    # theory point of each entry: for each output point and multipole of ellsfull, the n1 points of its row then the n2 of its column (with
-    # (k1', k2') swapped for the swapped multipoles), (npoint, nellfull, n1 + n2)
-    cols = np.concatenate([np.where(transposed, index[i2, :][:, None, :], index[:, i2].T[:, None, :]),
-                           np.where(transposed, index[:, i1].T[:, None, :], index[i1, :][:, None, :])], axis=-1)
-    nrow = nellfull * cols.shape[-1]  # entries per row of D^BB
-    itype = 'i4' if nell * npoint * nrow < 2**31 - 1 else 'i8'
-    cols = (cols + src[None, :, None] * npoint).astype(itype)  # column of D^BB: (theory multipole in ellsin, point)
-    data = np.concatenate([np.asarray(res[0]), np.asarray(res[1])], axis=-1)  # the values, (npoint, nell, nellfull, n1 + n2)
-    DBB = scipy.sparse.csr_matrix((np.transpose(data, (1, 0, 2, 3)).ravel(), np.broadcast_to(cols, (nell,) + cols.shape).ravel(),
-                                   np.arange(nell * npoint + 1, dtype=itype) * nrow), shape=(nell * npoint, nellin * npoint))
-    out = {'DBB': DBB}
-    # the pairs of legs of each distinct theory P: the keys of the outputs of a cross bispectrum
-    pin_keys = [tuple(pair for pair in pairs if pin_index[pair] == ipin) for ipin in range(len(pins))]
+    out, dbps = {}, {}
     for ieta, (name, *_) in enumerate(etas):
         # (ell, point), (ell', node) for each distinct theory P
-        blocks = [np.transpose(np.asarray(res[2][ieta][ipin]), (1, 0, 2, 3)).reshape(nell * npoint, -1) for ipin in range(len(pins))]
-        out[name] = blocks[0] if not isinstance(pin, dict) else dict(zip(pin_keys, blocks))
-    logger.info(f'D^BB with {DBB.nnz} entries assembled in {time.time() - t0:.1f} s')
-    if window is None: return out
+        blocks = [np.transpose(res[ieta][ipin], (1, 0, 2, 3)).reshape(nell * npoint, -1) for ipin in range(len(pins))]
+        dbps[name] = blocks[0] if pin_keys is None else dict(zip(pin_keys, blocks))
 
-    # Eqs. 141 [eq:ric_bispectrum_window] and 154 [eq:ric_bispectrum_full], W^BB = W^geo D^BB (+ C^BB below), on the device, on the grid of
-    # points: sum over the output multipoles and the points sharing the k2' (k1') node
     t0 = time.time()
-    wgeo = jnp.asarray(np.asarray(window.value()).reshape(-1, nell, npoint)[..., index])  # the geometry window on the grid, (nobs, nell, n1, n2)
-    wgeo_row = jnp.einsum('oeab,abefn->ofnb', wgeo, res[0][index])  # (nobs, nellfull, n1, n2): theory points (node, k2' node of the row)
-    wgeo_col = jnp.einsum('oeab,abefn->ofan', wgeo, res[1][index])  # (nobs, nellfull, n1, n2): theory points (k1' node of the row, node)
-    # summed into the theory multipoles ellsin, the swapped ones transposed back, (nobs, nellin, n1, n2)
-    wgeo_dbb = jnp.zeros((wgeo.shape[0], nellin) + index.shape)
-    for ifull, (ill, swapped) in enumerate(source):
-        tmp = wgeo_row[:, ifull] + wgeo_col[:, ifull]
-        wgeo_dbb = wgeo_dbb.at[:, ill].add(jnp.swapaxes(tmp, -1, -2) if swapped else tmp)
-    value = np.zeros((wgeo.shape[0], nellin, npoint))
-    value[..., index.ravel()] = np.asarray(wgeo_dbb).reshape(wgeo.shape[0], nellin, -1)
     theory = window.theory
-    if ellsin != ells:
-        theory = ObservableTree([pole] * nellin, ells=ellsin)
-    out['BB'] = WindowMatrix(observable=window.observable, theory=theory, value=value.reshape(wgeo.shape[0], -1))
+    if crossed:  # the theories in the other orders of the legs take ellsfull, not being symmetric in their two legs
+        swapped = ObservableTree([pole] * nellfull, ells=ellsfull)
+        out['BB'] = {fieldin: WindowMatrix(observable=window.observable, theory=theory if fieldin == fields else swapped, value=block) for fieldin, block in value.items()}
+    else:
+        out['BB'] = WindowMatrix(observable=window.observable, theory=theory, value=value)
     for name, *_ in etas:  # the theory power spectrum on the grid of pin (of each distinct pin of a cross bispectrum)
-        if isinstance(pin, dict):
-            out[name[1:]] = {key: WindowMatrix(observable=window.observable, theory=pins[ipin], value=np.asarray(window.value()) @ out[name][key])
+        if pin_keys is not None:
+            out[name[1:]] = {key: WindowMatrix(observable=window.observable, theory=pins[ipin], value=window.value() @ dbps[name][key])
                              for ipin, key in enumerate(pin_keys)}
         else:
-            out[name[1:]] = WindowMatrix(observable=window.observable, theory=pins[0], value=np.asarray(window.value()) @ out[name])
+            out[name[1:]] = WindowMatrix(observable=window.observable, theory=pins[0], value=window.value() @ dbps[name])
     logger.info(f'composed with the geometry window in {time.time() - t0:.1f} s')
     # the closure leg below qsplit, Eqs. 152-153: C^BB added to 'BB', C^BP to 'BP', C^BN to 'BN'
-    if closure_kernel is not None and [tuple(int(l) for l in ell) for ell in window.theory.ells] != list(ellsin):
-        raise ValueError('closure_kernel: ellsin must be the multipoles of the window theory')
     if any(term is not None for term in [closure_kernel, closure_modulation, closure_shotnoise]):
         t0 = time.time()
         closure = compute_smooth3_closure_window(window, kernel=closure_kernel, modulation=closure_modulation, shotnoise=closure_shotnoise,
-                                                 pin=pin, qmax=qsplit)
+                                                 pin=pins[0], qmax=qsplit)  # one field: one theory P, pin or its default
         for name, value in closure.items():
-            out[name] = out[name[1:]].clone(value=np.asarray(value.value()))
-            out[name[1:]] = out[name[1:]].clone(value=np.asarray(out[name[1:]].value()) + np.asarray(value.value()))
+            out[name] = out[name[1:]].clone(value=value.value())
+            out[name[1:]] = out[name[1:]].clone(value=out[name[1:]].value() + value.value())
         logger.info(f'closure leg below qsplit (exact) in {time.time() - t0:.1f} s')
+    return out
+
+
+def _get_smooth3_removal_kernel(fts, nx=6):
+    r"""
+    The removal kernel of each leg of the bispectrum, Eq. 145 [eq:ric_tau_matrix], from its window of :math:`P^{\rm ft}`:
+    :math:`\tau(k, \mu; q_b, \mu'_j) = \sum_\ell \mathcal{L}_\ell(\mu) T_{\ell b j}(k)`.
+
+    Parameters
+    ----------
+    fts : list of 3 WindowMatrix
+        Window of :math:`P^{\rm ft}` of each leg, all on the same ``k``, multipoles and theory bands (checked).
+    nx : int, default=6
+        Number of Gauss-Legendre nodes :math:`\mu'_j`.
+
+    Returns
+    -------
+    ellsft : list
+        The multipoles :math:`\ell`.
+    qmid : array (nb,)
+        The theory wavenumbers: the centres of the (non-empty) theory bands, or the points of a theory at points.
+    mup : array (nx,)
+        The nodes :math:`\mu'_j`.
+    tau_at : callable
+        ``tau_at(k, leg)``: :math:`T` of leg ``leg`` at the wavenumbers ``k``, ``(k.size, nl, nb, nx)``, with the weights of the :math:`\mu'`
+        average included. It is linear within the table, with its first value below it and zero above.
+    """
+    kft, ellsft, _ = _spectrum_poles(fts[0].observable, 'ft (observable)')  # k and multipoles l of W^ft
+    ellsq = [int(ell) for ell in fts[0].theory.ells]  # its theory multipoles l', in bands or at points in q (the same for all, checked)
+    qcoords, qedges = np.asarray(next(iter(fts[0].theory)).coords('k')), next(iter(fts[0].theory)).edges('k', default=None)
+    band = np.diff(qedges, axis=-1)[:, 0] > 0. if qedges is not None else np.ones(qcoords.size, dtype=bool)  # non-empty bands
+    qmid = jnp.asarray(qcoords[band])  # band coordinates q_b
+    mup, wmup = np.polynomial.legendre.leggauss(nx)  # mu'_j and their Gauss-Legendre weights
+    taus = {}  # the kernel of each distinct window of the legs
+    for leg_ft in fts:
+        if id(leg_ft) in taus: continue
+        leg_kft, leg_ellsft, _ = _spectrum_poles(leg_ft.observable, 'ft (observable)')
+        if not (leg_kft.shape == kft.shape and np.allclose(leg_kft, kft) and list(leg_ellsft) == list(ellsft) and [int(ell) for ell in leg_ft.theory.ells] == ellsq):
+            raise ValueError('the windows ft of the legs must share their k, multipoles and theory multipoles')
+        if not all(np.shape(pole.coords('k')) == qcoords.shape and np.allclose(pole.coords('k'), qcoords) for pole in leg_ft.theory):
+            raise ValueError('the theory multipoles of ft must share their wavenumbers')
+        wft = leg_ft.value().reshape(len(ellsft), kft.size, len(ellsq), len(qcoords))
+        # tau(k, mu; q_b, mu'_j) = sum_l L_l(mu) tau[k, l, b, j], (nk, nl, nb, nx), with (2l' + 1) L_l'(mu'_j) w_j / 2
+        taus[id(leg_ft)] = jnp.asarray(-np.einsum('lkpb,pj->klbj', wft[..., band], np.asarray(_legendre(ellsq, mup)) * (2 * np.array(ellsq) + 1)[:, None] * wmup / 2.))
+    leg_taus = [taus[id(leg_ft)] for leg_ft in fts]
+
+    def tau_at(k, leg):
+        return jnp.tensordot(matrix_linear_interp(k, kft), leg_taus[leg], axes=1)
+
+    return ellsft, qmid, mup, tau_at
+
+
+def _get_smooth3_BP_terms(knodes, fields, pin=None, modulation=None, shotnoise=None):
+    r"""
+    The inputs of the terms of the bispectrum of the :math:`D^{BP}` form, :math:`\sum_i P^\eta(k_i, \mu_i) [P(k_j, \mu_j) + P(k_l, \mu_l)]`, for the
+    six ordered pairs of legs.
+
+    Parameters
+    ----------
+    knodes : array
+        Wavenumbers of the default ``pin``, with the multipoles 0, 2, 4.
+    fields : tuple
+        The field of each leg.
+    pin, modulation, shotnoise : ObservableTree or dict, optional
+        As in :func:`compute_smooth3_ic_window`: one for all, or a dict over the ordered pairs of fields of the legs.
+
+    Returns
+    -------
+    pairs : list
+        The ordered pairs of legs ``(weighted, leg)``, ``weighted != leg``.
+    pin_keys : list or None
+        With a dict ``pin``, the ordered pairs of fields of the theory power spectra it gives, in the order of the pairs of legs; else ``None``.
+    pins : list
+        The theory power spectra, those of ``pin_keys``, or ``pin`` (or its default).
+    pin_index : dict
+        Index in ``pins`` of each pair of legs.
+    pin_grids : list
+        ``(k, multipoles)`` of each of ``pins``.
+    terms : dict
+        ``{'DBP': term, 'DBN': term}``, those given. ``term[weighted, leg]`` is ``(k, multipoles, values)`` of the function carried by ``leg`` for the weights of
+        ``weighted``: :math:`P^\eta` for 'DBP' (Eq. 149), :math:`-N` for 'DBN' (Eq. 150).
+    """
+    if pin is None:
+        pin = ObservableTree([Mesh2SpectrumPole(k=knodes, num_raw=np.zeros(knodes.size)) for _ in range(3)], ells=[0, 2, 4])
+    pairs = [(weighted, leg) for weighted in range(3) for leg in range(3) if weighted != leg]
+    field_pairs = {pair: (fields[pair[0]], fields[pair[1]]) for pair in pairs}  # the ordered pair of fields of each ordered pair of legs
+
+    def as_pairs(value, name):  # {(weighted, leg): value} for the six ordered pairs of legs, from one value or a dict over the ordered pairs of fields
+        if not isinstance(value, dict): return {pair: value for pair in pairs}
+        missing = [field_pair for field_pair in dict.fromkeys(field_pairs.values()) if field_pair not in value]
+        if missing: raise ValueError(f'{name}: the ordered pairs of fields {missing} are missing')
+        return {pair: value[field_pair] for pair, field_pair in field_pairs.items()}
+
+    as_pairs(pin, 'pin')  # checks the pairs of fields
+    pin_keys = list(dict.fromkeys(field_pairs.values())) if isinstance(pin, dict) else None
+    pins = [pin[key] for key in pin_keys] if pin_keys is not None else [pin]
+    pin_index = {pair: pin_keys.index(field_pair) if pin_keys is not None else 0 for pair, field_pair in field_pairs.items()}
+    pin_grids = [(jnp.asarray(kpin), ellspin) for kpin, ellspin, _ in (_spectrum_poles(value, 'pin') for value in pins)]
+    terms = {}
+    for name, value, label, sign in [('DBP', modulation, 'modulation', 1.), ('DBN', shotnoise, 'shotnoise', -1.)]:
+        if value is None: continue
+        terms[name], done = {}, {}
+        for pair, spectrum in as_pairs(value, label).items():
+            if id(spectrum) not in done:
+                kmod, ellseta, values = _spectrum_poles(spectrum, label)
+                done[id(spectrum)] = (jnp.asarray(kmod), ellseta, sign * jnp.asarray(values))
+            terms[name][pair] = done[id(spectrum)]
+    return pairs, pin_keys, pins, pin_index, pin_grids, terms
+
+
+def _compute_smooth3_ic_window_scoccimarro(fts, fields, window, edgesin, modulation=None, shotnoise=None, pin=None, nmu=16, npsi=16, nx=6, batch_size=8):
+    r"""
+    :func:`compute_smooth3_ic_window` in the Scoccimarro basis. ``fts`` holds the window of :math:`P^{\rm ft}` of each leg, ``fields`` its field.
+    It returns the dictionary of :func:`compute_smooth3_ic_window`.
+    """
+    if npsi % 2: raise ValueError('npsi must be even')
+    # 1. The theory: multipoles at the points of the geometry window, a cubic spline in between, whose coefficients are given by project
+    basis = _get_scoccimarro_theory_basis(edgesin, basis='cubic')
+    kpoints, project = _get_scoccimarro_theory_projection(basis)
+    if not all(np.shape(pole.coords('k')) == kpoints.shape and np.allclose(pole.coords('k'), kpoints) for pole in window.theory):
+        raise ValueError('the theory edges of window do not give its theory points: rounding changes the points of the cells at the triangle limit')
+    shape, inodes = basis['shape'], basis['inodes']
+    node_index = jnp.asarray((inodes[:, 0] * shape[1] + inodes[:, 1]) * shape[2] + inodes[:, 2])
+    edgesin = np.asarray(edgesin, dtype='f8')
+    if edgesin.ndim == 1: edgesin = np.column_stack([edgesin[:-1], edgesin[1:]])
+    klo, khi = edgesin[0, 0], edgesin[-1, 1]
+    ells = [tuple(map(int, ell)) if np.ndim(ell) else int(ell) for ell in window.theory.ells]  # the multipoles on which the geometry window acts
+    ellsin = ells
+    nell, nellin, npoint = len(ells), len(ellsin), len(kpoints)
+
+    ellsft, qmid, mup, tau_at = _get_smooth3_removal_kernel(fts, nx=nx)
+    pairs, pin_keys, pins, pin_index, pin_grids, power_terms = _get_smooth3_BP_terms(edgesin.mean(axis=-1), fields, pin=pin, modulation=modulation, shotnoise=shotnoise)
+
+    # 2. Orientations. The triangle is fixed, with k3 along z and k1 in the half-plane xz (x > 0), and the line of sight takes all directions,
+    # Gauss-Legendre in mu3 and uniform in its azimuth over [0, pi], as the reflection through the plane of the triangle leaves all integrands unchanged
+    mu, wmu = np.polynomial.legendre.leggauss(nmu)
+    phi = (np.arange(npsi // 2) + 0.5) * 2. * np.pi / npsi
+    mu3, phi = (x.ravel() for x in np.meshgrid(mu, phi, indexing='ij'))
+    wdir = np.repeat(wmu / 2., npsi // 2) / (npsi // 2)  # sums to 1
+    los = jnp.asarray(np.stack([np.sqrt(1. - mu3**2) * np.cos(phi), np.sqrt(1. - mu3**2) * np.sin(phi), mu3], axis=-1))  # (ndir, 3)
+
+    def multipoles(ells, mu3, cosphi):
+        # the angular functions multiplying the multipoles, (len(ells),) + mu3.shape: L_L(mu3) or Re Y_LM(mu3, phi)
+        ylms = get_Ylm_all(max(ell[0] if np.ndim(ell) else ell for ell in ells))(mu3)
+        toret = []
+        for ell in ells:
+            L, M = ell if np.ndim(ell) else (ell, 0)
+            ylm = ylms[L**2 + L + M] * jnp.cos(M * jnp.arccos(jnp.clip(cosphi, -1., 1.)))
+            toret.append(ylm if np.ndim(ell) else np.sqrt(4. * np.pi / (2 * L + 1)) * ylm)
+        return jnp.stack(toret)
+
+    # projection weights: the sum over directions of Sw[ill] f is the multipole ells[ill] of f, (nell, ndir). The averages of the squares over the
+    # directions are 1 / (2L + 1) for L_L, 1 / (4 pi) for Y_L0 and 1 / (8 pi) for Re Y_LM
+    norm = np.array([(1. if ell[1] == 0 else 0.5) / (4. * np.pi) if np.ndim(ell) else 1. / (2 * ell + 1) for ell in ells])
+    Sw = multipoles(ells, jnp.asarray(mu3), jnp.asarray(np.cos(phi))) * wdir / norm[:, None]
+    q_basis = _get_scoccimarro_basis_weights(jnp.clip(qmid, klo), basis, shape[0]) * (qmid <= khi)[:, None]  # the bands on the nodes of a leg, (nb, nnode)
+    if qmid[0] < klo: logger.warning(f'the bands of q below the first theory edge k = {klo:.4f} take the theory at that edge')
+
+    def one_point(knorms):
+        # The entries of one theory point, a triangle (k1, k2, k3): of D^BB, (nell, nellin, nnode), and of each term of the D^BP form
+        cos13 = (knorms[1]**2 - knorms[0]**2 - knorms[2]**2) / (2. * knorms[0] * knorms[2])
+        kvec1 = knorms[0] * jnp.stack([jnp.sqrt(jnp.clip(1. - cos13**2, 0.)), 0. * cos13, cos13])
+        kvec3 = knorms[2] * jnp.array([0., 0., 1.])
+        kvecs = jnp.stack([kvec1, -kvec1 - kvec3, kvec3])
+        mus = (kvecs @ los.T) / knorms[:, None]  # cosines of the legs to the line of sight, (3, ndir)
+        leg_basis = _get_scoccimarro_basis_weights(knorms, basis, shape[0])  # (3, nnode)
+        dbb = 0.
+        for i in range(3):  # Eq. 144 [eq:ric_bispectrum_rem]: leg i replaced by q, in the plane of k_i and the line of sight
+            perp = kvecs[i] - knorms[i] * mus[i][:, None] * los
+            perp = perp / jnp.maximum(jnp.linalg.norm(perp, axis=-1, keepdims=True), 1e-12 * knorms[i])
+            qhat = mup[None, :, None] * los[:, None, :] + np.sqrt(1. - mup**2)[None, :, None] * perp[:, None, :]  # (ndir, nx, 3)
+            qvec = qhat[:, :, None, :] * qmid[:, None]  # (ndir, nx, nb, 3)
+            tau = jnp.einsum('ld,lbj->djb', _legendre(ellsft, mus[i]), tau_at(knorms[i], i)[0])
+            for j in range(3):  # leg j is kept, the last one absorbs the change
+                if j == i: continue
+                absorbing = 3 - i - j
+                triangle = {i: qvec, j: jnp.broadcast_to(kvecs[j], qvec.shape)}
+                triangle[absorbing] = -triangle[i] - triangle[j]
+                # the line of sight in the frame of the new triangle: z along its third leg, its first leg in the half-plane xz (x > 0)
+                knorm3 = jnp.linalg.norm(triangle[2], axis=-1, keepdims=True)
+                zhat = triangle[2] / jnp.maximum(knorm3, 1e-12)
+                xvec = triangle[0] - jnp.sum(triangle[0] * zhat, axis=-1, keepdims=True) * zhat
+                xlos = jnp.sum(xvec * los[:, None, None, :], axis=-1)
+                new_mu3 = jnp.clip(jnp.sum(zhat * los[:, None, None, :], axis=-1), -1., 1.)
+                rho = jnp.linalg.norm(xvec, axis=-1) * jnp.sqrt(1. - new_mu3**2)
+                cosphi = jnp.where(rho > 0., xlos / jnp.where(rho > 0., rho, 1.), 1.)
+                knorm_absorbing = jnp.linalg.norm(triangle[absorbing], axis=-1)
+                absorbing_basis = _get_scoccimarro_basis_weights(jnp.clip(knorm_absorbing, klo), basis, shape[0])  # (ndir, nx, nb, nnode)
+                # sum over the directions, then over the bands: the theory basis is the product of those of the three legs
+                weights = 0.5 * tau * (knorm_absorbing <= khi) * multipoles(ellsin, new_mu3, cosphi)  # (nellin, ndir, nx, nb)
+                entries = jnp.einsum('ed,mdjb,djbn->embn', Sw, weights, absorbing_basis, optimize='optimal')
+                entries = jnp.einsum('embn,bi->emin', entries, q_basis)
+                # (node of leg i, of leg j, of the absorbing leg), in the order of the legs
+                entries = entries[..., None, :] * leg_basis[j][:, None]
+                dbb = dbb + jnp.transpose(entries, (0, 1) + tuple(2 + [i, j, absorbing].index(leg) for leg in range(3)))
+        dbb = dbb.reshape(nell, nellin, -1)[..., node_index]
+        # Eqs. 149 [eq:ric_bispectrum_eta] and 150 [eq:ric_bispectrum_shotnoise]: leg i carries P^eta (or -N), leg j the theory P
+        power = []
+        for term in power_terms.values():
+            entries = [0.] * len(pins)  # one block per distinct theory P
+            for weighted, i in pairs:  # the weights of leg weighted, leg i carrying P^eta (or -N), leg j the theory P
+                j = 3 - weighted - i
+                kmod, ellseta, peta = term[weighted, i]
+                peta_i = (matrix_linear_interp(knorms[i], kmod) @ peta.T)[0] @ _legendre(ellseta, mus[i])  # (ndir,)
+                kpin, ellspin = pin_grids[pin_index[weighted, j]]
+                entries[pin_index[weighted, j]] += ((Sw * peta_i) @ _legendre(ellspin, mus[j]).T)[..., None] * matrix_linear_interp(knorms[j], kpin)[0]
+            power.append([entry.reshape(nell, -1) for entry in entries])
+        return dbb, power
+
+    @jax.jit
+    def add_batch(carry, knorms, wgeo):  # wgeo: the geometry window on the points of the batch, (nobs, nell, batch_size)
+        return jax.tree.map(lambda total, entries: total + jnp.tensordot(wgeo, jnp.moveaxis(entries, 0, 1), axes=2), carry, jax.vmap(one_point)(knorms))
+
+    # 3. Eqs. 141 [eq:ric_bispectrum_window] and 154 [eq:ric_bispectrum_full]: W^geo D, summed over the points batch by batch, as D^BB is too large to be stored
+    t0 = time.time()
+    wgeo = window.value().reshape(-1, nell, npoint)
+    carry = (jnp.zeros((len(wgeo), nellin, len(inodes))), [[jnp.zeros((len(wgeo), len(ellspin) * kpin.size)) for kpin, ellspin in pin_grids] for _ in power_terms])
+    for start in range(0, npoint, batch_size):
+        # the last batch is filled with points of zero weight, such that the function is compiled once
+        points = np.arange(start, start + batch_size)
+        carry = add_batch(carry, jnp.asarray(kpoints[np.minimum(points, npoint - 1)]), jnp.asarray(wgeo[..., np.minimum(points, npoint - 1)] * (points < npoint)))
+    dbb, power = jax.tree.map(np.asarray, carry)
+    # the theory: from the coefficients of the spline to the values at the theory points
+    value = np.concatenate([project(dbb[:, ill]) for ill in range(nellin)], axis=1)
+    logger.info(f'{npoint} theory points composed with the geometry window in {time.time() - t0:.1f} s (including compilation)')
+    theory = window.theory
+    out = {'BB': WindowMatrix(observable=window.observable, theory=theory, value=value)}
+    if len(set(fields)) > 1: out['BB'] = {fields: out['BB']}  # a cross bispectrum: keyed by the fields of the theory, as in the sugiyama basis
+    for name, blocks in zip(power_terms, power):
+        blocks = [WindowMatrix(observable=window.observable, theory=theory, value=block) for theory, block in zip(pins, blocks)]
+        # with a dict pin, one window for each theory P, with its ordered pair of fields as key
+        out[name[1:]] = dict(zip(pin_keys, blocks)) if pin_keys is not None else blocks[0]
     return out
 
 
@@ -3150,9 +3850,8 @@ def _sugiyama_norm(ells):
     return np.array(out)
 
 
-def compute_smooth3_closure_window(window: WindowMatrix=None, kernel: WindowMatrix=None, modulation: ObservableTree=None,
-                                   shotnoise: ObservableTree=None, k: np.ndarray=None, kedges: np.ndarray=None, ells: tuple=None,
-                                   pin: ObservableTree=None, qmax: float=0.02, nmu: int=32, nmuq: int=16, nphi: int=32, nx: int=6) -> dict:
+def compute_smooth3_closure_window(window: WindowMatrix, kernel: WindowMatrix=None, modulation: ObservableTree=None,
+                                   shotnoise: ObservableTree=None, pin: ObservableTree=None, qmax: float=0.02, nmu: int=32, nmuq: int=16, nphi: int=32, nx: int=6) -> dict:
     r"""
     The closure (third, unbinned) leg of the Sugiyama bispectrum where it is at the window scale, :math:`q < q_{\rm split}` (``qmax``): the
     exact terms :math:`C^{BB}`, :math:`C^{BP}`, :math:`C^{BN}` of Eq. 154 [eq:ric_bispectrum_full], with the window acting on the binned legs;
@@ -3191,33 +3890,29 @@ def compute_smooth3_closure_window(window: WindowMatrix=None, kernel: WindowMatr
 
     Parameters
     ----------
-    window : WindowMatrix, optional
-        Geometry window of the bispectrum: its observable gives the bins (diagonal or not) and multipoles, its theory the grid and the theory
-        multipoles of :math:`C^{BB}` (``(l2, l1, L)`` not given are taken from ``(l1, l2, L)`` at ``(k2', k1')``). Required with ``kernel``.
+    window : WindowMatrix
+        Geometry window of the bispectrum: the output is on its observable (bins, diagonal or not, and multipoles), and :math:`C^{BB}` acts on
+        its theory (grid and multipoles, ``(l2, l1, L)`` not given being taken from ``(l1, l2, L)`` at ``(k2', k1')``).
     kernel : WindowMatrix, optional
         For :math:`C^{BB}`: :math:`W^{\rm ft}_{W^2}(q; p)`, the window of :math:`P^{\rm ft}` with the field leg :math:`W^2` (:math:`\tau_{W^2}`
         is minus it, with the Legendre factors of Eq. 145):
-        ``compute_smooth2_ic_window(model, edgesin, q, ells=(0, 2, 4), terms=('ft',), shotnoise=False)['ft']`` of an :class:`IC2Model` whose
+        ``compute_smooth2_ic_window(model, template, terms=('ft',), shotnoise=False)['ft']`` of an :class:`IC2Model` whose
         field leg is :math:`W^2`: ``geometry`` of patterns :math:`\Theta^2` built from random subsets disjoint from those of the templates (else
         the randoms' self-pairs bias it), radial :math:`g^2 \int \Theta^2`, ``norm`` :math:`\int W^3`. The removal is relative to the reference
         measurement, which has the global integral constraint too: the window of the templates with their :func:`gic_templates` minus that of
         :func:`gic_templates` alone, both passed explicitly with ``gic=False`` and built from the geometry :math:`W` (the :math:`\alpha`
         template has the pattern :math:`W`, not :math:`W^2`); each alone holds the cross with the survey-mean mode, orders of magnitude larger
-        at the window scale. Output points ``q`` fine at the window scale (e.g. steps of 0.001 to 0.05), theory bands ``edgesin`` fine there
-        too.
+        at the window scale. ``template`` (see :func:`compute_smooth2_ic_window`): an observable with the multipoles 0, 2, 4 at points ``q``
+        fine at the window scale (e.g. steps of 0.001 to 0.05), a theory with the multipoles 0, 2, 4 in bands or at points fine there too.
 
         >>> removed = templates + gic_templates([geometry], templates)  # geometry: W; geometry2: W^2 (disjoint random subsets)
-        >>> ft = lambda ic: compute_smooth2_ic_window(IC2Model([geometry2], ic, norm=w3, lmax=lmax, gic=False), edgesin, q, terms=('ft',), shotnoise=False)['ft']
+        >>> ft = lambda ic: compute_smooth2_ic_window(IC2Model([geometry2], ic, norm=w3, lmax=lmax, gic=False), template, terms=('ft',), shotnoise=False)['ft']
         >>> with_templates, alpha_only = ft(removed), ft(gic_templates([geometry], []))
         >>> kernel = with_templates.clone(value=with_templates.value() - alpha_only.value())
     modulation : ObservableTree, optional
         For :math:`C^{BP}`: :math:`P^\eta_{W^2}` as lsstypes multipoles at points ``q`` (e.g. :class:`Mesh2SpectrumPoles`).
     shotnoise : ObservableTree, optional
         For :math:`C^{BN}`: the same with :math:`N_{W^2}` (the ``'shotnoise'`` entry of the window of ``kernel``, on its observable).
-    k, kedges : array, optional
-        Without ``window``: the bins, centres ``(nk,)`` and edges ``(nk, 2)`` (diagonal), or ``(nk, 2)`` and ``(nk, 2, 2)`` (one per leg).
-    ells : tuple, optional
-        Output Sugiyama multipoles; default those of ``window.observable``, else ``(0, 0, 0), (2, 0, 2)``.
     pin : ObservableTree, optional
         For :math:`C^{BP}`, :math:`C^{BN}`: the grid (``k`` and multipoles; values ignored) of the theory power spectrum; default the
         multipoles 0, 2, 4 at the bin centres.
@@ -3233,11 +3928,9 @@ def compute_smooth3_closure_window(window: WindowMatrix=None, kernel: WindowMatr
     Returns
     -------
     out : dict
-        ``'CBB'`` (with ``kernel``), ``'CBP'`` (with ``modulation``), ``'CBN'`` (with ``shotnoise``): with ``window``, :class:`WindowMatrix`
-        with its observable, and as theory that of ``window`` (``'CBB'``) or ``pin``; else arrays ``(sum of the observed bins over the
-        multipoles, pin.size)``.
+        ``'CBB'`` (with ``kernel``), ``'CBP'`` (with ``modulation``), ``'CBN'`` (with ``shotnoise``): :class:`WindowMatrix` on the observable
+        of ``window``, the theory being that of ``window`` (``'CBB'``) or ``pin``.
     """
-    if kernel is not None and window is None: raise ValueError('kernel requires window (the theory grid of the bispectrum)')
 
     def closure_bands(q):  # the points q whose band, extending half-way to the neighbours (the first one down to 0 at most) and cut at qmax,
         # is not empty; d^3q / (2 pi)^3 of their bands; the largest band edge
@@ -3247,17 +3940,11 @@ def compute_smooth3_closure_window(window: WindowMatrix=None, kernel: WindowMatr
         return keep, (q[keep], (qhi[keep]**3 - qlo[keep]**3) / (6. * np.pi**2), qhi[keep].max(initial=0.))
 
     # observed bins, per output multipole: the centres (nk_e, 2) and edges (nk_e, 2, 2) of the two binned legs (one leg given: diagonal bins)
-    if window is not None:
-        observable = window.observable
-        if ells is None: ells = [tuple(int(l) for l in ell) for ell in observable.ells]
-        poles = [observable.get(ells=ell) for ell in ells]
-        bins = [(np.asarray(pole.coords('k'), dtype='f8'), np.asarray(pole.edges('k'), dtype='f8')) for pole in poles]
-    else:
-        if ells is None: ells = [(0, 0, 0), (2, 0, 2)]
-        bins = [(np.asarray(k, dtype='f8'), np.asarray(kedges, dtype='f8'))] * len(ells)
+    ells = [tuple(map(int, ell)) for ell in window.observable.ells]
+    poles = [window.observable.get(ells=ell) for ell in ells]
+    bins = [(np.asarray(pole.coords('k'), dtype='f8'), np.asarray(pole.edges('k'), dtype='f8')) for pole in poles]
     bins = [(np.column_stack([kbin, kbin]), np.stack([kbin_edges, kbin_edges], axis=1)) if kbin.ndim == 1 else (kbin, kbin_edges)
             for kbin, kbin_edges in bins]
-    ells = [tuple(ell) for ell in ells]
     norm = _sugiyama_norm(ells)
 
     # directions: the reference binned leg k^ at cosine mu to the line of sight z, in the x-z plane (the integrands being invariant about z),
@@ -3276,9 +3963,9 @@ def compute_smooth3_closure_window(window: WindowMatrix=None, kernel: WindowMatr
         qkernel, ellsq, _ = _spectrum_poles(kernel.observable, 'kernel (observable)')
         keep, terms['CBB'] = closure_bands(qkernel)
         ellsp = [int(ell) for ell in kernel.theory.ells]
-        pedges, pmid = np.asarray(next(iter(kernel.theory)).edges('k'), dtype='f8'), np.asarray(next(iter(kernel.theory)).coords('k'), dtype='f8')
-        if not all(np.shape(pole.edges('k')) == pedges.shape and np.allclose(pole.edges('k'), pedges) for pole in kernel.theory):
-            raise ValueError('the theory multipoles of kernel must share their bands')
+        pmid = np.asarray(next(iter(kernel.theory)).coords('k'), dtype='f8')
+        if not all(np.shape(pole.coords('k')) == pmid.shape and np.allclose(pole.coords('k'), pmid) for pole in kernel.theory):
+            raise ValueError('the theory multipoles of kernel must share their wavenumbers')
         wft_w2 = np.nan_to_num(np.asarray(kernel.value(), dtype='f8')).reshape(len(ellsq), qkernel.size, len(ellsp), pmid.size)[:, keep]
         mup, wmup = np.polynomial.legendre.leggauss(nx)  # mu', the cosine of the true long mode to the line of sight, and its weights
         # Eq. 145 [eq:ric_tau_matrix] with the field leg W^2: tau_W2(q, mu_q; p, mu'_j) = -sum_{l, l'} W^ft_W2_{l l'}(q; p) L_l(mu_q) (2 l' + 1) L_l'(mu'_j),
@@ -3291,7 +3978,7 @@ def compute_smooth3_closure_window(window: WindowMatrix=None, kernel: WindowMatr
         kin = np.asarray(next(iter(window.theory)).coords('k'))
         if not all(np.shape(pole.coords('k')) == kin.shape and np.allclose(pole.coords('k'), kin) for pole in window.theory):
             raise ValueError('the theory multipoles of window must share their grid')
-        ellsin = [tuple(int(l) for l in ell) for ell in window.theory.ells]
+        ellsin = [tuple(map(int, ell)) for ell in window.theory.ells]
         nodes, i1 = np.unique(kin[:, 0], return_inverse=True)
         nodes2, i2 = np.unique(kin[:, 1], return_inverse=True)
         if not np.allclose(nodes, nodes2): raise ValueError('the theory grid must have the same nodes on both legs')
@@ -3317,7 +4004,7 @@ def compute_smooth3_closure_window(window: WindowMatrix=None, kernel: WindowMatr
     if peta_q:
         if pin is None:  # default: the multipoles 0, 2, 4 at the bin centres
             kpin = np.unique(np.concatenate([kbin.ravel() for kbin, _ in bins]))
-            pin = ObservableTree([Mesh2SpectrumPole(k=kpin, k_edges=np.column_stack([kpin - 1e-8, kpin + 1e-8]), num_raw=np.zeros(kpin.size)) for _ in range(3)], ells=[0, 2, 4])
+            pin = ObservableTree([Mesh2SpectrumPole(k=kpin, num_raw=np.zeros(kpin.size)) for _ in range(3)], ells=[0, 2, 4])
         kpin, ellspin, _ = _spectrum_poles(pin, 'pin')
         legendre_ref = _legendre(ellspin, mu)  # P on the reference leg, (nellp, nmu)
 
@@ -3378,8 +4065,5 @@ def compute_smooth3_closure_window(window: WindowMatrix=None, kernel: WindowMatr
                         p_other = np.einsum('bimf,pbimf->p', weight, _legendre(ellspin, khat_other[..., 2]))
                         value[name][ik] += p_ref[:, None] * np.asarray(matrix_linear_interp(kref, kpin))[0] + p_other[:, None] * np.asarray(matrix_linear_interp(kother, kpin))[0]
         for name in terms: rows[name].append(value[name].reshape(len(kbin), -1))
-    out = {name: np.concatenate(rows[name], axis=0) for name in terms}
-    if window is not None:
-        out = {name: WindowMatrix(observable=window.observable, theory=window.theory if name == 'CBB' else pin, value=value)
-               for name, value in out.items()}
-    return out
+    return {name: WindowMatrix(observable=window.observable, theory=window.theory if name == 'CBB' else pin, value=np.concatenate(rows[name], axis=0))
+            for name in terms}
