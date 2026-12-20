@@ -484,6 +484,34 @@ def exchange_halo(value, halo_size=0, sharding_mesh: jax.sharding.Mesh=None):
     return shard_map(exchange, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names),), out_specs=P(*sharding_mesh.axis_names))(value)
 
 
+@default_sharding_mesh
+def get_block_attrs(attrs, halo_size=0, sharding_mesh: jax.sharding.Mesh=None):
+    """
+    Return the attributes of the block of the mesh of the current device, inside :func:`jax.shard_map` over ``sharding_mesh``, padded with
+    ``halo_size`` cells on each side along the sharded axes, as by :func:`pad_halo`. Without sharding, the attributes of the whole mesh.
+
+    Parameters
+    ----------
+    attrs : MeshAttrs
+        Attributes of the whole mesh.
+    halo_size : int, default=0
+        Number of halo cells.
+    sharding_mesh : jax.sharding.Mesh, default=None
+        Device mesh; defaults to the current one.
+
+    Returns
+    -------
+    attrs : MeshAttrs
+    """
+    ndevices = np.array(sharding_mesh.devices.shape + (1,) * (attrs.ndim - sharding_mesh.devices.ndim))
+    block = np.asarray(attrs.meshsize) // ndevices
+    meshsize = block + 2 * halo_size * (ndevices > 1)
+    index = jnp.stack([jax.lax.axis_index(name) for name in sharding_mesh.axis_names] + [0] * (attrs.ndim - sharding_mesh.devices.ndim))
+    # The block and its halo have the same center; the box size and center may be traced, the mesh size is static
+    boxcenter = (index * block + (block - attrs.meshsize) / 2.) * attrs.cellsize + attrs.boxcenter
+    return attrs.clone(meshsize=meshsize, boxsize=meshsize * attrs.cellsize, boxcenter=boxcenter)
+
+
 def _get_pad_constant_numpy(constant_values):
 
     def pad(array, pad_width):
@@ -2652,40 +2680,25 @@ def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensat
     sharding_mesh = attrs.sharding_mesh
     with_sharding = bool(sharding_mesh.axis_names)
 
-    positions = (positions + attrs.boxsize / 2. - attrs.boxcenter) / attrs.cellsize
     out = jnp.zeros_like(positions, shape=positions.shape[:1], dtype=jnp.finfo(mesh.value.dtype).dtype)
-    read_kwargs = dict(backend=backend) if resamplers._is_builtin(resampler) else {}  # a user resampler may not know the backend
-    read_values = lambda value, positions, out: resampler.read(value, positions, out=out, **read_kwargs)
+    # The resampler reads the positions as they are, given the position of the node 0 of the mesh, such that they are never copied
+    read_block = lambda value, positions, out, offset: resampler.read(value, positions, out=out, offset=offset, cellsize=attrs.cellsize, backend=backend)
 
-    #order = resampler.order
-    #ishifts = np.arange(order) - (order - 1) // 2
-    #from itertools import product
-    #ishifts = np.array(list(product(ishifts, ishifts, ishifts)), dtype=int)
+    # The interlaced positions are shifted by less than one cell
+    kw_sharding = dict(halo_size=halo_add + resampler.order + (interlacing > 1), sharding_mesh=sharding_mesh)
 
-    if with_sharding:
-        shard_shifts = jnp.array(_get_device_origin(attrs.meshsize, sharding_mesh=sharding_mesh))
-
-        def s(positions, idevice):
-            return positions - shard_shifts[idevice[0]]
-
-        positions = shard_map(s, mesh=sharding_mesh, in_specs=(P(sharding_mesh.axis_names),) * 2, out_specs=P(sharding_mesh.axis_names))(positions, jnp.arange(sharding_mesh.devices.size))
-        # The interlaced positions are shifted by less than one cell
-        kw_sharding = dict(halo_size=halo_add + resampler.order + (interlacing > 1), sharding_mesh=sharding_mesh)
-        read_block = shard_map(read_values, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names), P(sharding_mesh.axis_names), P(sharding_mesh.axis_names)), out_specs=P(sharding_mesh.axis_names))  # check_rep=False otherwise error un jvp
-
-        def read_values(value, positions, out):
-            value, offset = pad_halo(value, **kw_sharding)
-            #idx = jnp.round(positions[12]).astype(int)
-            #idx = idx + jnp.array([44, 0, 0], dtype=int)
-            #print('3', positions[12], jnp.round(positions[12]).astype(int), idx, [(tuple(ishift), float(value[tuple(idx + ishift)])) for ishift in ishifts])
-            value = exchange_halo(value, **kw_sharding)
-            return read_block(value, positions + offset, out)
-    #else:
-    #    idx = jnp.round(positions[8]).astype(int)
-    #    print('0', positions[8], idx, [(tuple(ishift), float(value[tuple(idx + ishift)])) for ishift in ishifts])
+    def read_values(value, shift):
+        # Read the mesh at the positions moved by `shift` cells along all axes
+        if not with_sharding:
+            return read_block(value, positions, out, attrs.boxstart - shift * attrs.cellsize)
+        value = exchange_halo(pad_halo(value, **kw_sharding)[0], **kw_sharding)
+        names = sharding_mesh.axis_names
+        # Each device reads its particles on its block padded with the halo
+        return shard_map(lambda value, positions, out: read_block(value, positions, out, get_block_attrs(attrs, **kw_sharding).boxstart - shift * attrs.cellsize),
+                         mesh=sharding_mesh, in_specs=(P(*names), P(names), P(names)), out_specs=P(names))(value, positions, out)
 
     if interlacing <= 1:
-        return read_values(mesh.value, positions, out)
+        return read_values(mesh.value, 0.)
 
     # The interlaced painting of _paint in reverse: the mesh is translated by each shift in Fourier space, read at the shifted positions,
     # and the values are averaged
@@ -2698,7 +2711,7 @@ def _read(mesh, positions: jax.Array, resampler: str | Callable='cic', compensat
             return value * jnp.exp(-shift * 1j * kvec) / interlacing
 
         value = mesh.apply(kernel_shift, kind='circular', sparse=True).c2r().value
-        return carry + read_values(value, positions + shift, out), shift
+        return carry + read_values(value, shift), shift
 
     return jax.lax.scan(read_with_interlacing, init=out, xs=interlacing_shifts)[0]
 
@@ -3387,10 +3400,6 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
     sharding_mesh = attrs.sharding_mesh
     with_sharding = bool(sharding_mesh.axis_names)
 
-    positions = (positions + attrs.boxsize / 2. - attrs.boxcenter) / attrs.cellsize
-    #mask = jnp.where(weights == 0., jnp.nan, 1.)[..., None]
-    #print(jnp.nanmin(positions * mask, axis=0), jnp.nanmax(positions * mask, axis=0), attrs.boxsize, attrs.boxcenter, attrs.meshsize)
-
     if isinstance(compensate, bool):
         if compensate:
             kernel_compensate = resampler.compensate
@@ -3399,18 +3408,11 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
     else:
         kernel_compensate = compensate
 
-    _paint = partial(resampler.paint, backend=backend) if resamplers._is_builtin(resampler) else resampler.paint  # a user resampler may not know the backend
-    if with_sharding:
-        shard_shifts = jnp.array(_get_device_origin(attrs.meshsize, sharding_mesh=sharding_mesh))
+    # The resampler paints the positions as they are, given the position of the node 0 of the mesh, such that they are never copied
+    paint_block = lambda value, positions, weights, offset: resampler.paint(value, positions, weights, offset=offset, cellsize=attrs.cellsize, backend=backend)
 
-        def s(positions, idevice):
-            return positions - shard_shifts[idevice[0]]
-
-        positions = shard_map(s, mesh=sharding_mesh, in_specs=(P(sharding_mesh.axis_names),) * 2, out_specs=P(sharding_mesh.axis_names))(positions, jnp.arange(sharding_mesh.devices.size))
-
-        _paint = shard_map(_paint, mesh=sharding_mesh, in_specs=(P(*sharding_mesh.axis_names), P(sharding_mesh.axis_names), P(sharding_mesh.axis_names)), out_specs=P(*sharding_mesh.axis_names))  # check_rep=False otherwise error in jvp
-
-    def paint(positions, weights=None):
+    def paint(weights, shift):
+        # Paint the positions moved by `shift` cells along all axes
         mesh = attrs.create(kind='real', fill=0.)
         value = mesh.value
         w = None
@@ -3418,19 +3420,17 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
             w = weights.astype(value.dtype)
         if with_sharding:
             kw_sharding = dict(halo_size=halo_add + resampler.order + interlacing, sharding_mesh=sharding_mesh)
-            #print(value.shape)
-            value, offset = pad_halo(value, **kw_sharding)
-            positions = positions + offset
-            #print(positions.min(axis=0), positions.max(axis=0), value.shape)
-            value = _paint(value, positions, w)
-            value = unpad_halo(value, **kw_sharding)
-            #print('unpadded', value.shape)
+            names = sharding_mesh.axis_names
+            # Each device paints its particles on its block padded with the halo
+            paint_sharded = shard_map(lambda value, positions, weights: paint_block(value, positions, weights, get_block_attrs(attrs, **kw_sharding).boxstart - shift * attrs.cellsize),
+                                      mesh=sharding_mesh, in_specs=(P(*names), P(names), P(names)), out_specs=P(*names))
+            value = unpad_halo(paint_sharded(pad_halo(value, **kw_sharding)[0], positions, w), **kw_sharding)
         else:
-            value = _paint(value, positions, w)
+            value = paint_block(value, positions, w, attrs.boxstart - shift * attrs.cellsize)
         return mesh.clone(value=value)
 
     if interlacing <= 1:
-        toret = paint(positions, weights)
+        toret = paint(weights, 0.)
         if kernel_compensate is not None:
             toret = toret.r2c().apply(kernel_compensate)
             if out == 'real': toret = toret.c2r()
@@ -3442,7 +3442,7 @@ def _paint(attrs, positions, weights=None, resampler: str | Callable='cic', inte
                 kvec = sum(kvec)
                 return value * jnp.exp(shift * 1j * kvec) / interlacing
 
-            carry += paint(positions + shift, weights).r2c().apply(kernel_shift, kind='circular', sparse=True)
+            carry += paint(weights, shift).r2c().apply(kernel_shift, kind='circular', sparse=True)
             return carry, shift
 
         toret = jax.lax.scan(paint_with_interlacing, init=attrs.create(kind='complex', fill=0.), xs=interlacing_shifts)[0]

@@ -1,5 +1,6 @@
 """
-Implementation of various resamplers, with attributes ``read``, ``paint`` and ``compensate``.
+Implementation of various resamplers, with attributes ``read``, ``paint``, ``compensate`` and ``order``.
+``paint`` and ``read`` take the positions with the position ``offset`` of the node 0 of the mesh and the ``cellsize``.
 
 Painting and reading run either in JAX (``backend='jax'``) or, for 3D meshes on the GPU, in CUDA kernels (``backend='cuda'``).
 The CUDA kernels can be differentiated once, in reverse mode, with respect to the mesh, the weights and the positions.
@@ -191,64 +192,82 @@ def _vary_like(value, *likes):
     return jax.lax.pcast(value, tuple(sorted(axes)), to='varying')
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(0, 3))
-def _cuda_paint(shape, positions, weights, order):
-    """Paint positions (N, 3), in cell units, with weights (N,) (or ``None`` for 1) on a zero mesh of ``shape``, with the CUDA kernel."""
+def _get_geometry_cotangent(positions, geometry, gradient):
+    """Return the cotangent of the ``geometry`` of the CUDA kernels, given the cotangent ``gradient`` (N, ndim) of the positions (N, ndim)."""
+    ndim = positions.shape[-1]
+    offset, cellsize = geometry[:ndim], geometry[ndim:]
+    # The mesh coordinates are (positions - offset) / cellsize. The derivative with respect to the offset is minus that with respect to the positions,
+    # and the derivative with respect to the cell size is minus that with respect to the positions times the mesh coordinates
+    return _vary_like(-jnp.concatenate([gradient.sum(axis=0), (gradient * (positions - offset)).sum(axis=0) / cellsize]), geometry)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(0, 4))
+def _cuda_paint(shape, positions, weights, geometry, order):
+    """
+    Paint positions (N, 3) with weights (N,) (or ``None`` for 1) on a zero mesh of ``shape``, with the CUDA kernel.
+    ``geometry`` is (offset0, offset1, offset2, cell0, cell1, cell2), and the mesh coordinates of the positions are (positions - offset) / cell.
+    """
     dtype = positions.dtype
     call = _ffi_call('paint', dtype, jax.ShapeDtypeStruct(shape, dtype))
     has_weights = weights is not None
     if not has_weights: weights = jnp.zeros((1,), dtype=dtype)
-    # the geometry is offset 0 and cell size 1, as the positions are in cell units
-    return _vary_like(call(positions, weights, jnp.array([0., 0., 0., 1., 1., 1.], dtype=dtype), order=np.int64(order), has_weights=np.int64(has_weights), runs=np.int64(0)), positions, weights)
+    return _vary_like(call(positions, weights, geometry, order=np.int64(order), has_weights=np.int64(has_weights), runs=np.int64(0)), positions, weights)
 
 
-def _cuda_paint_fwd(shape, positions, weights, order):
-    return _cuda_paint(shape, positions, weights, order), (positions, weights)
+def _cuda_paint_fwd(shape, positions, weights, geometry, order):
+    return _cuda_paint(shape, positions, weights, geometry, order), (positions, weights, geometry)
 
 
 def _cuda_paint_bwd(shape, order, residuals, cotangent):
     # the transpose of painting is reading: the weights get the cotangent mesh read at the positions, the positions its gradient
-    positions, weights = residuals
-    gradient = _cuda_read_gradient(cotangent, positions, order)
-    if weights is None:
-        return _vary_like(gradient, positions), None
-    return _vary_like(gradient * weights[:, None], positions), _vary_like(_cuda_read(cotangent, positions, order), weights)
+    positions, weights, geometry = residuals
+    gradient = _cuda_read_gradient(cotangent, positions, geometry, order)
+    weights_cotangent = None
+    if weights is not None:
+        gradient = gradient * weights[:, None]
+        weights_cotangent = _vary_like(_cuda_read(cotangent, positions, geometry, order), weights)
+    return _vary_like(gradient, positions), weights_cotangent, _get_geometry_cotangent(positions, geometry, gradient)
 
 
 _cuda_paint.defvjp(_cuda_paint_fwd, _cuda_paint_bwd)
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(2,))
-def _cuda_read(mesh, positions, order):
-    """Read the 3D ``mesh`` at positions (N, 3), in cell units, with the CUDA kernel."""
+@partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _cuda_read(mesh, positions, geometry, order):
+    """Read the 3D ``mesh`` at positions (N, 3), with the CUDA kernel. ``geometry`` is that of :func:`_cuda_paint`."""
     dtype = mesh.dtype
     call = _ffi_call('read', dtype, jax.ShapeDtypeStruct((positions.shape[0], 1), dtype))
-    return _vary_like(call(mesh[..., None], positions, jnp.array([0., 0., 0., 1., 1., 1.], dtype=dtype), order=np.int64(order), planar=np.int64(0))[:, 0], mesh, positions)
+    return _vary_like(call(mesh[..., None], positions, geometry, order=np.int64(order), planar=np.int64(0))[:, 0], mesh, positions)
 
 
-def _cuda_read_fwd(mesh, positions, order):
-    return _cuda_read(mesh, positions, order), (mesh, positions)
+def _cuda_read_fwd(mesh, positions, geometry, order):
+    return _cuda_read(mesh, positions, geometry, order), (mesh, positions, geometry)
 
 
 def _cuda_read_bwd(order, residuals, cotangent):
     # the transpose of reading is painting the cotangent values
-    mesh, positions = residuals
-    return _vary_like(_cuda_paint(mesh.shape, positions, cotangent, order), mesh), _vary_like(cotangent[:, None] * _cuda_read_gradient(mesh, positions, order), positions)
+    mesh, positions, geometry = residuals
+    gradient = cotangent[:, None] * _cuda_read_gradient(mesh, positions, geometry, order)
+    return (_vary_like(_cuda_paint(mesh.shape, positions, cotangent, geometry, order), mesh), _vary_like(gradient, positions),
+            _get_geometry_cotangent(positions, geometry, gradient))
 
 
 _cuda_read.defvjp(_cuda_read_fwd, _cuda_read_bwd)
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(2,))
-def _cuda_read_gradient(mesh, positions, order):
-    """Gradient (N, 3) with respect to the positions (N, 3), in cell units, of the 3D ``mesh`` read at them, with the CUDA kernel."""
+@partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _cuda_read_gradient(mesh, positions, geometry, order):
+    """
+    Gradient (N, 3) with respect to the positions (N, 3) of the 3D ``mesh`` read at them, with the CUDA kernel, in the units of the positions.
+    ``geometry`` is that of :func:`_cuda_paint`.
+    """
     dtype = mesh.dtype
     call = _ffi_call('read_gradient', dtype, jax.ShapeDtypeStruct((positions.shape[0], 1, 3), dtype))
-    return _vary_like(call(mesh[..., None], positions, jnp.array([0., 0., 0., 1., 1., 1.], dtype=dtype), order=np.int64(order))[:, 0], mesh, positions)
+    return _vary_like(call(mesh[..., None], positions, geometry, order=np.int64(order))[:, 0], mesh, positions)
 
 
-def _cuda_read_gradient_fwd(mesh, positions, order):
-    return _cuda_read_gradient(mesh, positions, order), None
+def _cuda_read_gradient_fwd(mesh, positions, geometry, order):
+    return _cuda_read_gradient(mesh, positions, geometry, order), None
 
 
 def _cuda_read_gradient_bwd(order, residuals, cotangent):
@@ -258,7 +277,7 @@ def _cuda_read_gradient_bwd(order, residuals, cotangent):
 _cuda_read_gradient.defvjp(_cuda_read_gradient_fwd, _cuda_read_gradient_bwd)
 
 
-def paint(mesh: tuple | jax.Array, positions, weights=1., order: int=2, backend: str='auto'):
+def paint(mesh: tuple | jax.Array, positions, weights=1., order: int=2, backend: str='auto', offset=0., cellsize=1.):
     """
     Paint the positions onto the mesh.
 
@@ -267,13 +286,17 @@ def paint(mesh: tuple | jax.Array, positions, weights=1., order: int=2, backend:
     mesh : tuple, jax.Array
         Mesh to paint onto. If a tuple, paint onto a zero mesh of this shape.
     positions : jax.Array
-        Positions (N, ndim), in cell units.
+        Positions (N, ndim). Their mesh coordinates are (positions - offset) / cellsize, the node i being at coordinate i.
     weights : float, jax.Array, default=1.
         Weights, a scalar or an array (N,).
     order : int, default=2
         Resampler order, 1 (NGP), 2 (CIC), 3 (TSC) or 4 (PCS).
     backend : str, default='auto'
         'jax', 'cuda' (for 3D meshes on the GPU) or 'auto' ('cuda' when available).
+    offset : float, jax.Array, default=0.
+        Position of the node 0, a scalar or an array (ndim,).
+    cellsize : float, jax.Array, default=1.
+        Cell size, a scalar or an array (ndim,).
 
     Returns
     -------
@@ -286,17 +309,19 @@ def paint(mesh: tuple | jax.Array, positions, weights=1., order: int=2, backend:
     if _get_resampler_backend(backend, mesh.ndim) == 'cuda':
         if jnp.iscomplexobj(mesh):  # the CUDA kernels are for real meshes
             if weights is None: weights = 1.
-            return jax.lax.complex(*[paint(part(mesh), positions, part(weights), order=order, backend=backend) for part in [jnp.real, jnp.imag]])
+            return jax.lax.complex(*[paint(part(mesh), positions, part(weights), order=order, backend=backend, offset=offset, cellsize=cellsize) for part in [jnp.real, jnp.imag]])
         dtype = mesh.dtype
         positions = positions.astype(dtype)
+        geometry = jnp.concatenate([jnp.broadcast_to(offset, (mesh.ndim,)), jnp.broadcast_to(cellsize, (mesh.ndim,))]).astype(dtype)
         if weights is None or isinstance(weights, numbers.Number):  # a scalar weight multiplies the mesh, no weight array
-            painted = _cuda_paint(mesh.shape, positions, None, order)
+            painted = _cuda_paint(mesh.shape, positions, None, geometry, order)
             if weights is not None and weights != 1.: painted = painted * weights
         else:
             weights = jnp.broadcast_to(jnp.asarray(weights, dtype=dtype), positions.shape[:1])
-            painted = _cuda_paint(mesh.shape, positions, weights, order)
+            painted = _cuda_paint(mesh.shape, positions, weights, geometry, order)
         return mesh + painted  # the zero mesh is simplified away
 
+    positions = (positions - offset) / cellsize
     shape = np.asarray(mesh.shape, dtype='i8')
     idtype = _get_index_dtype(np.prod(shape))
     dtype = 'int16' # int16 -> +/- 32_767, should be enough
@@ -313,7 +338,7 @@ def paint(mesh: tuple | jax.Array, positions, weights=1., order: int=2, backend:
     return mesh.reshape(tuple(shape))
 
 
-def read(mesh: jax.Array, positions, order: int=2, out=None, backend: str='auto'):
+def read(mesh: jax.Array, positions, order: int=2, out=None, backend: str='auto', offset=0., cellsize=1.):
     """
     Read the mesh at the positions.
 
@@ -322,13 +347,17 @@ def read(mesh: jax.Array, positions, order: int=2, out=None, backend: str='auto'
     mesh : jax.Array
         Mesh to read.
     positions : jax.Array
-        Positions (N, ndim), in cell units.
+        Positions (N, ndim). Their mesh coordinates are (positions - offset) / cellsize, the node i being at coordinate i.
     order : int, default=2
         Resampler order, 1 (NGP), 2 (CIC), 3 (TSC) or 4 (PCS).
     out : jax.Array, default=None
         If provided, add the values read to this array (N,).
     backend : str, default='auto'
         'jax', 'cuda' (for 3D meshes on the GPU) or 'auto' ('cuda' when available).
+    offset : float, jax.Array, default=0.
+        Position of the node 0, a scalar or an array (ndim,).
+    cellsize : float, jax.Array, default=1.
+        Cell size, a scalar or an array (ndim,).
 
     Returns
     -------
@@ -337,10 +366,12 @@ def read(mesh: jax.Array, positions, order: int=2, out=None, backend: str='auto'
     """
     if _get_resampler_backend(backend, mesh.ndim) == 'cuda':
         if jnp.iscomplexobj(mesh):  # the CUDA kernels are for real meshes
-            values = jax.lax.complex(*[read(part(mesh), positions, order=order, backend=backend) for part in [jnp.real, jnp.imag]])
+            values = jax.lax.complex(*[read(part(mesh), positions, order=order, backend=backend, offset=offset, cellsize=cellsize) for part in [jnp.real, jnp.imag]])
         else:
-            values = _cuda_read(mesh, positions.astype(mesh.dtype), order)
+            geometry = jnp.concatenate([jnp.broadcast_to(offset, (mesh.ndim,)), jnp.broadcast_to(cellsize, (mesh.ndim,))]).astype(mesh.dtype)
+            values = _cuda_read(mesh, positions.astype(mesh.dtype), geometry, order)
         return values if out is None else out + values
+    positions = (positions - offset) / cellsize
     shape = np.asarray(mesh.shape, dtype='i8')
     idtype = _get_index_dtype(np.prod(shape))
     dtype = 'int16' # int16 -> +/- 32_767, should be enough
